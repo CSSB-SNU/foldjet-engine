@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 from torch.autograd.function import once_differentiable
 
-from ..._compile import opaque
+from ..._compile import device_constant, opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 
 _dir = Path(__file__).parent / "sm80"
@@ -44,7 +44,7 @@ def _ext():
     )
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extension; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).  A process-level constant: ``torch.compile``
     evaluates it once at trace time instead of tracing the nvcc lookup / JIT build into the graph."""

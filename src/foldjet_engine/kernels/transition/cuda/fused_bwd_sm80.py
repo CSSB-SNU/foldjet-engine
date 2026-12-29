@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+from ..._compile import device_constant
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import per_arch
 from .fused_fwd_sm80 import SHAPES, _o_perm, max_rows
@@ -49,7 +50,7 @@ def _build(suffix: str, gencode: str):
 _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def loads() -> bool:
     """The extension builds / loads; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).  Constant for dynamo."""
     try:

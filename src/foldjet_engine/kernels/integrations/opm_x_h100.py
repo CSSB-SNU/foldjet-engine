@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import torch
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed
 
 
@@ -22,7 +22,7 @@ def _sm80():
     return sm80
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     try:
         _sm80().ext_x_sm90()

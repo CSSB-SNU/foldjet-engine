@@ -141,6 +141,32 @@ def ext_x():
     )
 
 
+@functools.lru_cache(maxsize=None)
+def ext_x32i():
+    """H100 only: ``apb_pair32x_inf_sm90.cu`` -- the inference fp32 pair -> bias pass of ``X_CASES`` (``pair_bias32_fwd_x``) without the
+    training forward's optional row-stat / transposed-copy outputs (those slowed the inference kernel 9-12 %, see the source). Its own
+    extension: ``ext_x`` keeps its source and key (its training forward still uses them)."""
+    from ...._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+
+    ensure_cuda_home()
+    return load_extension(
+        name="apb_pair32x_inf_cuda_sm90a",
+        sources=[str(_dir / "apb_pair32x_inf_sm90.cu")],
+        extra_ldflags=["-lcublas", "-lcublasLt"],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-O3",
+            "-std=c++17",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+            *gencodes("90a", ptx=()),
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
 def pair_bias(
     pair2d: torch.Tensor,
     wf: torch.Tensor,
@@ -318,6 +344,7 @@ __all__ = [
     "ext",
     "ext_sm80",
     "ext_x",
+    "ext_x32i",
     "is_x",
     "pair_bias",
     "pair_bias_batch",

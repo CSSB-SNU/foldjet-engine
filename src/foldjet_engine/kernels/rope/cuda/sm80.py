@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed, ensure_cuda_home, host_flags
 from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension  # sm_120a: same sources (kernels/_sm120.py)
 from foldjet_engine.kernels.layernorm.cuda import sm80 as _rows
@@ -48,7 +48,7 @@ def ext():
     )
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def loads() -> bool:
     """Builds (first call) or loads the extension; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).  A process-level constant for ``torch.compile``."""
     try:

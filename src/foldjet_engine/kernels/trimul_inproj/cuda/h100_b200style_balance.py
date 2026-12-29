@@ -39,11 +39,26 @@ def _sub(src, old, new, count=1):
     return src.replace(old, new)
 
 
+def drop_af2_bias_fields(source):
+    """The AlphaFold 2 ``K1Params.bias_g`` / ``bias_p`` pointers (design, BIAS instantiations only) sit in the 512-byte struct's alignment
+    padding after ``stats_t``.  The patched K1 builds (wave-balanced, dynamic ring, masked-row skipping) add their own fields after
+    ``stats_t`` and never instantiate BIAS (the body reads the pointers only under ``if constexpr (BIAS)``), so they drop them: the
+    layout the host packs stays the one these patches always had.  Idempotent."""
+    tag = "  // AlphaFold 2 (BIAS instantiations only; nullptr in every other build)"
+    if tag not in source:
+        return source
+    start = source.index(tag)
+    last = "  const float* bias_g; const float* bias_p;\n"
+    end = source.index(last, start) + len(last)
+    return source[:start] + source[end:]
+
+
 def patch(source):
     head_end = source.index("template <class G, bool HAS_MASK, int LNM, bool SAVE")
     end = source.index("// ============================================================================================================ K3", head_end)
     head, body = source[:head_end], source[head_end:end]
-    head = _sub(head, "  int stats_t;\n};", "  int stats_t;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off\n};")
+    head = drop_af2_bias_fields(head)
+    head = _sub(head, "  int stats_t;\n", "  int stats_t;\n  int bal_s, bal_full;   // wave-balanced schedule (h100_b200style_balance): 0 = off (inserted before the AlphaFold 2 bias pointers)\n")
     body = _sub(
         body,
         "  const int n_iter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;     // tiles blockIdx.x + it * gridDim.x\n",
@@ -174,7 +189,7 @@ def patch_k3(source):
     source, n = re.subn(r"if\s*\(cb\s*==\s*0\)", "if (cb == cb0)", source)   # the tile's output-LN statistics: each run computes its own
     assert n == 2, n
     if "#if ROWPAD" in source:   # k3.cu: the ROWPAD branch (not compiled here) indexes by tile only
-        assert "#if ROWPAD\n        const int c0 = 2 * tile" in source
+        assert "#if ROWPAD\n        const int c0 = 2 * tile" in source or "tp_item(p, 2 * tile, i0, j0, t0)" in source   # (the tail-packed ROWPAD form, h100_b200style_tailpack)
     return source
 
 
@@ -361,7 +376,8 @@ def patch_ring_dyn(source):
     hands the tile number to the consumer warpgroups through a small shared-memory queue completed by the first z slot's barrier (tile -1: no
     more work). The planes are the same MMAs on the same operands as the static loop's (the tile only decides which tokens a CTA computes), so
     they are bit-identical; the CTAs that finish early take the tail tiles."""
-    source = _sub(source, "  int stats_t;\n};", "  int stats_t;\n  int dyn_lo, dyn_hi;   // dynamic tile scheduler (h100_b200style_balance.patch_ring_dyn): address of the claim counter\n};")
+    source = drop_af2_bias_fields(source)
+    source = _sub(source, "  int stats_t;\n", "  int stats_t;\n  int dyn_lo, dyn_hi;   // dynamic tile scheduler (h100_b200style_balance.patch_ring_dyn): address of the claim counter\n")
     source = _sub(
         source,
         '  static_assert((G::NBAR + 1) * 8 <= G::SMEM_BAR, "barrier area");\n',

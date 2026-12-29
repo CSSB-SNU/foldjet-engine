@@ -32,6 +32,7 @@ capturable. Page: ``docs/gpus/b200/swa_atom_dit/swa_atom_dit.md`` ("fp32 (TF32) 
 # history: docs/version_history/kernels.swa_dit.cuda.sm100.tf32_fwd.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 from pathlib import Path
@@ -53,7 +54,7 @@ F32IO_GLOBAL = True
 #: L4096 278 -> 275, L6144 352 -> 348; slower above: S5 L6144 410 -> 434 (measurer), S5 L8192 584 -> 621)
 F32IO_MAX_ROWS = 20480
 #: round 3 part 16 (development switch): the F32IO build for training's global forward too (lse saved for the native backward)
-F32IO_TRAIN = __import__("os").environ.get("SWA_F32IO_TRAIN", "1") == "1"
+F32IO_TRAIN = _sw.ENV.get("SWA_F32IO_TRAIN", "1") == "1"
 _dir = Path(__file__).parent
 
 #: cubin name -> (source stem, extra nvcc flags)
@@ -606,18 +607,18 @@ def kernels_tf32(index: int) -> _Kernels:
 
 
 #: round 3 part 16 (development switch): the global glue's tail and delta with eight threads per (row, head) (gattn_tf32.cu *8 kernels)
-GLUE8 = __import__("os").environ.get("SWA_GLUE8", "1") == "1"
+GLUE8 = _sw.ENV.get("SWA_GLUE8", "1") == "1"
 #: N1 round 4 (development switch): swa_gprep triggers its dependent launch (gattn_bwd) at once
 #: N1 round 4 master switch (A/B): the three global-glue changes below (swa_gprep, swa_gcast early trigger, gprep launched programmatically)
-N1_GLUE = __import__("os").environ.get("SWA_N1_GLUE", "1") == "1"
-GPREP_PDL = __import__("os").environ.get("SWA_GPREP_PDL", "1") == "1"
+N1_GLUE = _sw.ENV.get("SWA_N1_GLUE", "1") == "1"
+GPREP_PDL = _sw.ENV.get("SWA_GPREP_PDL", "1") == "1"
 # N1 round 4: swa_gtail8 launched programmatically (starts under the attention backward, waits on griddepcontrol.wait)
-GTAIL_PDL = __import__("os").environ.get("SWA_GTAIL_PDL", "0") == "1"
+GTAIL_PDL = _sw.ENV.get("SWA_GTAIL_PDL", "0") == "1"
 # N1 round 4: swa_gcast triggers its dependent launch (the attention) at once
-GCAST_PDL = __import__("os").environ.get("SWA_GCAST_PDL", "1") == "1"
-GCAST_IN_PDL = __import__("os").environ.get("SWA_GCAST_IN_PDL", "0") == "1"  # ... and is itself launched programmatically
+GCAST_PDL = _sw.ENV.get("SWA_GCAST_PDL", "1") == "1"
+GCAST_IN_PDL = _sw.ENV.get("SWA_GCAST_IN_PDL", "0") == "1"  # ... and is itself launched programmatically
 #: ... and is itself launched programmatically (starts before the out-projection backward ends; waits on griddepcontrol.wait)
-GPREP_IN_PDL = __import__("os").environ.get("SWA_GPREP_IN_PDL", "1") == "1"
+GPREP_IN_PDL = _sw.ENV.get("SWA_GPREP_IN_PDL", "1") == "1"
 
 
 class GlobalGlue:

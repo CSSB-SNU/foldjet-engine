@@ -27,8 +27,18 @@ def _clean_env() -> dict:
     return {k: v for k, v in os.environ.items() if not k.startswith(_ROUTE_VARS)}
 
 
+def _run(code: str, env: dict, check: bool = True):
+    """Run ``code`` in a fresh interpreter: the user-interface variables (FP8 policies) go through the environment, the development switches
+    are set through ``foldjet_engine._switches`` before the code runs (there is no environment path for them)."""
+    from foldjet_engine import _switches
+
+    user = {k: v for k, v in env.items() if k in _switches.USER_ENV}
+    pre = "from foldjet_engine import _switches as _s\n" + "".join(f"_s.set({k!r}, {v!r})\n" for k, v in env.items() if k not in user)
+    return subprocess.run([sys.executable, "-c", pre + code], env={**_clean_env(), **user}, capture_output=True, text=True, check=check)
+
+
 def _status_in_process(**env) -> dict:
-    out = subprocess.run([sys.executable, "-c", _STATUS], env={**_clean_env(), **env}, capture_output=True, text=True, check=True)
+    out = _run(_STATUS, env, True)
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
@@ -124,9 +134,7 @@ def test_enable_disable_api():
         "fp8.disable(); out.append(fp8.status()); print(json.dumps(out))"
     )
     # FOLDJET_ENGINE_FP8_MODEL is not read by enable(): set it to show that
-    out = subprocess.run(
-        [sys.executable, "-c", code], env={**_clean_env(), "FOLDJET_ENGINE_FP8_MODEL": "af3"}, capture_output=True, text=True, check=True
-    )
+    out = _run(code, {"FOLDJET_ENGINE_FP8_MODEL": "af3"}, True)
     a, *per_model, again, off = json.loads(out.stdout.strip().splitlines()[-1])
     assert _routes(a) == SAFE and set(a["guard"].values()) == {"lazy"}
     for m, st in zip(("af3", "protenix1", "opendde", "protenix2", "openfold3", "rosettafold3", "chai1", "intellifold2", "boltz2"), per_model, strict=True):
@@ -295,7 +303,7 @@ def test_engine_fp8_scope(env, model):
     inside it runs with the process's own switches; everything is restored
     after the call (also after a refusal); the default path never opens it."""
     code = _SCOPE.replace("MODEL", repr(model))
-    proc = subprocess.run([sys.executable, "-c", code], env={**_clean_env(), **env}, capture_output=True, text=True, check=False)
+    proc = _run(code, env, False)
     assert proc.returncode == 0, proc.stderr[-3000:]
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     base = SAFE if env.get("FOLDJET_ENGINE_FP8") else OFF  # the process preset without FOLDJET_ENGINE_FP8_MODEL: no TriAttn part
@@ -330,7 +338,7 @@ _B200_POLICY = (
 
 def test_b200_transition_route_follows_the_preset():
     def policy(**env):
-        out = subprocess.run([sys.executable, "-c", _B200_POLICY], env={**_clean_env(), **env}, capture_output=True, text=True, check=True)
+        out = _run(_B200_POLICY, env, True)
         return out.stdout.strip().splitlines()[-1]
 
     assert policy() == "None"  # default: off
@@ -364,7 +372,7 @@ _B200_SWITCHES = (
 
 
 def _b200_switches(**env) -> dict:
-    out = subprocess.run([sys.executable, "-c", _B200_SWITCHES], env={**_clean_env(), **env}, capture_output=True, text=True, check=True)
+    out = _run(_B200_SWITCHES, env, True)
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
@@ -410,7 +418,7 @@ _SM120_TR = (
 
 
 def _sm120_tr(**env) -> dict:
-    out = subprocess.run([sys.executable, "-c", _SM120_TR], env={**_clean_env(), **env}, capture_output=True, text=True, check=True)
+    out = _run(_SM120_TR, env, True)
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 

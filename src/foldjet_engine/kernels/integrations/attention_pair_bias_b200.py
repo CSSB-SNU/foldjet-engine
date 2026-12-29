@@ -38,6 +38,7 @@ masked_fill's zero derivative at every masked key."""
 # history: docs/version_history/kernels.integrations.attention_pair_bias_b200.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import contextlib
 import math
@@ -483,26 +484,26 @@ def inference(
 _SIDE: dict = {}
 #: B200 step stages on side streams (FOLDJET_ENGINE_APB_B200_STREAMS=0: every stage on the caller's stream, in program order). On by
 #: default: faster in master eval and train under graph timing (e.g. train 16 x 512 L 128 100.3 -> 91.9 us).
-_STREAMS = os.environ.get("FOLDJET_ENGINE_APB_B200_STREAMS", "1") != "0"
+_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_STREAMS", "1") != "0"
 #: B200: the bf16 pair -> bias pass on tcgen05 (sm100/pair_fwd.cu) instead of the shared mma.sync pass
-_PAIR_TC = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_TC")
+_PAIR_TC = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PAIR_TC")
 #: B200 inference: the weight packs through ``_capture.param_forms(capture_reads_eager=True)`` (grad off): made once per parameter version,
 #: read by a capture as its eager warm-up made them. FOLDJET_ENGINE_APB_B200_EAGER_PACKS=0: packed inside every capture (one launch per
 #: replay).
-_EAGER_PACKS = os.environ.get("FOLDJET_ENGINE_APB_B200_EAGER_PACKS", "1") != "0"
+_EAGER_PACKS = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_EAGER_PACKS", "1") != "0"
 #: B200 bf16 inference, d_pair 128 at L 384-640: SMs the pair pass leaves free (``sm_reserve``; FOLDJET_ENGINE_APB_B200_FWD_RESERVE, 0:
 #: none).
 #: The pass fills every SM, so the q | k | v | g GEMM (ready when LayerNorm(single) ends, a few microseconds into the step) sat queued
 #: until the pass ended and ran as its tail; with 8 SMs' worth of blocks left out it starts under the pass.
-_FWD_RESERVE = int(os.environ.get("FOLDJET_ENGINE_APB_B200_FWD_RESERVE", "8"))
+_FWD_RESERVE = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_FWD_RESERVE", "8"))
 #: B200 bf16 inference: the pair pass starts when LayerNorm(single) has ended (FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN=0: with the step). The
 #: pass takes every SM at once; LayerNorm launched beside it ran starved (2.0 -> 2.8-5.6 us) and the GEMM after it later still. With
 #: LayerNorm alone first (~2 us), the GEMM and the pass start together: 2-4 us faster in every master eval case measured, none slower.
 #: (The fp32 FMA pass loses the same way round: 8 x 384 L 512 147.9 -> 169.8 us, so fp32 keeps its order.)
-_PAIR_AFTER_LN = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN", "1") != "0"
+_PAIR_AFTER_LN = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN", "1") != "0"
 #: B200 bf16 inference: the core after the q | k | v | g GEMM (and its key-split combine after it) launched as programmatic
 #: dependents (attn_inf -DPDLW=1, ksplit_combine through pdl_go). FOLDJET_ENGINE_APB_B200_INF_PDL=0: plain launches.
-_INF_PDL = os.environ.get("FOLDJET_ENGINE_APB_B200_INF_PDL", "1") != "0"
+_INF_PDL = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_INF_PDL", "1") != "0"
 
 
 def _fwd_reserve(dp: int, L: int) -> int:
@@ -515,7 +516,7 @@ def _fwd_reserve(dp: int, L: int) -> int:
 #: B200 bf16 inference, d_pair 128: the pair pass as ``pair_bias_fwd2`` (apb_pair_fwd_rows_sm100.cuh: the shared pass with
 #: each warp's 16 rows loaded by its own lane / mbarrier) -- "stages:blocks per SM" (0: the occupancy); None: the shared pass.
 #: FOLDJET_ENGINE_APB_B200_PF2 forces (0: off).
-_PF2 = os.environ.get("FOLDJET_ENGINE_APB_B200_PF2", "2:0")
+_PF2 = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PF2", "2:0")
 
 
 def _pf2(dp: int, L: int, heads: int, train: bool = False) -> tuple[int, int] | None:
@@ -535,7 +536,7 @@ def _pf2(dp: int, L: int, heads: int, train: bool = False) -> tuple[int, int] | 
 #: 57.4 us; after a read flush, a clean L2, every form reads the same; 24 heads level: the mma / stores bound it). The eval step gains
 #: from L 512 (L 384 level to +1 us). Inference only: the training forward read slower cases in the measurer (+5 to +9 us at L 640 / 768),
 #: so it keeps the plain loads.
-_PF2_EVF_MIN_L = int(os.environ.get("FOLDJET_ENGINE_APB_B200_PF2_EVF_MIN_L", "512"))
+_PF2_EVF_MIN_L = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_PF2_EVF_MIN_L", "512"))
 
 
 def _pair_tc(dp: int, L: int, heads: int, train: bool = False) -> bool:
@@ -555,15 +556,15 @@ def _pair_tc(dp: int, L: int, heads: int, train: bool = False) -> bool:
 
 #: B200 training backward: SMs the pair backward leaves free (``apb_rows_sm100.cu`` sm_reserve). It fills every SM for most of the
 #: backward, so the main stream's row passes / GEMMs launched beside it (qkv_bwd, dW, dxa, ln_bwd) sat queued until it ended.
-_RESERVE = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SM_RESERVE", "8"))
+_RESERVE = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SM_RESERVE", "8"))
 #: B200 training backward: dxa = dqkvg W (the head of the tail dxa -> ln_bwd -> finalize) is issued before dW q|k|v|g (a side stream):
 #: 2-8 us faster in master train (graph timing). FOLDJET_ENGINE_APB_B200_DXA_FIRST=0: after.
-_DXA_FIRST = os.environ.get("FOLDJET_ENGINE_APB_B200_DXA_FIRST", "1") != "0"
+_DXA_FIRST = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_DXA_FIRST", "1") != "0"
 #: B200 training backward, d_pair 128: the pair backward on tcgen05 (sm100 ``pair_bwd.cu``) instead of the mma.sync pass (L % 128 == 0).
-_PAIR_BWD_TC = os.environ.get("FOLDJET_ENGINE_APB_B200_PAIR_BWD_TC", "1") != "0"
+_PAIR_BWD_TC = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PAIR_BWD_TC", "1") != "0"
 #: At L 128 / 256 the backward dQ + dbias pass as ``dqb_small`` (apb_rows_sm100.cu: a CTA per head and 32 query rows, mma.sync, no
 #: dQ combine: NH L / 32 CTAs instead of attn_dqb's NH work items). FOLDJET_ENGINE_APB_B200_DQB_SMALL=0: attn_dqb.
-_DQB_SMALL = os.environ.get("FOLDJET_ENGINE_APB_B200_DQB_SMALL", "1") != "0"
+_DQB_SMALL = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_DQB_SMALL", "1") != "0"
 
 
 def _dqb_small(L: int) -> bool:
@@ -572,14 +573,14 @@ def _dqb_small(L: int) -> bool:
 
 #: The training attention backward at L 128 / 256 in ONE launch (``small_core_bwd``: gate_bwd + attn_dkv + dqb + qkv_bwd;
 #: a CTA per head and SBWD query / key rows). 0: the separate stages. FOLDJET_ENGINE_APB_B200_SBWD overrides.
-_SBWD = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SBWD", "32"))
+_SBWD = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SBWD", "32"))
 
 
 #: finalize_red split into its three parts, each launched on the stream that makes its inputs (dWf part after the pair backward on side 1,
 #: the copies after the dW GEMMs on side 0, the row columns after ln_bwd on main). FOLDJET_ENGINE_APB_B200_FSPLIT=0: one launch at the end.
 #: Measured (master train, A / B, the same bits): 16 heads 0.2-3 us faster up to L 384, L 768 level; 12 heads +1.5 to +4.1 us: 16 heads
 #: up to L 512 only (24 heads: below).
-_FSPLIT = os.environ.get("FOLDJET_ENGINE_APB_B200_FSPLIT", "1") != "0"
+_FSPLIT = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_FSPLIT", "1") != "0"
 #: The parts form at 12 heads up to L _FS12 (0: never) and at 24 heads at the lengths _FS24_L (16 heads: L <= 512 as above); _FR_MAXH: the
 #: most heads finalize_red serves. 24 x 128 master train (one launch -> parts): 1.7-3.8 us faster at L 256 / 384 / 640 / 768 (L 256 with
 #: the pair backward reserve 16), not taken at L 512 (slower in the measurer) and L 128; 12 heads L 256 +1.1 us.
@@ -602,13 +603,13 @@ def _rsqd(heads: int, d: int) -> float:
     return float(d // heads) ** -0.5
 
 
-_PBTC_RESERVE = os.environ.get("FOLDJET_ENGINE_APB_B200_PBTC_RESERVE")
+_PBTC_RESERVE = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PBTC_RESERVE")
 #: B200 training, d_pair 128 tail (measured per head count, ``_apb/ab.py`` interleaved graph replays):
 #: acc_reduce + finalize in one launch (``finalize_red``) at <= 16 heads (24 heads: its 24-head column sums per thread lost 2-10 us);
 #: the gate backward with every lane busy (``gate_bwd2``) at 12 heads (24: no gain); bias^T made in the forward beside the core
 #: (``bias_transpose64``, 64-block persistent grid) at <= 16 heads or L <= 256 (24 heads L 768: 10 us slower than the backward's own
 #: transpose beside dWo). FOLDJET_ENGINE_APB_B200_P5=0: the earlier forms everywhere.
-_P5 = os.environ.get("FOLDJET_ENGINE_APB_B200_P5", "1") != "0"
+_P5 = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_P5", "1") != "0"
 _TR_BLOCKS = 64
 
 
@@ -619,7 +620,7 @@ def _fwd_transpose(heads: int, L: int) -> bool:
 
 #: B200 training backward: attn_dkv reads the bias as stored (``-DBIASNT=1``) where neither the forward nor the
 #: backward should transpose it. FOLDJET_ENGINE_APB_B200_BIASNT=0: never (the backward transposes); =all: everywhere (no forward transpose).
-_BIASNT = os.environ.get("FOLDJET_ENGINE_APB_B200_BIASNT", "1")
+_BIASNT = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_BIASNT", "1")
 _BIASNT_ALL = _BIASNT == "all"
 
 
@@ -650,7 +651,7 @@ def _pbtc_reserve(heads: int, L: int) -> int:
 #: attn_dkv -DPDLW=1, the row passes gate_rows / gate_bwd / qkv_bwd / ln_bwd / finalize_red through the extension's pdl_go; each opens with
 #: griddepcontrol.wait, so the values are the same). Measured (master train, graph replays interleaved, off -> on): L 128 / 256 2-6 us
 #: faster; L 512 / 768 level to 2-8 us slower: L <= 256 only. FOLDJET_ENGINE_APB_B200_PDL=0 / 1 forces off / on.
-_PDL = os.environ.get("FOLDJET_ENGINE_APB_B200_PDL")
+_PDL = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PDL")
 _PDL_MAX = 256
 
 
@@ -811,8 +812,8 @@ def _inference_b200(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias,
 #: apb_rows_sm100.cu), then the core and to_out: 3 launches per batch row instead of 5. FOLDJET_ENGINE_APB_B200_FRONT=0 / 1 forces off / on
 #: (where
 #: the kernel serves: d_pair 128 / 256, L % 128 == 0); FOLDJET_ENGINE_APB_B200_FRONT_PB: its pair blocks (0: the kernel's rule).
-_FRONT = os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT")
-_FRONT_PB = os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT_PB")
+_FRONT = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_FRONT")
+_FRONT_PB = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_FRONT_PB")
 
 
 def _front_pb(L: int, D: int, dp: int, heads: int) -> int:
@@ -824,9 +825,9 @@ def _front_pb(L: int, D: int, dp: int, heads: int) -> int:
     return -106 if (L in (256, 384) and D == 384 and dp == DP and heads in (12, 24)) else 0
 
 
-_FRONT_MAX = int(os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT_MAX", "256"))
+_FRONT_MAX = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_FRONT_MAX", "256"))
 #: the core after the front launched as a programmatic dependent (attn_inf -DPDLW=1). FOLDJET_ENGINE_APB_B200_FRONT_PDL=0: a plain launch.
-_FRONT_PDL = os.environ.get("FOLDJET_ENGINE_APB_B200_FRONT_PDL", "1") != "0"
+_FRONT_PDL = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_FRONT_PDL", "1") != "0"
 
 
 def _front(dp: int, L: int, heads: int, D: int = 384) -> bool:
@@ -897,9 +898,9 @@ def _inference_front(single, pair, mask, params, leaves, eps_s, eps_p, gate_bias
 #: runs; 0: attn_inf + cuBLAS to_out.
 #: The fused form (core + to_out in one launch: a cluster of the heads of a 16-query block exchanges the gated o by
 #: st.async into each peer's shared memory; 24 heads: 2 heads per CTA, a cluster of 12) at d_pair 128, L 128 (``_small_fused``).
-_SMALL = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL", "1"))
+_SMALL = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SMALL", "1"))
 #: Queries per CTA of the fused form (16 / 32 / 64): the o exchange per CTA is (H - heads per CTA) slots of that many rows
-_SCQB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SCQB", "16"))
+_SCQB = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SCQB", "16"))
 
 
 def _small_core(L: int, heads: int, dp: int) -> bool:
@@ -923,16 +924,16 @@ def _small_fused(L: int, dp: int) -> bool:
 #: 32 / 64
 #: forces that many queries per CTA wherever the kernel serves (head width <= 32). FOLDJET_ENGINE_APB_B200_SMALL_QB: queries per CTA of the
 #: core-only form at L 128 / 256 (0: the rule, 32 at L 256 up to 16 heads, else 64).
-_SMALL_LONG = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_LONG", "1"))
-_SMALL_QB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_QB", "0"))  # 0: the rule in _sc_mode
+_SMALL_LONG = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SMALL_LONG", "1"))
+_SMALL_QB = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_SMALL_QB", "0"))  # 0: the rule in _sc_mode
 
 
 #: The non-front inference path (d_pair 256 / 384 / 512, where inf_front does not serve) at L 128 / 256: 2 the fused
 #: small_core (core + to_out) at L 128, 1 the core-only small_core at L 256, 0 attn_inf + cuBLAS to_out. FOLDJET_ENGINE_APB_B200_SMALL_NF
 #: overrides.
-_SMALL_NF = os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_NF")
+_SMALL_NF = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_SMALL_NF")
 # also with an extra bias (folded into the planes by planes_fix)
-_SMALL_NFX = os.environ.get("FOLDJET_ENGINE_APB_B200_SMALL_NFX", "1") != "0"
+_SMALL_NFX = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_SMALL_NFX", "1") != "0"
 
 
 def _small_nf(L: int, heads: int) -> int:
@@ -1118,7 +1119,7 @@ def _backward_fake(single, pair, mask, leaves, eps_s, eps_p, saved, dy, extra_gr
 #: 83.4 / 83.5, L 384 110.4 / 108.6 -> 107.3 / 108.4, L 512 135.1 -> 133.0, L 768 218.4 -> 215.6; the other unpadded layouts (12 x 32, 24 x
 #: 16
 #: at 384: 5 MB less to copy) level to +1.6 us -- not routed. FOLDJET_ENGINE_APB_B200_NOCOPY=0: the copying finalize everywhere.
-_NOCOPY = os.environ.get("FOLDJET_ENGINE_APB_B200_NOCOPY", "1") != "0"
+_NOCOPY = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_NOCOPY", "1") != "0"
 _NC_SMALL = (0, 1, 3, 8, 9)  # ln_single w / b, bq, ln_pair w, Wb: finalize_red_nc's outputs
 
 
@@ -1284,8 +1285,8 @@ def backward(
 #: The bf16 training forward at L 128 (d_pair 128) as ONE launch for the core, the gate and to_out (``small_core_train``,
 #: apb_rows_sm100.cu: the fused small_core form with attn_fwd2's scaling, also writing O / LSE / og for the backward); the value is the
 #: queries per CTA (16 / 32), 0: attn_fwd2 -> gate_rows -> cuBLAS to_out. FOLDJET_ENGINE_APB_B200_TRF overrides.
-_TRF = int(os.environ.get("FOLDJET_ENGINE_APB_B200_TRF", "16"))
-_TRF256 = int(os.environ.get("FOLDJET_ENGINE_APB_B200_TRF256", "0"))  # 1: also at L 256 (16 queries per CTA)
+_TRF = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_TRF", "16"))
+_TRF256 = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_TRF256", "0"))  # 1: also at L 256 (16 queries per CTA)
 
 
 def _train_fused(L: int, dp: int, heads: int) -> bool:
@@ -1300,7 +1301,7 @@ def _train_fused(L: int, dp: int, heads: int) -> bool:
 #: 11.7 us beside it). Master train A / B (the same bits): level to 5 us faster at L 256 / 384 / 512 / 768 (one layout +3.4 at L 768),
 #: L 640 level, L 128 +1.3 to +2.7 (not routed). Wide pairs (d_pair 256-512, the tcgen05 / wide pass) lose 3-14 us at L 256 / 384 --
 #: d_pair 128 only. FOLDJET_ENGINE_APB_B200_GEMM_FIRST = 0 / 1 forces.
-_GEMM_FIRST = os.environ.get("FOLDJET_ENGINE_APB_B200_GEMM_FIRST")
+_GEMM_FIRST = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_GEMM_FIRST")
 
 
 def _gemm_first(L: int, heads: int, dp: int) -> bool:
@@ -1313,11 +1314,11 @@ def _gemm_first(L: int, heads: int, dp: int) -> bool:
 #: blocks per SM, and the 16 x 32 pack + LayerNorm (689 blocks) ran in two waves after the flush -- 6.2 -> 4.4 us (timeline). A / B
 #: (master train, the same bits): L 128 / 256 / 384 / 512 55.4 / 78.5 / 108.8 / 135.5 -> 53.4 / 75.9 / 106.0 / 133.6 us. D 384 (48
 #: registers, 5 blocks per SM already) keeps the plain build. FOLDJET_ENGINE_APB_B200_PREP_MB=0: off.
-_PREP_MB = int(os.environ.get("FOLDJET_ENGINE_APB_B200_PREP_MB", "5"))
+_PREP_MB = int(_sw.ENV.get("FOLDJET_ENGINE_APB_B200_PREP_MB", "5"))
 #: The training forward runs pair_bias_fwd2 (the 8-lane-issue form, the same bits) from L 256 at 16 heads, else from L 384. A / B (with the
 #: GEMM first): 16 heads L 256 75.9 -> 73.9 / 74.4 -> 74.0 us; 12 / 24 heads +1.4 / +0.8 (kept from 384).
 #: FOLDJET_ENGINE_APB_B200_PF2_TMIN forces.
-_PF2_TMIN = os.environ.get("FOLDJET_ENGINE_APB_B200_PF2_TMIN")
+_PF2_TMIN = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PF2_TMIN")
 
 
 def _pf2_tmin(heads: int) -> int:
@@ -2015,7 +2016,7 @@ def _sm90():
 #: At small L each stage is a few microseconds of latency (L 64: 10 launches, 30 us of kernels, 63 us as a graph), so the critical path
 #: (LayerNorm, GEMM, core, to_out) is what the step costs. The same kernels on the same operands: the outputs are bitwise those of the
 #: one-stream order. FOLDJET_ENGINE_APB_H100_FP32_FORK=0: every stage in program order on the caller's stream.
-_FP32_FORK = os.environ.get("FOLDJET_ENGINE_APB_H100_FP32_FORK", "1") != "0"
+_FP32_FORK = _sw.ENV.get("FOLDJET_ENGINE_APB_H100_FP32_FORK", "1") != "0"
 _FORK_ROWS = 4
 _FORKS: dict = {}
 
@@ -2172,7 +2173,7 @@ def _inference32_x(single, pair, mask, leaves, eps_s, eps_p, gate_bias, extra):
     No padded copy of the [L, L, d_pair] fp32 pair (18 GB at L 2976 x 512)."""
     B, L = single.shape[:2]
     H, _, dhp, W, D, dp = _geometry32(leaves)
-    E, X = _rows().ext(), _rows().ext_x()
+    E, X = _rows().ext(), _rows().ext_x32i()  # X: the inference-only pair pass (no row-stat / transposed-copy outputs: apb_pair32x_inf_sm90.cu)
     lq = L if L % 64 == 0 else -(-L // 128) * 128  # H100: an odd 64-multiple runs as it is (the core: 64-row tiles)
     dev = single.device
     with torch.cuda.device(dev):
@@ -2247,7 +2248,7 @@ def _tc32(heads: int, dp: int, L: int) -> bool:
 
 #: B200 fp32 inference: the pair pass on tcgen05 kind::tf32 (``sm100.apb_pair_fwd32``). FOLDJET_ENGINE_APB_B200_PF32=0 / 1
 #: forces off / on (L % 128 == 0, d_pair % 64 == 0).
-_PF32 = os.environ.get("FOLDJET_ENGINE_APB_B200_PF32")
+_PF32 = _sw.ENV.get("FOLDJET_ENGINE_APB_B200_PF32")
 
 
 def _pf32(heads: int, dp: int, L: int) -> bool:

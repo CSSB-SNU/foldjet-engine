@@ -57,6 +57,278 @@ Names from `requirements/requirements_kernel.csv` (family `trimul_inproj`, 99 na
 Common contract: LN epsilon 1e-5 for both LayerNorms, fp32 LN affine (the `master` rows), contiguous pair, `B L^2 < 2^31`. D128
 training needs a full 132-SM H100 (its B1 / B7 grids synchronise through global counters; not served on MIG slices).
 
+### Training length: the granule, and what a length between two multiples costs (2026-12-14)
+
+Every training kernel of both families walks the pair **token-flat** (rows `(b, i, j)`) in tiles of 64 rows (the native D64 / D128
+B1 / B2 / B7) or 128 (the B200-style port's output and backward tiles), and a tile may not straddle a pair row, so the row length
+must be a multiple of the tile; on top of that the native D128 path selects per-length tiles from buckets built for multiples of 128
+(`b1/configs.json`, `single_output/selection.json`). Both families refuse a shorter granule **in the launcher**, not only in the
+gate, and that was measured (2026-12-14, `_training_length` relaxed to 16 / 8 / 1 and every length tried): D128 single-direction
+training raises `single H100 training requires BF16 D128 and a supported multiple of 128` at L 144 / 160 / 176 / **192** / 208 / 224
+/ 240 — so not even a multiple of 64 is taken — and D256 raises `B200-style Hopper TriMul requires ... L a multiple of 128` at the
+same lengths (its any-`L` row-padded form is gated on `not torch.is_grad_enabled()`). **128 is the floor of the present tile tables
+at both widths.** Making an arbitrary `L` cost its own area needs an asymmetric plane (`[B, L, Lp, D]`: pad only the key axis),
+which no kernel of either family takes.
+
+A training call at another length is therefore **served by padding, not refused** (route `train_padded`,
+`trimul_h100.training_pad_serves` / `update_padded`): the pair is zero-padded to the next multiple, the padded tokens are masked out
+and the padded rows and columns are cut off the result. Exact for the real block — a padded token's `a` / `b` are zeroed by the
+mask so it adds nothing to a real pair's contraction, LN_in / LN_out are per `(i, j)` over channels, and the cut puts a zero
+cotangent on every padded entry, so no input or parameter gradient sees one. The caller's dropout draw stays the reference's draw on
+the real pair, zero-extended. The cost is that length's area (L 210 and L 215 both run L 256: 1.49x / 1.42x the pair area, and the
+contraction's own `L^3` term 1.81x / 1.69x).
+
+**Correction (2026-12-23, k2trimul): the native D64 / D128 one-direction kernels take every multiple of 64.** The 2026-12-14 refusal
+at D128 was the launcher's own `n % 128` check (`h100_single.Plan`), not a kernel limit: with that check at 64 (`n % 64 == 0`, `n >= 128`)
+every native kernel (K1 `width_k1`, save-K3, B1 `single_b1`, B7 `b7_joint`, the plane contractions; at D64 the `h100_uni_d64_b200gate`
+family) is exact at L 192 / 320 / 448 / 576 -- the configs are n-independent (`selection(n)` falls back to the L384 row), a tile is 64 tokens
+and never reads across a pair row at a multiple of 64. Outputs and the input gradient are bit-identical to the run padded to the 128 grid
+(`torch.equal`, partly masked pairs included); the parameter gradients sum over every token with another tile count (another fp32
+accumulation order) and sit as close to float64 as the padded run (`tests/gpu/test_trimul_granule64.py`: rms and max within 1.1x of the padded
+run's, printed per tensor). `trimul_h100.training_granule(module, pair)` is 64 for one-direction, hidden = width D64 / D128 (flags
+`D128_GRANULE_64` / `D64_GRANULE_64`, default on) and 128 everywhere else; `training_pad(L, granule)` pads an off-grid length to the 64 grid
+(L 170 -> 192, not 256; the pad / cut copies remain for those lengths only). Bidirectional D64 / D128 and hidden-twice calls keep the 128
+granule (not measured; no design model runs them: the one bidirectional design consumer, RFD4's psk TriMul, is off in this build and wide).
+`p_drop > 0` training (dropscale) is unaffected: `update_padded` passes the caller's draw, zero-extended, for any granule.
+
+Measured on an H100 (fwd + bwd of one module, one CUDA graph, alternating arms, 7 warm reps, spread <= 13 us): D128 L192 / 320 / 448 / 576
+405 -> 225 / 855 -> 493 / 1471 -> 879 / 2283 -> 1398 us (1.80 / 1.73 / 1.68 / 1.63x); D64 169 -> 95 / 335 -> 186 / 590 -> 321 / 915 -> 513 us
+(1.78 / 1.80 / 1.84 / 1.78x). The real captured Mosaic step (Boltz-2 trunk, 60-residue binder on PD-L1: 175 tokens, design bucket 64 = L 192,
+`FJE_TRIATTN_PAD=128`, same process, 7 warm reps): 212.3 -> 180.5 ms (1.176x, spread 0.1 ms); two separate processes of 150 steps each
+216.4-218.9 -> 185.9-186.0 ms; steady util (`window.py`, 100 ms smi) 99.99 / 100.0 %.
+
+### AlphaFold 2's four bias vectors: the `_c1` kernels (D128 and D64, 2026-12-14)
+
+AlphaFold 2 carries a bias on every linear layer of the update: `projection/bias` and `gate/bias`, each `[2 * d_hidden]`, and
+`output_projection/bias` and `gating_linear/bias`, each `[d_pair]`. No fold reaches them: they sit inside `sigmoid(...)` and inside
+the gated product, and the only exact weight-space fold uses `sum_c zhat_c = 0` (`W' = W + b v^T`,
+`v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is about 10x the weight it corrects, so bf16 loses about 7 bits to
+the cancellation. So the vectors are **in the kernels**, at both of AlphaFold-Multimer's widths: d_pair = d_hidden = **128** (the
+evoformer's 48 blocks and the extra-MSA stack's 4) and **64** (the template pair stack's 2). The two trains through different kernel
+families -- D128 `h100_single`, D64 `h100_uni_d64_b200gate` -- so each carries its own `_c1` members; inference is one family, the
+packaged K1 / K3, at both widths.
+
+**The contract.** Four fp32 vectors, nullable, in the parameter blocks' alignment padding, so `sizeof` does not move (K1Params 512,
+K3Params 768) and every caller that leaves them out packs null pointers:
+
+- `K1Params.bias_g` / `bias_p`, `[2 C_H]` fp32 **per plane channel** (`[0, C_H)` the left plane, `[C_H, 2 C_H)` the right -- the
+  order both the host-packed and the in-place weight streams give the blocks, since block `b` covers plane channels `CPB b ..`).
+- `K3Params.bias_og` / `bias_o`, `[C_Z]` fp32 per output channel.
+- B7 reads the front's four as ONE `[4 C_H]` vector in the **packed W1 row order** (`_h100_pack._pack_blocks`: a 64-row block is 32
+  gate rows then the 32 projection rows of the same channels), because its sources read the packed matrix row-wise; the host builds it
+  with the same pack the weights take (`h100_single.af2_bias_forms`) and unpacks the gradient with `af2_unpack_front_bias`.
+
+**Where the constant lands.** On the fp32 wgmma accumulator, before the gate -- so the engine rounds once where AlphaFold 2 rounds the
+linear's output to bf16 first. The lane -> channel map is the wgmma n layout and nothing else: in K1's epilogue this lane's channels of
+block `b` are `CPB b + 8 q + 2 (lane & 3) + {0, 1}` (`q < BW/16` the block's gate columns, `q + BW/16` the projection columns of the
+same channel); in K3's `stage` they are `BN (b0 + h) + 8 j + 2 (lane & 3) + {0, 1}`; in B1 element `j` sits at `wi 64 + cc(j)`, the
+same expression its dG / dP stores already use; in B7's `pair_glu`, at `8 (2 q + (j >> 1)) + 2 (lane & 3) + {0, 1}` of the source
+rank's 64 packed rows (`+ 32` for the projection half).
+
+**The gradients come free.** `db = sum_t dp_t` over the preactivation gradient, which both backward kernels already materialise:
+
+- B1 (`single_output/kernel.cu`): the column sums of the staged dG / dP planes -- the same bf16 bytes `dW_og` / `dW_o` contract --
+  two threads per column, 32 of the tile's 64 rows each, into the per-CTA partial (which grows 33024 -> 33280 floats, hence a
+  `single_reduce_c1` of its own).
+- B7 (`single_b7/joint.cu`): `pair_glu` accumulates the 8 gate and 8 projection columns a lane ever holds, and after the tile loop
+  the warpgroup reduces them by column **in a fixed thread order** through the CTA's spent weight tile (no shared atomics, so the sum
+  is the same every run) into `partb`; the cooperative grid reduction then sums over the clusters into `dbiasf [4 C_H]`.
+
+B7's own constants are **register-resident** (2026-12-14): the sixteen a lane ever adds -- its 8 gate and 8 projection columns of its
+source's 64 packed W1 rows -- are a function of `(source rank, lane)` and of nothing the tile loop changes, so `FrontBias<BIAS>` reads
+them once per CTA and carries them, instead of the first form's one `__ldg` per value per `pair_glu` (eight `float2` per call, every
+tile). `FrontBias<false>` is an empty struct, so the bias-free member asks for not one register, and the arithmetic is identical --
+the same adds in the same order, hence the same bits. `B7_BIAS_LDG=1` (`h100_single_b7.BIAS_LDG`, an ablation macro, 0 in every
+served build) compiles the first form back, so the two can be A / B'd in one process. Measured that way -- the B7 kernel ALONE, CUDA
+events around `h100_single.Plan.front_back`, 50 replays, one process, one set of inputs (`af2engine/scripts/r5_b7ab.py`):
+
+| L | bias-free `b7_joint` | `_c1`, constants in registers | `_c1`, one `__ldg` per value per `pair_glu` |
+|---|---|---|---|
+| 256 | 0.1069 ms | **0.1094 ms (+2.35 %)** | 0.1117 ms (+4.52 %) |
+| 512 | 0.3555 ms | **0.3637 ms (+2.31 %)** | 0.3687 ms (+3.70 %) |
+
+The registers take 2.1 % off B7 at L256 and 1.3 % at L512, and halve what the constants cost inside it (+4.5 % -> +2.3 %). The
+answer to "is B7 the residual 8.6 % of the backward" is **no**: with the constants read per call B7 carried 3.7-4.5 % of its own
+time, and it now carries 2.3 %, so B7 never held more than about a quarter of that figure. The rest is B1's (its two extra column
+sums and the longer per-CTA partial, which also lengthens `single_reduce_c1`) and the forward's K1 / save-K3. At the module level the
+change is inside the run-to-run noise of a graph replay (L215 forward + backward 0.4735 -> 0.4716 ms, where the bias-free control
+moved 0.4350 -> 0.4359 between the same two processes), which is why it was measured on the kernel.
+
+**Separate instantiations, never a runtime flag.** `BIAS` is a template parameter of `k1_body`, `k3_body`, `infer_k3_body`, B1's
+`body` and B7's `b7_body` (D128) and `AF2BIAS` of `b1_body`, `b2_body`, `fin_body` and the D64 `infer_k3_body` (D64 -- named
+`AF2BIAS` there and not `BIAS`, which in that file is `b1::BIAS`, the shared-memory offset of B1's staged constants; a template
+parameter of that name shadows it and `smem + BIAS` becomes `smem + (int)false` / `+ (int)true`), and the biased members
+carry the name field `_c1` (`tmn_k1_..._c1`, `tmn_k3_..._c1`, `save_k3_c1`, `single_b1_c1`, `single_output_c1`, `single_reduce_c1`,
+`b7_joint_c1`; `uni64_b1w_b7gate_c1`, `uni64_b2w_affinereg_c1` and its two siblings, `uni64_finw_b7gate_c1`). The bias-free kernels
+keep their instruction stream byte for byte, and a bias of exactly zero reproduces their output and every gradient bit for bit
+(checked on the GPU, both widths).
+
+**Routes.** `integrations/trimul_h100.af2_route`: `infer` (packaged K1 / K3, both widths), `train` (D128: native K1 + contraction +
+save-K3 forward, B1 + contractions + B7 backward; D64: packaged K1 + contraction + save-K3 forward, B1 + contractions + B2 + finish
+backward) and `train_padded` at a length that is not a multiple of 128, exactly as the bias-free call. The biased
+inference always takes the **packaged** K1 / K3: neither the port's any-L row-padded form (`ROWPAD_FROM`, D64 / D128 from L768 /
+L1000) nor its folded K3 has a slot for a per-channel constant, so above those lengths this costs the packaged path's speed, not a
+route. The B200-style port is untouched -- its epilogue already adds `vec[D + n] = sum_c W_nc beta_c` and a projection bias would be
+`vec[D + n] += b_n` in `_h100_pack.fold_into`, but its widths (D256 / D384 / D512) are not AlphaFold 2's, and its backward would still
+need the `sum_t dp_t` reduction `lnpart_sum_kernel` is.
+
+The biased tiles exist for the table's own defaults at (128, 128): K1 `(6, 32, 8, 2)` l2 with and without a token mask, K3
+`(3, 64, 8, 1)` (N <= 1536) and `(2, 64, 8, 1)`; and at (64, 64): K1 `(6, 32, 4, 1)` l2 (N <= 1536) and `(3, 64, 4, 1)` above, each
+with and without a mask, K3 `(2, 64, 4, 2)` (N <= 400) and `(2, 64, 4, 1)` above. A biased call therefore takes the deterministic
+`lookup`, not the pretuned cell -- those cells ranked the bias-free kernels. (Measured: that choice costs nothing. The bias-free module runs 0.0692 ms at L215 through
+the pretuned `choose` and 0.0691 ms pinned to the same table default, so the whole gap below is the constants, not the tile.)
+
+#### D64, the template pair stack: a second training family (`h100_uni_d64_b200gate`)
+
+Single-direction D64 training is **not** `h100_single` at another width -- it is the B200-style gate-gradient family: the packaged K1
+front, `save_k3_d64.cu`, then B1 (output side), two contractions, B2 (front recompute) and a fixed-order `finish`. So the D64 bias is
+three more `_c1` members, and two of them cost nothing in the tile loop:
+
+- **K1.** The same packaged `_c1` kernel the biased inference takes, at (64, 64): `h100_uni_d64_b200gate._front` already asks
+  `lookup("sm_90a", 64, 64, "b", N)` for its tile, so the biased training front *is* the biased inference front.
+- **save-K3** (`save_k3_d64.cu`, a width-parameterised copy of `output/save_k3.cu`): the same two `__ldg` of the output constants on
+  the fp32 accumulators before the bf16 rounding the saved planes carry.
+- **B1** (`uni_bwd_wg.cu`, `uni64_b1w_b7gate_c1`): **no inner-loop change at all.** The kernel already stages one fp32 constant per
+  output channel -- `pb[o] = (Wp bo)[o]` and `gb[o] = (Wg bi)[o] / 2`, the LayerNorm offsets folded through the weights -- and
+  `p = nhat Wp'^T + pb`, `g / 2 = xhat Wg'^T + gb` are exactly the preactivations AlphaFold 2's two output constants belong to. The
+  `_c1` member adds `b_o` to `pb` and `b_og` to `gb` once per CTA, 64 fp32 adds in the prologue, and nothing else moves: even the
+  output-LN backward's `pacc - pb` still recovers `nhat Wp'^T`. Its gradients are `dpsum` / `dglsum`, two `[64]` column sums the
+  kernel **already** reduces (for `dbo` / `dbi`, through one `m64n8k16` against a resident ones tile); the `_c1` member writes those
+  raw sums past its partial slot (8320 -> 8448 floats).
+- **B2** (`uni64_b2w_*_c1`): the front has no such constant to fold into -- its preactivations are `xn W1^T` with the LayerNorm
+  affine applied to `xn` -- so the `_c1` member stages the four constants as one `[256]` fp32 vector in the **permuted, gate-halved**
+  order the kernel already gives W1 itself (`unperm`, gate rows halved for `tanh(g / 2)`), reads this lane's two gate and two
+  projection values per half chunk from shared, and adds them to the recomputed accumulators. For the gradients it borrows B1's idea:
+  one extra `m64n8k16` per weight block against a resident `[8][64]` ones tile turns the bf16 scratch `dpre` the `dW1` contraction
+  already holds into its column sums, and they leave through the partial with the **same** `0.5` the `dW1` gate rows take (the
+  scratch's gate columns carry 2x the gradient, by the family's own convention). The ones tile and the `[256]` constants sit **past**
+  `b2::SMEM` (170560 -> 173056 B, still one CTA per SM), so no existing offset moves and the bias-free launch asks for no extra byte.
+- **finish**: `uni64_finw_b7gate_c1` reduces the two longer partials and writes the six bias gradients; the front's four come out
+  still packed and `h100_single.af2_unpack_front_bias` (width-generic) splits them.
+
+The biased D64 training call takes **B = 1**: its preparation builds the fp32 pair mask from one sample's tokens. Every AlphaFold 2
+caller of that width is B = 1; a larger batch keeps the pytorch reference.
+
+**What it is worth at D64.** CUDA-graph replay against AlphaFold 2's own jitted XLA at bf16, the template pair stack's
+`triangle_multiplication_outgoing` / `incoming` (`num_intermediate_channel` 64), one sample, forward and forward + backward:
+
+| L | direction | AF2 / XLA bf16 | engine BEFORE (the pytorch reference) | engine NOW (`_c1`) | bias-free D64 kernel |
+|---|---|---|---|---|---|
+| 215 | outgoing | 0.235 / 0.653 ms | 0.371 (0.63x) / 1.455 (0.45x) | **0.042 (5.6x) / 0.212 (3.1x)** | 0.038 / 0.189 |
+| 215 | incoming | 0.159 / 0.478 ms | 0.372 (0.43x) / 1.454 (0.33x) | **0.042 (3.8x) / 0.212 (2.3x)** | 0.038 / 0.188 |
+| 256 | outgoing | 0.287 / 0.729 ms | 0.470 (0.61x) / 1.942 (0.38x) | **0.046 (6.3x) / 0.160 (4.6x)** | 0.043 / 0.136 |
+| 256 | incoming | 0.189 / 0.534 ms | 0.470 (0.40x) / 1.939 (0.28x) | **0.046 (4.1x) / 0.159 (3.4x)** | 0.044 / 0.135 |
+
+So at this width the engine was **slower than AlphaFold 2 itself** on both passes, and is now 3.8-6.3x on the forward and 2.3-4.6x on
+the forward + backward. The constants cost 5.5-10.7 % of the forward and 12.3-17.9 % of the forward + backward against the bias-free
+kernel of the same shape -- a larger share than at D128, because at D64 the kernels are small enough that a per-CTA prologue and
+B2's extra `m64n8k16` per block are a visible fraction.
+
+#### The update without the residual: `forward(..., residual=False)` and the `_c1u` members (2026-12-14)
+
+An AlphaFold 2 trunk's pair activations are a **residual stream**. A block that writes `bf16(pair + update)` resolves the update only
+to `ulp(|pair|)`, so over the 48 evoformer blocks a small update is quantised against a large carrier: wiring the engine's bf16 pair
+kernels into the PyTorch AlphaFold 2 port drops the design gradient `d(pLDDT)/d(sequence)` from cosine **0.99788 to 0.837** against
+the JAX reference, where JAX against itself at the other matmul precision is 0.98820. It is not the kernels -- each is at or below its
+own bf16 reference, and on the engine's `pytorch` backend the connected gradient is the port's to 12 digits -- it is the rounding of
+the sum.
+
+`TriangleMultiplicationAF2.forward(pair, mask, dropout_p, residual=False)` returns the **update** instead, so a caller can keep the
+stream in fp32 and add there. The update comes out of K3's own fp32 accumulator with the output bias on it, rounded **once, to its
+own magnitude**. The route is the same at every width and on every path; only the final member changes:
+
+| path | residual member | update-only member |
+|---|---|---|
+| inference, both widths | `tmn_k3_..._c1` (`TMN_K3C`) | `tmn_k3_..._c1_u` (`TMN_K3CU`): the existing `UPD` parameter of `k3_body` |
+| D128 training forward | `save_k3_c1` (`output/save_k3.cu`) | `save_k3_c1u` (`NORESID`) |
+| D64 training forward | `save_k3_c1` (`d64_train/save_k3_d64.cu`) | `save_k3_c1u` (`NORESID`) |
+| D128 backward `dx` | `b7_joint_c1` | `b7_joint_c1u` (`NORES`: the identity term dropped) |
+| D64 backward `dx` | `uni64_b2w_*_c1` | `uni64_b2w_*_c1u` (`NORES`) |
+
+**Why the training forwards do not take `UPD`.** `infer_k3_body` has an update-only parameter already, but the save-K3's bulk-store
+training epilogue asserts `!UPD` (`static_assert(K3ST && MW_FUSED && !UPD, ...)`) -- it is the store path the saved activations need --
+and `UPD` also changes the z-chunk release schedule, which the producer's barriers are built around. So the update-only member takes a
+flag of its own, `NORESID`, which drops **only the residual read**: `zr` stays the zero it is initialised to, `residual_bf16x2(0, ov)`
+is `ov`, and every barrier, every save and the whole release schedule are the residual path's, instruction for instruction.
+
+**The backward.** With `residual=False` the module's output IS the update, so `dx` is the update's own gradient: the identity term --
+B7's `+ res` on the dx store, B2's `dy` addend in `fmaf(rs, ..., dy)` -- belongs to the caller's own add and is compiled out. B1, the
+contractions and the finish are the same members either way, and so is every **parameter** gradient: the residual touches `dx` alone
+(checked, `torch.equal`, both widths).
+
+**Never a silent fallback.** `_h100_infer_kernel.k3` already fell back to the residual kernel when a unit carried no `_u` member --
+harmless for its other callers, whose output is the same number either way, and a defect here: the caller would believe it held the
+update and add the residual a second time. `require_update=True` (set by `h100_inference.inference_update` alone) makes that case
+raise.
+
+**What it buys, measured** (`af2engine/scripts/r11_carrier.py`, L256, rms of the update against an fp64 reference; "recovered" is what a
+caller without the flag can do, `(pair + update) - pair` differenced in fp32; LayerNorm is scale-invariant, so the carrier moves and
+the update does not):
+
+| carrier | D128 direct | D128 recovered | ratio | D64 direct | D64 recovered | ratio |
+|---|---|---|---|---|---|---|
+| 1 | 0.00403 | 0.00537 | 1.33x | 0.00451 | 0.00603 | 1.34x |
+| 4 | 0.00402 | 0.01250 | 3.11x | 0.00451 | 0.01451 | 3.22x |
+| **17.7** (the design path's incoming median) | 0.00403 | 0.05133 | **12.75x** | 0.00451 | 0.06010 | **13.33x** |
+| **20.4** (its outgoing median) | 0.00402 | 0.05894 | **14.64x** | 0.00450 | 0.06906 | **15.33x** |
+| 64 | 0.00402 | 0.17924 | 44.6x | 0.00451 | 0.20967 | 46.5x |
+| 256 | 0.00402 | 0.53906 | 134x | 0.00451 | 0.59410 | 132x |
+| 4096 | 0.00402 | 0.96648 | 240x | 0.00451 | 0.97223 | 215x |
+
+The direct form is **flat** -- 0.0040 at D128, 0.0045 at D64, the kernel's own bf16 floor, whatever the carrier -- while the recovered
+form degrades in proportion to it, until at carrier 4096 the recovered update is noise (rms 0.97 of the signal itself). Both
+directions agree to the third digit. The honest headline is the middle of that table: at the carrier the AlphaFold 2 trunk actually
+runs, the update is resolved about **13-15x** better, and the ratio is bounded below by the kernel's own error, not by the flag.
+
+**`residual=True` is unchanged**, down to the SASS. Every member the residual path takes is a different instantiation in the same
+cubin, and that was proved without a GPU: `af2engine/scripts/r10_sass.py` compiles HEAD's version and the new version of each touched
+source with the flags its own builder passes, and `cuobjdump -sass` them -- `single_b7/joint.cu`, `single_output/kernel.cu`,
+`output/save_k3.cu`, `d64_train/save_k3_d64.cu`, `d64_train/uni_bwd_wg.cu` (both its builds) and the packaged (128, 128) and (64, 64)
+units: **every pre-existing kernel byte-identical**, with exactly the new `_c1u` member added (two per inference unit). That check is
+what caught the `UPD` static assertion above, before any of it reached a GPU or another agent's job.
+
+**Checked at D64** (`tests/gpu/test_trimul_af2_bias_h100.py`, both directions, L256 `train` and L215 `train_padded`): with every bias
+exactly zero the `_c1` kernels reproduce the bias-free D64 kernels BIT FOR BIT -- the inference output, the training output, the input
+gradient and all ten shared parameter gradients (`torch.equal`, 4 cells x 13 comparisons). Against an fp64 gold with the RELEASED
+AlphaFold-Multimer v3 **template-pair-stack** parameters, the forward and every one of the seventeen gradients land at rms
+0.0014-0.0132, against 0.0022-0.0140 for the class's own bf16 pytorch statements -- the constant lands on the fp32 accumulator here
+too.
+
+**What the constants cost, and where they are read from.** First written as one `__ldg` per value per weight block, the bias cost
+24 % of the K1 + K3 forward (L215 0.0859 vs the bias-free 0.0691 ms). K1, K3 and B1 now stage their vectors in shared memory once per
+CTA, **past** the configuration's own `::SMEM` -- the host adds the bytes for a `_c1` launch and for nothing else (`k1_smem` /
+`k3_smem` / `h100_single_output.SMEM_BIAS`), so no existing offset moves, no bias-free launch asks for a byte more, and the arithmetic
+is unchanged (the accuracy table below is identical before and after). That leaves:
+
+| L | TriMul (graph) | forward | forward + backward |
+|---|---|---|---|
+| 215 | AlphaFold 2 bias (`_c1`) | 0.0733 ms | 0.472 ms |
+| 215 | bias-free kernel, same shape | 0.0693 ms (+5.8 %) | 0.435 ms (+8.6 %) |
+| 215 | the class's own bf16 statements | 0.568 ms | 2.360 ms |
+| 256 | AlphaFold 2 bias (`_c1`) | 0.0822 ms | 0.380 ms |
+| 256 | bias-free kernel, same shape | 0.0767 ms (+7.2 %) | 0.343 ms (+10.8 %) |
+
+**Against AlphaFold-Multimer's own jitted XLA at bf16** (what BindCraft runs; CUDA-graph replay against jit, one sample, one
+evoformer iteration's pair operations = 2 TriMul + 2 TriAttn + 1 Transition, the transition still the pytorch reference):
+
+| | AF2 / XLA bf16 | engine before (TriMul = reference) | engine with the bias kernels |
+|---|---|---|---|
+| L215 forward | 2.123 ms | 1.597 ms (1.32x) | **0.605 ms (3.51x)** |
+| L215 forward + backward | 5.460 ms | 6.975 ms (0.78x) | **3.198 ms (1.71x)** |
+| L256 forward | 2.143 ms | - | **0.615 ms (3.49x)** |
+| L256 forward + backward | 5.984 ms | - | **3.135 ms (1.91x)** |
+
+The triangle multiplication alone at L215 goes 0.412 -> 0.0733 ms forward (5.6x XLA) and 1.061 -> 0.472 ms forward+backward (2.25x).
+
+**Accuracy** with the RELEASED AlphaFold-Multimer v3 parameters against an fp64 gold, both directions, L256 (`train`) and L215
+(`train_padded`): the forward and every gradient -- the input, the six weights, the four LayerNorm affine tensors and the six biases --
+land at rms 0.0026-0.0091, closer to fp64 than the class's own bf16 pytorch statements (0.0031-0.0133) on nearly every quantity.
+
+The `(pair.shape[-1] > 128 and pair.shape[1] > 1024)` line of `_serves_one` is **not** a cap on D256 training: `_serves_one` returns
+through `_b200style_serves` before reaching it at D256 / D384 / D512, so those widths train at every multiple of 128 up to
+`MAX_TRAINING_LENGTH` (measured: D256 grad at L 1152 and L 1280 both route `train`). The line only binds a D256+ module that the port
+refuses for another reason.
+
 ### Packaged K1 / K3 (inference, D64 / D128, single D256 at short L)
 
 `h100_inference.py`, `_h100_infer_kernel.py`, `inference/tmn_kernels.cuh`: one kernel family parameterised over C_Z x C_H in
@@ -540,3 +812,47 @@ all four on vs all four off, separate processes (2026-12-16):
   tiles need private rings (the same doubled stream); a multicast cluster is one 128 tile in two CTAs (same wave count), and the 64-granular residual of the
   dynamic claim is about 3.5 us of 248 (100.5 us measured against 800 x 16 us / 132 = 97 us).
 
+
+## D128 row-padded plane: wave quantisation and the live-rows plane (rejected, 2026-12-24)
+
+K1 / B1 / B7 walk the plane in 64-token tiles (R x Lp / 64 tiles, one persistent CTA per SM, 132 SMs; K3: ceil(R / 2) x Lp / 64 tiles of 128 tokens, 4 per SM). At R = 240 (Lp = 256)
+that is 960 tiles = 7.27 waves, at R = 256 1024 = 7.76 waves: both 8 waves (K3: 480 / 512 tiles, 4 waves both), so the 16-row extent gains almost nothing on them
+(per-call, one block, frozen fwd + bwd, H100: b7 103.9 -> 99.2 us, b1 74.7 -> 74.3, k1 36.1 -> 35.6, k3 31.7 -> 31.3 us). Verified in `h100_single_output.py` / `h100_native.py` /
+`h100_single_b7.py` (grid = min(tiles, SMs x occupancy), tile = blockIdx + t x gridDim).
+
+The only way to drop a wave is R <= 231 (7 x 132 x 64 / 256 tiles), e.g. the 229 live tokens of a 240-row extent as R = 230: B1 74.3 -> 64.9 us (7 waves, -13 %), b7 99.2 -> 94.4, k1 35.6 -> 33.8,
+k3 31.3 -> 29.8. It is a net loss: R = 230 is not a multiple of 8, so the plane contractions run cuBLAS's align-2 `cutlass_80` kernels (3 x ~29 us instead of 3 x ~17 us), and the L - R dead rows and the strip
+columns R..L-1 (now STORED, hence must be finite) need fix-up launches (dead rows y = x / dx = dy, zeroed strip of dl / dr): the call goes 316 -> 349 us, and the BoltzDesign1 step at 229 tokens goes 1.023x -> 0.979x
+against the 64 bucket. R = 232 (align 8) keeps 8 waves (928 tiles > 924). A finer tile (32 tokens) would need new wgmma tilings of B1 / B7 (m64 tiles today). Patch: `docs/h100/rejected/trimul_d128_live_rows_plane.diff`
+(`rowpad_d128_scope(live=...)`, `Plan.clip`; tests passed against float64: rms / max equal to the full-rows plane).
+
+
+## D128 flat tight-extent form: the pair's own L x L tokens (e-b1bd, 2026-12-24)
+
+`trimul_h100.update_flat_d128` (served inside `rowpad_d128_scope`, i.e. only for a caller whose pair extent is tight inside the 64 bucket; `FJE_TRIMUL_FLAT_D128=0` switches it off):
+a square pair of L % 16 == 0 rows (L not a multiple of 64) runs the native one-direction D128 kernels on its own L x L tokens, `h100_single.Plan` at n = L (its `n % 64` check is `n % 16`
+for a plane-free call), no key padding and no plane. Why that is exact: the frozen B1 and B7 members (`single_b1_nowg`, `b7_joint_nowg`) walk the pair token-flat
+(`tile = blockIdx.x + t x gridDim.x`, `row = tile x 64`; tensor maps over the flat [L^2, 128] tokens), so a 64-token tile may straddle a pair row; the only per-key
+operand of B1 is the dropout scale (`ds_rows`, rows `row % L + r`): the route is dropout 0, `ds` is ones with 64 extra rows (`_d128_forms(ds_extra=64)`), so a straddling tile reads ones (in bounds)
+where the per-token key would have wrapped. K1 / save-K3 are row-structured (tile = 1 row x 64 keys / 2 rows x 64 keys): the partial last key tile (48 of 64 keys at L240) is
+the tensor maps' extent clip (the same clip the unpadded form already used); the contractions are the square `_h100_bmm` ones at L. Nothing in a `.cu` file or a prebuild key changed.
+
+Tiles at L240: B1 / B7 900 (6.8 waves of 132, 7 rounds) instead of the plane's 960 (7.3 waves, 8 rounds); the 256 bucket 1024 (8 rounds). B7's 16 clusters deal 57 / 56 tiles each (60 on the plane).
+Kernel table of the BoltzDesign1 229-token step (one captured step, ms, graph replay; bucket 256 -> plane 240 x 256 -> flat 240 x 240): `b7_joint_nowg` 13.87 -> 13.10 -> 12.40, `single_b1_nowg` 9.71 -> 9.58 -> 8.63,
+`width_k1` 4.90 -> 4.73 -> 4.59, `save_k3` 4.40 -> 4.36 -> 4.31, the three plane contractions 7.57 -> 6.70 -> 6.62; kernel sum 123.25 -> 120.33 -> 118.35.
+
+Accuracy (`tests/gpu/test_trimul_flat_d128.py`, 26 passed in 7 s: L 144 / 176 / 208 / 240 / 272 / 304, both directions, full and partial masks, trainable and frozen weights, a captured pair of blocks): y, dx and every
+parameter gradient against float64 have the same rms / max as the row-padded plane's, to the printed digits (L240 frozen: y rms 3.14e-3 / max 2.66e-2, dx rms 1.006e-3 / max 8.32e-3 both routes).
+
+Whole step (BoltzDesign1 229 tokens = extent 240 against the 64 bucket 256, same-process alternating, 7 warm reps, spread <= 1.2 %): 122.895 -> 118.702 ms = **1.035x** (plane form 1.018-1.023x). The plane against the flat form,
+same process: 229 120.32 -> 118.43 ms (-1.6 %), 197 (extent 208) 107.24 -> 103.62 ms (-3.4 %); 197 against the 64 bucket 124.57 -> 103.55 = 1.203x, 261 (extent 272, process-alternating, 3 rounds) 210.3 / 211.8 / 210.3 -> 177.0 / 177.0 / 175.5 ms = 1.19x.
+Not reached: 1.05x at 229 (needs ~117.0 ms). What is left at 240 is wave quantisation of kernels outside this family: the triangle-attention kernels (`triattn_*`, `tri_head_bwd`, `tri_gate_bwd`, `tri_front`, `tri_tail`: ~50 ms
+of the step, 8 rounds at 240 and at 256 alike, `triattn_bwd_kv` is even 9.1 -> 10.6 ms at 240: 480 full + 480 half-empty 64-key tail tasks) and the D128 Transition (below).
+
+D128 Transition at M = 57600 rows (450 128-row tiles = 3.4 waves, 4 rounds; 512 tiles = 3.9 waves, 4 rounds at 256): the zero gain is the same quantisation. A tile is latency-bound (LayerNorm + a weight stream that does not shrink with the rows), so the
+64-row `tail` build that cuts the leftover tiles measured SLOWER than the plain schedule (`fused_sm90a.TAIL_BALANCE`, off; L192 n4 52.5 vs 42.0 us) and the saving (training) forward has no 64-row build at all (`t64_applies`: `save` -> ''); to drop a round it needs <= 396 tiles = 211 rows at L240,
+which the live rows (229) do not allow. No Transition change was made.
+
+Other lengths (flat against the pre-change plane form, same process unless stated; ms): BoltzDesign1 197 (extent 208) 107.24 -> 103.62; 261 / 325 (extents 272 / 336, process-alternating): 325 old 294.9 / 294.95, plane 249.5 / 249.4, flat 244.0 / 242.5 (1.21x against the 64 bucket);
+Mosaic 131 (extent 144) 72.02 -> 69.09, 195 (extent 208) 105.90 -> 102.29, 259 (extent 272, process-alternating, 2 rounds) 181.2 / 180.7 -> 177.3 / 177.3. No length regressed. Multiples of 64 do not take the route: BoltzDesign1 192 old 88.340 vs new 88.275 ms (1.0007x);
+at 256 the two arms run the same kernels and read 124.76 vs 127.22 (the second-built graph of an in-process pair runs 1-3 % slower in this harness, the effect noted for the triangle-attention A/Bs).

@@ -4,6 +4,7 @@ and the input / table ranges. Run eagerly (``--no-compile``) so every call passe
 
     python diag_atom_calls.py --model af3 --sizes 4 --no-compile [--out DIR]
 """
+from foldjet_engine import _switches as _sw
 
 import os
 import runpy
@@ -11,7 +12,7 @@ import sys
 
 for key in [k for k in os.environ if k.startswith("FOLDJET_ENGINE_") and "FP8" in k]:
     os.environ.pop(key)
-os.environ["FOLDJET_ENGINE_FP8"] = "safe"
+_sw.ENV["FOLDJET_ENGINE_FP8"] = "safe"
 
 import torch  # noqa: E402
 

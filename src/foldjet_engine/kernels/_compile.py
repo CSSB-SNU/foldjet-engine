@@ -183,8 +183,10 @@ def opaque(fake=None, *, name: str | None = None, mutates_args=()) -> Callable[[
         cached = _REGISTERED.get(qualname)
         if cached is not None:
             return cast(_F, cached)
-        op = torch.library.custom_op(qualname, _no_autocast(fn), mutates_args=mutates_args)
+        launcher = _no_autocast(fn)
+        op = torch.library.custom_op(qualname, launcher, mutates_args=mutates_args)
         op.register_fake(fake)
+        _launch_without_dynamo(op, launcher)
         # Keep the wrapped function reachable. `custom_op` returns a `CustomOpDef` whose
         # `__call__` is `(*args, **kwargs)`, so the launcher's real parameters disappear: nothing
         # -- not `inspect.signature`, not a type checker -- can then tell that a caller left out a
@@ -203,7 +205,59 @@ def opaque(fake=None, *, name: str | None = None, mutates_args=()) -> Callable[[
     return decorate
 
 
-def device_constant(fn):
+#: Where a ``CustomOpDef`` keeps its per-device launchers, and the key ``custom_op`` files the default one under
+#: (``torch/_library/custom_ops.py``: ``self._backend_fns[device_type] = wrapped_fn``, reached from ``custom_op`` with
+#: ``device_types=None``). :func:`_launch_without_dynamo` replaces that entry, so a torch release that renames either
+#: fails ``tests/cpu/test_dynamo_free.py`` rather than silently putting the import back.
+_BACKEND_FNS = "_backend_fns"
+_DEFAULT_DEVICE: str | None = None
+
+
+def _launch_without_dynamo(op: Any, launcher: Callable[..., Any]) -> None:
+    """Take ``torch._disable_dynamo`` off ``op``'s launcher, keeping it for the one case that needs it.
+
+    ``CustomOpDef.register_kernel`` wraps every launcher in ``torch._compile._disable_dynamo``, whose FIRST CALL does
+    ``import torch._dynamo`` -- 0.40 s of Dynamo plus 0.07 s of ``torch.onnx``, paid once by every process that launches
+    a single engine kernel, inference included. It is the last of the three places that pulled a compiler into a run that
+    never compiles (the other two: :func:`device_constant` above and ``_launch_config.choose``).
+
+    The wrapper's own body is two lines -- pick ``_init_fn`` if this device's kernel was disabled, else the launcher --
+    and neither needs Dynamo. The import is there so that a frame Dynamo is TRACING is not traced into. So torch's
+    wrapper is kept for exactly that case: ``torch.compiler.is_compiling()`` is true only under a trace and costs an
+    attribute read, and ``set_kernel_enabled`` is honoured by deferring whenever anything is disabled. Everything else
+    calls the launcher straight through, which is what the wrapper would have done.
+
+    Opaqueness is unaffected: it comes from the op's registered fake (``register_fake`` in :func:`opaque`), not from this
+    wrapper, so a compiled graph still sees one node and still calls this at run time, outside any trace.
+
+    A torch whose launchers do not live in :data:`_BACKEND_FNS` is left exactly as it is -- slower, never wrong.
+    """
+    launchers = getattr(op, _BACKEND_FNS, None)
+    if not isinstance(launchers, dict) or _DEFAULT_DEVICE not in launchers:
+        return
+    guarded = launchers[_DEFAULT_DEVICE]
+
+    @functools.wraps(launcher)
+    def launch(*args: Any, **kwargs: Any) -> Any:
+        if torch.compiler.is_compiling() or getattr(op, "_disabled_kernel", None):
+            return guarded(*args, **kwargs)
+        return launcher(*args, **kwargs)
+
+    launchers[_DEFAULT_DEVICE] = launch
+
+
+#: The attribute ``torch._dynamo.assume_constant_result`` sets, which is the whole of what that function does
+#: (``torch/_dynamo/decorators.py``: ``fn._dynamo_marked_constant = True; return fn``). :func:`device_constant` sets it
+#: here instead of calling through, because calling through imports ``torch._dynamo`` AT DECORATION TIME -- 0.41 s of
+#: ``torch._dynamo`` plus 0.07 s of ``torch.onnx`` (which Dynamo's polyfill loader pulls in), paid by every process that
+#: imports ``foldjet_engine.modules`` whether or not it ever compiles anything. Nothing else about the marker changes:
+#: it is the same attribute on the same function object, read by Dynamo at trace time exactly as before.
+#: ``tests/cpu/test_dynamo_free.py`` checks this name against torch's own function, so a torch release that renames
+#: it fails a test rather than silently un-marking every constant in the package.
+_MARKED_CONSTANT = "_dynamo_marked_constant"
+
+
+def device_constant(fn: _F) -> _F:
     """A per-GPU lookup that is a CONSTANT to the compiled graph.
 
     Dynamo evaluates ``fn`` once at trace time and inlines the result, so a device-property query
@@ -212,5 +266,10 @@ def device_constant(fn):
     committed launch-config tables (``kernels/_launch_config.py``). A recompile re-evaluates it, so a value that legitimately changes
     between runs is still picked up -- but one that changes DURING a run would be missed, which is
     exactly why this is not the default for anything shape-dependent.
+
+    The marker is set directly (:data:`_MARKED_CONSTANT`) rather than through
+    ``torch._dynamo.assume_constant_result``, which is that function's entire body: importing Dynamo to set one attribute
+    would make every process that imports this package pay for a compiler it may never run.
     """
-    return torch._dynamo.assume_constant_result(fn)
+    setattr(fn, _MARKED_CONSTANT, True)
+    return fn

@@ -7,6 +7,7 @@ expand + SwiGLU of ``gemm_swiglu2_sm100.cu`` with e4m3 operands and the scales a
 block are the H100 ones."""
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -19,10 +20,10 @@ import torch
 _dir = Path(__file__).parent
 #: extra -D flags of the expand cubin (SIG_TANH (default): tanh.approx sigmoid in the epilogue -- below the e4m3 operand error, -7 % kernel
 #: time)
-DEFS = tuple(d for d in os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_DEFS", "SIG_TANH").split() if d)
+DEFS = tuple(d for d in _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_DEFS", "SIG_TANH").split() if d)
 #: CTAs (2 per tile pair) of the expand grid; None = every SM. FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS (experiments: the parallel block runs
 #: the transition beside the attention core)
-GRID_CTAS = int(os.environ["FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS"]) if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS") else None
+GRID_CTAS = int(_sw.ENV["FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS"]) if _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS") else None
 
 
 @functools.lru_cache(maxsize=None)

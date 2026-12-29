@@ -201,10 +201,10 @@ def _check_native_fp32(module, single, cond, pair, compute_dtype):
         or single.shape[0] < 1
         or single.shape[1] != 1
         or single.shape[2] < 64
-        or single.shape[2] % 64
+        or single.shape[2] % _row_tile(module, single)
         or single.shape[3] not in (768, 1024)
     ):
-        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 64")
+        raise ValueError("Hopper FP32 token inference requires [A,1,L,768 or 1024] with L a multiple of 16 (a tight extent; 64 for the 1024 width)")
     A, _, L, _ = single.shape
     if (
         cond.ndim != 4
@@ -315,7 +315,31 @@ def serves(module, single, cond, pair, compute_dtype=None, extra=None):
 
         idx = single.device.index if single.device.index is not None else torch.cuda.current_device()
         return sm100.inference_core_supported(single.dtype, _pad8(single.shape[2]), d, a.n_head, idx)
-    return cap == (9, 0) and single.shape[2] % 64 == 0 and (a.n_head, d) in LAYOUTS
+    # H100: L a multiple of 64 (the gated cores -- bf16 and TF32 -- and the SwiGLU GEMM mask a last 64-row tile of a 128-row tile)
+    return cap == (9, 0) and single.shape[2] % _row_tile(module, single) == 0 and (a.n_head, d) in LAYOUTS
+
+
+def _row_tile(module, single) -> int:
+    """The row multiple this block's fused inference serves: the tight tile for the verified 16 x 48 layout (d 768; fp32 only at pair 128), else the length tile."""
+    if (module.attention.n_head, single.shape[-1]) == (16, 768) and (single.dtype is torch.bfloat16 or module.attention.to_bias.weight.shape[1] == 128):  # (fp32 at pair 256 / 512: its pair-bias rows take L % 32 / 64)
+        return tight_tile(single.dtype, single.device)
+    return length_tile(single.dtype, single.device)
+
+
+def tight_tile(dtype: torch.dtype, device: torch.device | int | None = None) -> int:
+    """The finest row extent the fused inference block serves INSIDE a design bucket: 16 on an H100, bf16 and fp32 (64-row attention tiles over a partial last key block
+    -- ``attn_fwd_tl.cu`` / ``attn_tf32_tl.cu`` -- and the any-row-count SwiGLU GEMM, ``gemm_swiglu_tl_sm90.cu``; the other kernels take any row count), else ``length_tile``. A caller whose
+    step may run tight (a ``tight_extent`` spec key) pads to this instead of the bucket."""
+    if dtype in (torch.bfloat16, torch.float32) and torch.cuda.get_device_capability(device) == (9, 0):
+        return 16
+    return length_tile(dtype, device)
+
+
+def length_tile(dtype: torch.dtype, device: torch.device | int | None = None) -> int:
+    """The multiple of tokens the fused inference block serves on ``device``: 64 on an H100 (bf16 and fp32: the gated cores and the SwiGLU GEMM
+    run 128-row tiles whose last tile may hold 64 real rows), 128 otherwise (other cards). A caller that pads a design bucket (64) to the
+    block's tile reads it here."""
+    return 64 if dtype in (torch.bfloat16, torch.float32) and torch.cuda.get_device_capability(device) == (9, 0) else 128
 
 
 def _variant_default() -> tuple[float, ...]:

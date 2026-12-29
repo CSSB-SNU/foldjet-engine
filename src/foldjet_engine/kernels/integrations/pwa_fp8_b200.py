@@ -9,6 +9,7 @@ every v value: no calibration, no guard); fp32 accumulation, bf16 o exactly wher
 # history: docs/version_history/kernels.integrations.pwa_fp8_b200.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import math
@@ -31,7 +32,7 @@ MIN_N: int | None = None
 #: RoseTTAFold3 5I28 n = 12 / 16 (compile + CUDA graphs) gave non-finite coordinates with this route and only with it (every other FP8
 #: route alone finite; ``safe`` without PWA finite, 0.90x bf16); its eager calls stay in range
 #: (max |v8| 20 of 448), the fault is in the captured replay, not localized yet
-B200_ON: bool = os.environ.get("FOLDJET_ENGINE_PWA_FP8_B200", "") == "1"
+B200_ON: bool = _sw.ENV.get("FOLDJET_ENGINE_PWA_FP8_B200", "") == "1"
 _CACHES: dict = {}
 STATS = _h.STATS
 

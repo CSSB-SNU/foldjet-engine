@@ -92,9 +92,16 @@ def render() -> str:
 
     names = sorted(modules.__all__, key=str.lower)
     classes = [(n, c) for n in names if inspect.isclass(c := getattr(modules, n, None)) and not issubclass(c, BaseException)]
-    from foldjet_engine.modules import mpnn
+    from foldjet_engine.modules import apnovo, esm_if1, mpnn
 
-    classes.append(("ProteinMPNN", mpnn.ProteinMPNN))  # its own subpackage: foldjet_engine.modules.mpnn
+    # the classes of the model subpackages (not re-exported by foldjet_engine.modules)
+    classes += [
+        ("APNovoDenoiser", apnovo.APNovoDenoiser),
+        ("ESMIF1", esm_if1.ESMIF1),
+        ("ESMIF1DecoderStep", esm_if1.ESMIF1DecoderStep),
+        ("ProteinMPNN", mpnn.ProteinMPNN),
+    ]
+    classes.sort(key=lambda item: item[0].lower())
     rows, sections = [], []
     for name, cls in classes:
         backend = issubclass(cls, BackendModule)

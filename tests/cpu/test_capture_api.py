@@ -70,6 +70,8 @@ NOT_WEIGHT_DERIVED = {
     "kernels/_capture.py:_HELD_BY_CAPTURES": "the forms capture_reads_eager captures read (held for the process: what live graphs read)",
     "kernels/_capture.py:_HELD_UNOWNED": "cache entries captures read with no static_inputs() handle open (cleared with the stores)",
     "kernels/_capture.py:_WEIGHT_CACHES": "the registry itself",
+    "kernels/trimul_inproj/cuda/h100_b200style.py:_KEEP": "the token mask of an unmasked row-padded TriMul call per (device, L, Lp): constants of the shape, not derived from weights",
+    "kernels/trimul_inproj/cuda/h100_b200style.py:_PM": "the [R, Lp] pair-mask plane of one of those masks (keyed on its pointer): not derived from weights",
     "kernels/_capture.py:_FORMS": 'registered below its definition: weight_cache("capture.forms", _FORMS)',
     "kernels/_capture.py:_LINEAGES": 'registered below its definition: weight_cache("capture.input_lineages", _LINEAGES)',
     "kernels/_nvcc.py:_KEY_OF": "extension build keys",
@@ -158,12 +160,15 @@ NOT_WEIGHT_DERIVED = {
     "kernels/rfd4_token/cuda/ops.py:_SIDE": "side streams",
     "kernels/rfd4_token/cuda/ops.py:_TICKETS": "zero ticket counters per device",
     "kernels/rfd4_token/cuda/ops.py:_SLOTS": "gradient buffer views of the live CondMods forward (popped in its backward)",
+    "modules/rfd4_embed.py:_LIMITS": "distance bin limits per (min, max, count, device): constants of upstream's config, not weights",
+    "modules/rfd4_seqfeat.py:_KEYS": "batch key names per factory name (strings)",
     "kernels/integrations/adaln_sm80.py:_SIDE": "side streams",
     "kernels/integrations/attention_pair_bias_sm80.py:_SIDE": "side streams",
     "kernels/integrations/pwa_wide_sm80.py:_SIDE": "side streams",
     "kernels/integrations/token_cond_sm80.py:_STACKS": "A100 token DiT stack: first block id -> the blocks (weak references) in call order",
     "kernels/trimul_inproj/cuda/sm80.py:_SIDE": "side streams",
     "kernels/transition/cuda/fused_generic_sm90a.py:_SIDE_STREAMS": "side streams",
+    "kernels/transition/cuda/af2_sm90a.py:_SIDE_STREAMS": "side streams",
     "kernels/transition/cuda/fused_fwd_sm80.py:_SMS": "SM count per device",
     "kernels/transition/cuda/fused_wide_sm80.py:_weight_streams": "side streams",
     "kernels/transition/cuda/fused_wide_sm80.py:_weight_streams2": "side streams",
@@ -234,6 +239,7 @@ def test_public_names():
     assert capture.static_inputs is _capture.static_inputs
     assert capture.clear_weight_caches is _capture.clear_weight_caches
     assert capture.refresh_static_inputs is _capture.refresh_static_inputs
+    assert capture.mutable_weights is _capture.mutable_weights
     assert set(capture.__all__) == {
         "StaleStaticInputs",
         "StaticTables",
@@ -241,6 +247,7 @@ def test_public_names():
         "mutable_weights",
         "refresh_static_inputs",
         "release_static_inputs",
+        "shared_form",
         "signature",
         "static_inputs",
         "static_weights",

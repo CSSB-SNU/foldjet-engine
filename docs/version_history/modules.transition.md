@@ -3,6 +3,44 @@
 Moved out of the source comments of `src/foldjet_engine/modules/transition.py` (de-duplicated, otherwise as written).
 Each entry: `- **N** (date): text`. Entries recorded before the per-card keys existed are listed under the key with the card in brackets.
 
+## TransitionAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class, `Transition(model="af2")`. AlphaFold 2's transition is LayerNorm -> Linear(+bias) ->
+  ReLU -> Linear(+bias) with the residual, not a SwiGLU: a separate class, not a flag on `Transition`. `n` is 4 in the evoformer and
+  the extra-MSA stack, 2 in the template pair stack; AlphaFold 2's `mask` argument is expanded and never used, so the class takes
+  none. `pytorch` only: the engine's Transition kernels fuse a SwiGLU over bias-free projections.
+
+### `cuda:h100_sm90`
+
+- **3** (2026-12-22, af2-nowg): `TransitionAF2`: the backward skips the parameter-gradient branch (the two dW GEMMs, the two bias column sums and
+  their stream join) when no parameter requires grad -- a design run descends the input only. `dx` is bit-identical. L 256, d 128 n 4,
+  fwd+bwd, CUDA graph: 336 -> 229 us. A call with a parameter requiring grad is unchanged.
+- **2** (2026-12-14, af2-transition-colsum): `db_1` is summed inside the `A_GATE` epilogue as per-CTA partials (a `__shfl_xor`
+  butterfly over the eight lanes of a column, the four warps through a `[4][NW]` shared scratch, one `[2 * grid][HID]` row per
+  consumer warpgroup, a fixed-order reduce on the parameter-gradient stream), so `dpre` is written once and read once instead of
+  three times; `colsum_kernel`, now `db_2` alone, reads 16 bytes a thread. The backward's values move by the one rounding the fused
+  sum no longer takes (`db_1` is summed from the fp32 accumulator). The parameter-gradient branch was the step's critical path --
+  `colsum` alone was 37-39 % of the backward's kernel time -- and is no longer. Against AlphaFold 2's jitted XLA at bf16 (H100, CUDA
+  graph replay, forward / forward+backward, ms): L 215 d 128 n 4 0.169 / 0.395 vs 0.070 / 0.245 (was 0.373), d 64 n 2 0.106 / 0.208
+  vs 0.031 / 0.117 (was 0.120); L 256 d 128 n 4 0.206 / 0.475 vs 0.095 / 0.318 (was 0.517, the one case that lost), d 64 n 2 0.110 /
+  0.301 vs 0.040 / 0.144 (was 0.159). The step is now 1.49 - 2.09x AlphaFold 2's at every width and length.
+- **1** (2026-12-14, af2-transition-kernel): new backend. `kernels/transition/cuda/af2_sm90a`: the generic Transition's persistent
+  wgmma skeleton (`generic_sm90a/tr90.cuh`, untouched) with four AlphaFold 2 epilogues -- bias + ReLU, bias + residual, the ReLU mask
+  read off the saved `h`, and the plain `d_xn` -- around the shared `ln_fwd` / `ln_bwd` row kernels; `dW_1` / `dW_2` by cuBLAS, `db_1` /
+  `db_2` by fixed-order column sums (on a second stream next to the `d_xn` -> `ln_bwd` chain; the same values). bf16 activations,
+  `d_hidden` a multiple of 64 up to 1024, hidden a multiple of 64, any row count. Against AlphaFold 2's jitted XLA at bf16 (H100, CUDA
+  graph replay, forward / forward+backward): L 215 d 128 n 4 0.171 / 0.397 -> 0.070 / 0.373 ms, d 64 n 2 0.105 / 0.202 -> 0.031 / 0.120;
+  L 256 d 128 n 4 0.201 / 0.465 -> 0.095 / 0.517, d 64 n 2 0.108 / 0.285 -> 0.040 / 0.159. Accuracy with the released multimer v3
+  weights is at or below the `pytorch` reference's own bf16 error on every output and gradient (read by rms: the `d pair` max is the
+  ReLU kink, 1.19e-1 here and 1.23e-1 in AlphaFold 2's own fp32 run).
+
+### `triton:h100_sm90`
+
+- **1** (2026-12-14, af2-transition-kernel): new backend. `kernels/transition/triton/af2`: the same five steps as portable Triton
+  kernels (fixed 64x64x64 tiles, no tuning table), the two weight-gradient products cuBLAS; any width, bf16 / fp16 / fp32.
+
 ## Transition
 
 ### version
@@ -222,3 +260,6 @@ Each entry: `- **N** (date): text`. Entries recorded before the per-card keys ex
   (kernels/transition/triton/main.ROUND_X_IN_KERNEL_SM100), the TF32 weight forms cached by address (kernels/_tf32.tf32_cached by_address).
 - **22** (2026-11-17, round 3 part 9, inference): fp32 inference with K > 128: the LayerNorm stores xn on the TF32 grid
   (layernorm/triton TF32_OUT, the same bits), no launcher rounding pass (one launch fewer).
+
+- (2026-12-23, o5frozen): the D128 H100 backward without weight role when no parameter requires grad (`kernels/transition/cuda/fused_sm90a`
+  `_bwd_frozen_launch`, `DW_REPL=0`); dx bit-equal, no judged case takes it: no `version` / `backend_versions` change.

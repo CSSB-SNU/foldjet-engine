@@ -2160,7 +2160,112 @@ std::vector<torch::Tensor> bwd2(torch::Tensor z, torch::Tensor m, torch::Tensor 
   return {dz, gs};
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Small parameter-side kernels of the training pass (one launch each instead of the cat / mul / pad / cast / sum glue):
+//   fold:   W' = [W_1 diag(w_1); W_2 diag(w_2)] zero padded to [HP, C]: fp32, bf16 and the bf16 transpose [C, HP]
+//   gzsum:  Gz = sum over the CTA partials [P, HP, C] (fixed order)
+//   unfold: dW_k = Gz_k diag(w_k), dw_k = colsum(W_k o Gz_k), written (or, with the add bit, added) into the given fp32 tensors
+struct FoldArgs {
+  const float* w[2];
+  const float* W[2];
+  float* dw[2];
+  float* dW[2];
+  int add;  // bit 2k: dw_k, bit 2k + 1: dW_k
+};
+__global__ void k_pb_fold(FoldArgs a, int g, int hg, int hp, int C, float* __restrict__ wp, __nv_bfloat16* __restrict__ wpb,
+                          __nv_bfloat16* __restrict__ wpt) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hp * C) return;
+  const int h = i / C, c = i % C;
+  float v = 0.f;
+  if (h < g * hg) { const int k = h / hg, r = h % hg; v = a.W[k][(size_t)r * C + c] * a.w[k][c]; }
+  wp[i] = v;
+  const __nv_bfloat16 b = __float2bfloat16(v);
+  wpb[i] = b;
+  wpt[(size_t)c * hp + h] = b;
+}
+// grid (C / 32, HP), 256 threads: 32 columns x 8 partial strides
+__global__ void __launch_bounds__(256) k_pb_gzsum(const float* __restrict__ gzp, int P, int hp, int C, float* __restrict__ gz) {
+  __shared__ float red[8][33];
+  const int cx = threadIdx.x & 31, py = threadIdx.x >> 5, c = blockIdx.x * 32 + cx, h = blockIdx.y;
+  float s = 0.f;
+  if (c < C)
+    for (int p = py; p < P; p += 8) s += gzp[((size_t)p * hp + h) * C + c];
+  red[py][cx] = s;
+  __syncthreads();
+  if (py == 0 && c < C) {
+    float t = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) t += red[j][cx];
+    gz[(size_t)h * C + c] = t;
+  }
+}
+__global__ void k_pb_unfold(FoldArgs a, const float* __restrict__ gz, int g, int hg, int C) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  for (int k = 0; k < g; k++) {
+    float s = 0.f;
+    const float wk = a.w[k][c];
+    for (int r = 0; r < hg; r++) {
+      const float v = gz[(size_t)(k * hg + r) * C + c];
+      s += a.W[k][(size_t)r * C + c] * v;
+      float* o = a.dW[k] + (size_t)r * C + c;
+      *o = ((a.add >> (2 * k + 1)) & 1) ? *o + v * wk : v * wk;
+    }
+    float* o = a.dw[k] + c;
+    *o = ((a.add >> (2 * k)) & 1) ? *o + s : s;
+  }
+}
+static FoldArgs fold_args(const std::vector<torch::Tensor>& ws, const std::vector<torch::Tensor>& Ws, int64_t C) {
+  TORCH_CHECK(ws.size() == Ws.size() && ws.size() >= 1 && ws.size() <= 2);
+  FoldArgs a{};
+  for (size_t k = 0; k < ws.size(); k++) {
+    TORCH_CHECK(ws[k].scalar_type() == torch::kFloat32 && Ws[k].scalar_type() == torch::kFloat32 && ws[k].is_contiguous() && Ws[k].is_contiguous());
+    TORCH_CHECK(ws[k].numel() == C && Ws[k].size(1) == C && Ws[k].size(0) == Ws[0].size(0));
+    a.w[k] = ws[k].data_ptr<float>(); a.W[k] = Ws[k].data_ptr<float>();
+  }
+  return a;
+}
+// -> (W' fp32 [HP, C], W' bf16 [HP, C], W'^T bf16 [C, HP])
+std::vector<torch::Tensor> pb_fold(std::vector<torch::Tensor> ws, std::vector<torch::Tensor> Ws, int64_t hp) {
+  const int64_t C = ws[0].numel(), g = ws.size(), hg = Ws[0].size(0);
+  FoldArgs a = fold_args(ws, Ws, C);
+  TORCH_CHECK(g * hg <= hp);
+  auto o = ws[0].options();
+  auto wp = torch::empty({hp, C}, o), wpb = torch::empty({hp, C}, o.dtype(torch::kBFloat16)), wpt = torch::empty({C, hp}, o.dtype(torch::kBFloat16));
+  const int n = (int)(hp * C);
+  k_pb_fold<<<(n + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(a, (int)g, (int)hg, (int)hp, (int)C, wp.data_ptr<float>(),
+      reinterpret_cast<__nv_bfloat16*>(wpb.data_ptr()), reinterpret_cast<__nv_bfloat16*>(wpt.data_ptr()));
+  return {wp, wpb, wpt};
+}
+torch::Tensor pb_gzsum(torch::Tensor gzp) {
+  TORCH_CHECK(gzp.scalar_type() == torch::kFloat32 && gzp.is_contiguous() && gzp.dim() == 3);
+  const int64_t P = gzp.size(0), hp = gzp.size(1), C = gzp.size(2);
+  auto gz = torch::empty({hp, C}, gzp.options());
+  k_pb_gzsum<<<dim3((unsigned)((C + 31) / 32), (unsigned)hp), 256, 0, at::cuda::getCurrentCUDAStream()>>>(gzp.data_ptr<float>(), (int)P, (int)hp,
+                                                                                                       (int)C, gz.data_ptr<float>());
+  return gz;
+}
+// outs: (dw_1, dW_1[, dw_2, dW_2]) fp32 contiguous; add: bit i adds into outs[i]
+void pb_unfold(torch::Tensor gz, std::vector<torch::Tensor> ws, std::vector<torch::Tensor> Ws, std::vector<torch::Tensor> outs, int64_t add) {
+  const int64_t C = ws[0].numel(), g = ws.size(), hg = Ws[0].size(0);
+  FoldArgs a = fold_args(ws, Ws, C);
+  TORCH_CHECK(gz.scalar_type() == torch::kFloat32 && gz.is_contiguous() && gz.size(1) == C && gz.size(0) >= g * hg && (int64_t)outs.size() == 2 * g);
+  for (int64_t k = 0; k < g; k++) {
+    for (int j = 0; j < 2; j++) {
+      const auto& t = outs[2 * k + j];
+      TORCH_CHECK(t.scalar_type() == torch::kFloat32 && t.is_contiguous() && t.numel() == (j ? hg * C : C), "unfold output");
+    }
+    a.dw[k] = outs[2 * k].data_ptr<float>(); a.dW[k] = outs[2 * k + 1].data_ptr<float>();
+  }
+  a.add = (int)add;
+  k_pb_unfold<<<(int)((C + 127) / 128), 128, 0, at::cuda::getCurrentCUDAStream()>>>(a, gz.data_ptr<float>(), (int)g, (int)hg, (int)C);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("pb_fold", &pb_fold, "W' fp32, bf16 and bf16 transpose");
+  m.def("pb_gzsum", &pb_gzsum, "Gz from its CTA partials");
+  m.def("pb_unfold", &pb_unfold, "dw, dW from Gz into fp32 tensors");
   m.def("bwd2", &bwd2, "backward, warp form: dz (+ dpass) and Gs = G rstd [HT, M] for Gz = Gs z");
   m.def("fwd", &fwd, "masked SDPA pair bias of 1-2 attention blocks on tensor cores");
   m.def("bwd", &bwd, "its backward: dz (+ dpass) and per-CTA Gz partials");

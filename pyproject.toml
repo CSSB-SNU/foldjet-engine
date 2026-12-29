@@ -147,6 +147,7 @@ markers = [
   "a100: needs an A100 (sm_80); skipped on other cards",
   "rtx5090: needs an RTX 5090 (sm_120); skipped on other cards",
   "slow: takes more than a few seconds (deselect with -m \"not slow\")",
+  "gpu_mem(gb): needs this much FREE device memory when the test starts (skipped, with the numbers, on a shared GPU that is too full)",
 ]
 
 # --------------------------------------------------------------------------------------------------------------------------- pyright

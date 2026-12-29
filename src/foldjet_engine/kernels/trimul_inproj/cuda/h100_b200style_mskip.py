@@ -19,6 +19,7 @@ spread over every CTA. Per-tile outputs do not depend on the order: results stay
                                 plan[2 + R :] the row-pair order (R = B N)
 """
 
+import contextlib
 import functools
 import hashlib
 import re
@@ -75,21 +76,49 @@ def _unit():
     return T.load_unit(str(T.compile_text(_SOURCE, flags)), "b200style_mskip")
 
 
+#: ``shared_plan`` on: one plan per scope (set False to make one per call, as before)
+SHARE = True
+_SHARED: list = []
+
+
+@contextlib.contextmanager
+def shared_plan(token_mask):
+    """Within the block every ``plan`` of a mask at this address and shape is the one plan made at the first call: a trunk pass (no autograd)
+    runs its TriMuls over one token mask, and the plan is a function of that mask only (7 pair updates x 2 TriMuls of an RFD4 pass: 14
+    launches of the plan kernel, one needed). The caller guarantees the mask is not written to inside the block. A graph captured inside
+    the block makes the plan in the graph, once per replay."""
+    if not SHARE or torch.is_grad_enabled():
+        yield
+        return
+    _SHARED.append([(token_mask.data_ptr(), tuple(token_mask.shape), token_mask.dtype), None])
+    try:
+        yield
+    finally:
+        _SHARED.pop()
+
+
 def plan(token_mask):
     """The skip plan of a bool token mask [B N] (contiguous; B N even)."""
     r = token_mask.numel()
     assert token_mask.dtype == torch.bool and token_mask.is_contiguous() and r % 2 == 0
+    shared = _SHARED[-1] if _SHARED else None
+    key = (token_mask.data_ptr(), tuple(token_mask.shape), token_mask.dtype)
+    if shared is not None and shared[0] == key and shared[1] is not None:
+        return shared[1]
     out = torch.empty((2 + r + r // 2,), device=token_mask.device, dtype=torch.int32)
     _unit().kernel("mw_mskip_plan").launch((1, 1, 1), (1024, 1, 1), [token_mask, out, r])
+    if shared is not None and shared[0] == key:
+        shared[1] = out
     return out
 
 
 def serves(x, mask, ds, direction, h):
-    """The skip contract: one direction at a (pair, hidden) of ``h100_b200style.HIDDEN_NE_WIDTH``, a contiguous bool token mask [B N], no
+    """The skip contract: one direction at a (pair, hidden) of ``h100_b200style.HIDDEN_NE_WIDTH`` or both at one of ``BIDIR_TUNED``, a contiguous bool token mask [B N], no
     dropout scale, N a multiple of 128."""
-    from .h100_b200style import HIDDEN_NE_WIDTH
+    from .h100_b200style import BIDIR_TUNED, HIDDEN_NE_WIDTH
 
-    return (direction in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH and ds is None and mask.dtype == torch.bool
+    shape = (x.shape[-1], h)
+    return ((direction in (1, 2) and shape in HIDDEN_NE_WIDTH or direction == 0 and shape in BIDIR_TUNED) and ds is None and mask.dtype == torch.bool
             and mask.is_contiguous() and mask.numel() == x.shape[0] * x.shape[1] and x.shape[1] % 128 == 0)
 
 
@@ -97,15 +126,18 @@ def serves(x, mask, ds, direction, h):
 # TMN_K1_SKIP 1: the forward K1 (masked row-pair tile: zero planes, zero LN_in statistics, zero z1 when skip_z1 is set -- the pair-write K1);
 # 2: the backward K1 (masked tile: zero dcat front columns [0, 4 C_H) and zero normalized input xn). K1Params gains the skip fields at its
 # end (skip builds only). The producer and consumer loops see the CTA's unmasked items only (n_iter), mapped through the row-pair order.
-_K1_FIELDS = """  int stats_t;
-#if TMN_K1_SKIP
+#: Inserted directly after ``K1Params``'s ``stats_t``, which is where the host packs them:
+#: ``h100_b200style_k1_uring.front`` emits ``[0, plan, None, None, None, 0]`` -- ``stats_t`` and then
+#: these five, in this order -- so they must stay the fields that follow it, ahead of anything added
+#: to the struct later (AlphaFold 2's ``bias_g`` / ``bias_p``, which that caller leaves unset).
+_K1_FIELDS = """#if TMN_K1_SKIP
   const int* skip_plan;            // h100_b200style_mskip.plan
   __nv_bfloat16* skip_z1;          // nullable: the pair-write K1's z1 [M][C_Z]
   __nv_bfloat16* skip_dcat;        // backward: dcat [M][ldcat]
   __nv_bfloat16* skip_xn;          // backward: xn [M][C_Z]
   int skip_ldcat;
 #endif
-};"""
+"""
 
 _K1_HELPERS = r"""
 #ifndef TMN_K1_SKIP
@@ -162,8 +194,12 @@ def _n_iter_skip(m):
 def patch_k1(source):
     """Add TMN_K1_SKIP to a (patched) tmn_kernels.cuh text; default builds (TMN_K1_SKIP 0) compile the unchanged K1 code. Apply after
     every other patch of the K1 body (its anchors are the final text). Cluster multicast (TMN_K1_MC > 1) is not supported."""
-    assert source.count("  int stats_t;\n};") == 1
-    source = source.replace("  int stats_t;\n};", _K1_FIELDS, 1)
+    from .h100_b200style_balance import drop_af2_bias_fields
+
+    source = drop_af2_bias_fields(source)  # (the skip build never instantiates BIAS; the host layout of these builds is the pre-AF2 one)
+    stats = "  int stats_t;\n"
+    assert source.count(stats) == 1
+    source = source.replace(stats, stats + _K1_FIELDS, 1)
     anchor = "// Rows of the slow token axis and the first token of row i's sample"
     assert source.count(anchor) == 1
     source = source.replace(anchor, "TMN_DEVI int k1_skip_rows(const K1Params& p) { return p.rows > 0 ? p.rows : p.N; }\n"

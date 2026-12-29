@@ -9,6 +9,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <stdint.h>
 
 typedef __nv_bfloat16 bf16;
@@ -482,8 +483,9 @@ __global__ void __launch_bounds__(128) k_cond_fwd(const bf16* __restrict__ cond,
   if (LANE == 0) rs[row] = r;
 }
 // dcond = RMS backward of dchat = sum_k dchs[k] wc[k], plus dcs (the output-scale Linears' input gradient, fp32)
+template <class OT>   // dcond fp32 or bf16 (the cond dtype: no cast kernel after)
 __global__ void __launch_bounds__(128) k_cond_bwd(const float* __restrict__ dchs, const bf16* __restrict__ cond, const float* __restrict__ rs,
-                                                  const float* __restrict__ wc, int K, const float* __restrict__ dcs, float* __restrict__ dcond, int M) {
+                                                  const float* __restrict__ wc, int K, const float* __restrict__ dcs, OT* __restrict__ dcond, int M) {
   ROW;
   float v[8], d[8], dot = 0.f;
   ld8(cond + (size_t)row * 256 + COL(0), v);
@@ -501,11 +503,13 @@ __global__ void __launch_bounds__(128) k_cond_bwd(const float* __restrict__ dchs
   dot = wsum(dot) / 256;
 #pragma unroll
   for (int k = 0; k < 8; k++) d[k] += r * (g[k] - v[k] * dot);
-  st8f(dcond + (size_t)row * 256 + COL(0), d);
+  if constexpr (sizeof(OT) == 4) st8f(dcond + (size_t)row * 256 + COL(0), d);
+  else st8(dcond + (size_t)row * 256 + COL(0), d);
 }
 // dwc[k][c] = sum_m dchs[k][m][c] cond[m][c] rs[m]: grid (C / 32, K), 256 threads = 32 columns x 8 row groups, fixed order
+struct RowOut { float* p[64]; int acc[64]; };   // per AdaLN k: its [256] output (accumulated into when acc[k])
 __global__ void __launch_bounds__(256) k_cond_dw(const float* __restrict__ dchs, const bf16* __restrict__ cond, const float* __restrict__ rs,
-                                                 float* __restrict__ dwc, int M) {
+                                                 RowOut dwc, int M) {
   __shared__ float red[8][32];
   const int c = blockIdx.x * 32 + (threadIdx.x & 31), rg = threadIdx.x >> 5, k = blockIdx.y;
   float acc = 0.f;
@@ -516,7 +520,7 @@ __global__ void __launch_bounds__(256) k_cond_dw(const float* __restrict__ dchs,
     float s = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; i++) s += red[i][threadIdx.x & 31];
-    dwc[k * 256 + c] = s;
+    float* o = dwc.p[k] + c; *o = dwc.acc[k] ? *o + s : s;
   }
 }
 
@@ -549,11 +553,11 @@ __global__ void __launch_bounds__(256) k_colsum(const T* __restrict__ in, int R,
 
 // several column sums in one launch: segment s = (in, R, C, ld, bf16?, out). Each CTA sums 64 columns over CS_RS rows into the workspace;
 // the last CTA of a column block (atomic ticket, reset after use) adds the row-split partials in order: one launch, deterministic.
-#define NCS 32
+#define NCS 64
 #define CS_RS 128
 struct ColArgs {
   const void* in[NCS]; float* out[NCS]; long long ld[NCS];
-  int R[NCS], C[NCS], bf[NCS], cta0[NCS + 1], wofs[NCS], cofs[NCS]; int n;
+  int R[NCS], C[NCS], bf[NCS], acc[NCS], cta0[NCS + 1], wofs[NCS], cofs[NCS]; int n;
 };
 __global__ void __launch_bounds__(256) k_colsum_multi(ColArgs a, float* __restrict__ ws, int* __restrict__ cnt) {
   __shared__ float red[32][64 + 1];
@@ -587,7 +591,7 @@ __global__ void __launch_bounds__(256) k_colsum_multi(ColArgs a, float* __restri
   if (threadIdx.x < 64) {
     float t = 0.f;
     for (int i = 0; i < 32; i++) t += red[i][threadIdx.x];
-    if (nrs == 1) { if (cb * 64 + threadIdx.x < C) a.out[s][cb * 64 + threadIdx.x] = t; }
+    if (nrs == 1) { if (cb * 64 + threadIdx.x < C) { float* o = a.out[s] + cb * 64 + threadIdx.x; *o = a.acc[s] ? *o + t : t; } }
     else wp[((size_t)rsi * ncb + cb) * 64 + threadIdx.x] = t;
   }
   if (nrs == 1) return;
@@ -603,7 +607,7 @@ __global__ void __launch_bounds__(256) k_colsum_multi(ColArgs a, float* __restri
   if (threadIdx.x < 64 && cb * 64 + threadIdx.x < C) {
     float t = 0.f;
     for (int i = 0; i < nrs; i++) t += __ldcg(wp + ((size_t)i * ncb + cb) * 64 + threadIdx.x);
-    a.out[s][cb * 64 + threadIdx.x] = t;
+    float* o = a.out[s] + cb * 64 + threadIdx.x; *o = a.acc[s] ? *o + t : t;
   }
   if (threadIdx.x == 0) cnt[a.cofs[s] + cb] = 0;
 }
@@ -698,10 +702,27 @@ void cond_fwd(at::Tensor cond, at::Tensor wc, at::Tensor chs, at::Tensor rs, dou
   TORCH_CHECK(cond.size(1) == 256 && M % 4 == 0 && cond.is_contiguous());
   k_cond_fwd<<<M / 4, 128, 0, S()>>>(CBF(cond), F32(wc), wc.size(0), BF(chs), F32(rs), M, (float)eps);
 }
-void cond_bwd(at::Tensor dchs, at::Tensor cond, at::Tensor rs, at::Tensor wc, at::Tensor dcs, at::Tensor dcond, at::Tensor dwc) {
+// dwcs[k]: fp32 [256] output of AdaLN k's norm weight gradient, added into when acc[k] != 0
+void cond_bwd_acc(at::Tensor dchs, at::Tensor cond, at::Tensor rs, at::Tensor wc, at::Tensor dcs, at::Tensor dcond, std::vector<at::Tensor> dwcs,
+                  std::vector<int64_t> acc) {
   int M = cond.size(0), K = wc.size(0);
-  k_cond_bwd<<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), F32(dcond), M);
-  k_cond_dw<<<dim3(256 / 32, K), 256, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(dwc), M);
+  TORCH_CHECK(K <= 64 && (int)dwcs.size() == K && (acc.empty() || (int)acc.size() == K));
+  RowOut ro;
+  for (int k = 0; k < K; k++) {
+    TORCH_CHECK(dwcs[k].scalar_type() == at::kFloat && dwcs[k].is_contiguous() && dwcs[k].numel() == 256);
+    ro.p[k] = F32(dwcs[k]); ro.acc[k] = acc.empty() ? 0 : (int)(acc[k] != 0);
+  }
+  if (dcond.scalar_type() == at::kFloat) k_cond_bwd<float><<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), F32(dcond), M);
+  else {
+    TORCH_CHECK(dcond.scalar_type() == at::kBFloat16, "dcond: fp32 or bf16");
+    k_cond_bwd<bf16><<<M / 4, 128, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), F32(wc), K, F32(dcs), BF(dcond), M);
+  }
+  k_cond_dw<<<dim3(256 / 32, K), 256, 0, S()>>>(F32(dchs), CBF(cond), F32(rs), ro, M);
+}
+void cond_bwd(at::Tensor dchs, at::Tensor cond, at::Tensor rs, at::Tensor wc, at::Tensor dcs, at::Tensor dcond, at::Tensor dwc) {
+  std::vector<at::Tensor> rows;
+  for (int k = 0; k < wc.size(0); k++) rows.push_back(dwc[k]);
+  cond_bwd_acc(dchs, cond, rs, wc, dcs, dcond, rows, {});
 }
 // in [batch][R][C] with row stride ld and batch stride bstride (elements) -> out [batch][C] fp32
 void colsum(at::Tensor in, int64_t batch, int64_t R, int64_t C, int64_t ld, int64_t bstride, at::Tensor out) {
@@ -711,16 +732,17 @@ void colsum(at::Tensor in, int64_t batch, int64_t R, int64_t C, int64_t ld, int6
   else k_colsum<float><<<g, 256, 0, S()>>>(F32(in), R, C, ld, bstride, F32(out));
 }
 // column sums of several [R, C] (row stride ld) bf16 / fp32 matrices into fp32 [C] outputs, one launch; cnt: int32 tickets, all zero
-void colsum_multi(std::vector<at::Tensor> ins, std::vector<at::Tensor> outs, at::Tensor cnt) {
+// accum[i] != 0: add segment i into its output instead of writing it
+void colsum_multi_acc(std::vector<at::Tensor> ins, std::vector<at::Tensor> outs, std::vector<int64_t> accum, at::Tensor cnt) {
   ColArgs a; a.n = ins.size(); a.cta0[0] = 0;
-  TORCH_CHECK(a.n <= NCS && outs.size() == ins.size());
+  TORCH_CHECK(a.n <= NCS && outs.size() == ins.size() && (accum.empty() || accum.size() == ins.size()));
   int wtot = 0, ctot = 0;
   for (int i = 0; i < a.n; i++) {
     const at::Tensor& t = ins[i];
     TORCH_CHECK(t.dim() == 2 && t.stride(1) == 1 && t.size(1) % 8 == 0 && t.stride(0) % 8 == 0);
     TORCH_CHECK(outs[i].scalar_type() == at::kFloat && outs[i].is_contiguous() && outs[i].numel() == t.size(1));
     a.in[i] = t.data_ptr(); a.out[i] = outs[i].data_ptr<float>(); a.ld[i] = t.stride(0); a.R[i] = t.size(0); a.C[i] = t.size(1);
-    a.bf[i] = t.scalar_type() == at::kBFloat16;
+    a.bf[i] = t.scalar_type() == at::kBFloat16; a.acc[i] = accum.empty() ? 0 : (int)(accum[i] != 0);
     const int ncb = (a.C[i] + 63) / 64, nrs = (a.R[i] + CS_RS - 1) / CS_RS;
     a.cta0[i + 1] = a.cta0[i] + ncb * nrs;
     a.wofs[i] = wtot; wtot += ncb * nrs * 64;
@@ -730,6 +752,7 @@ void colsum_multi(std::vector<at::Tensor> ins, std::vector<at::Tensor> outs, at:
   auto ws = at::empty({std::max(wtot, 1)}, ins[0].options().dtype(at::kFloat));
   k_colsum_multi<<<a.cta0[a.n], 256, 0, S()>>>(a, ws.data_ptr<float>(), cnt.data_ptr<int>());
 }
+void colsum_multi(std::vector<at::Tensor> ins, std::vector<at::Tensor> outs, at::Tensor cnt) { colsum_multi_acc(ins, outs, {}, cnt); }
 // segments: (src or None, numel) in order into dst (bf16, total numel)
 void cast_seg(std::vector<c10::optional<at::Tensor>> src, std::vector<int64_t> numel, at::Tensor dst) {
   SegArgs a; const int n = src.size();
@@ -781,20 +804,27 @@ void attn_fwd(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Te
   switch (N / 64) { FW(1) FW(2) FW(3) FW(4) FW(5) FW(6) FW(7) FW(8) default: TORCH_CHECK(false, "attention: N up to 512"); }
 #undef FW
 }
-template <int NB, int QS, class BT>
+template <int NB, int QS, class BT, class DT>
 static void bwd_launch_t(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
                        at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
   const int smem = 16384 + 2 * (16384 + 4096 * sizeof(BT)) + 8192 + 2 * 128 * 4;
-  auto k = k_attn_bwd<NB, QS, BT>;
+  auto k = k_attn_bwd<NB, QS, BT, DT>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), reinterpret_cast<const BT*>(bias.data_ptr()), F32(lse), F32(Dd), reinterpret_cast<BT*>(dbias.data_ptr()),
+  k<<<dim3(NB, H, B * QS), 128, smem, S()>>>(CBF(QK), CBF(P), CBF(dO), reinterpret_cast<const BT*>(bias.data_ptr()), F32(lse), F32(Dd), reinterpret_cast<DT*>(dbias.data_ptr()),
                                              F32(dqp), F32(dk), F32(dv), H, 0.125f * LOG2E, 0.125f);
 }
 template <int NB, int QS>
 static void bwd_launch(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias,
                        at::Tensor dqp, at::Tensor dk, at::Tensor dv, int B, int H) {
-  if (bias.scalar_type() == at::kFloat) bwd_launch_t<NB, QS, float>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
-  else bwd_launch_t<NB, QS, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  const bool d32 = dbias.scalar_type() == at::kFloat;
+  TORCH_CHECK(d32 || dbias.scalar_type() == at::kBFloat16, "dbias: fp32 or bf16");
+  if (bias.scalar_type() == at::kFloat) {
+    if (d32) bwd_launch_t<NB, QS, float, float>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+    else bwd_launch_t<NB, QS, float, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  } else {
+    TORCH_CHECK(!d32, "a bf16 bias takes a bf16 dbias");
+    bwd_launch_t<NB, QS, bf16, bf16>(QK, P, dO, bias, lse, Dd, dbias, dqp, dk, dv, B, H);
+  }
 }
 // the query split QS of the backward core = dk.size(0) = dv.size(0) (1, or 2 when N / 64 is even)
 void attn_bwd(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::Tensor lse, at::Tensor Dd, at::Tensor dbias, at::Tensor dqp,
@@ -807,10 +837,47 @@ void attn_bwd(at::Tensor QK, at::Tensor P, at::Tensor dO, at::Tensor bias, at::T
 #undef BW
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Grouped weight gradients: out_i [R, C] fp32 (row-major, contiguous) = A_i^T B_i for A_i [M, R] bf16 (row stride lda, the same for all i)
+// and B_i [M, C] bf16 (row stride ldb), as ONE cuBLAS pointer-array batched GEMM (beta 0: write; 1: add). The pointer arrays are written
+// on the device by a small kernel from its arguments (CUDA-graph safe: no host copy).
+#define WG_MAX 96
+struct WgPtrs { const void* a[WG_MAX]; const void* b[WG_MAX]; void* c[WG_MAX]; int n; };
+__global__ void k_wg_ptrs(WgPtrs p, const void** pa, const void** pb, void** pc) {
+  const int i = threadIdx.x;
+  if (i < p.n) { pa[i] = p.b[i]; pb[i] = p.a[i]; pc[i] = p.c[i]; }   // column-major: out^T [C, R] = B^T A
+}
+void wgrad_group(std::vector<at::Tensor> As, std::vector<at::Tensor> Bs, std::vector<at::Tensor> outs, int64_t add) {
+  const int n = (int)As.size();
+  TORCH_CHECK(n >= 1 && n <= WG_MAX && (int)Bs.size() == n && (int)outs.size() == n);
+  const int64_t M = As[0].size(0), R = As[0].size(1), C = Bs[0].size(1), lda = As[0].stride(0), ldb = Bs[0].stride(0);
+  WgPtrs p{};
+  p.n = n;
+  for (int i = 0; i < n; i++) {
+    TORCH_CHECK(As[i].scalar_type() == at::kBFloat16 && Bs[i].scalar_type() == at::kBFloat16 && outs[i].scalar_type() == at::kFloat);
+    TORCH_CHECK(As[i].size(0) == M && As[i].size(1) == R && As[i].stride(1) == 1 && As[i].stride(0) == lda, "A ", i);
+    TORCH_CHECK(Bs[i].size(0) == M && Bs[i].size(1) == C && Bs[i].stride(1) == 1 && Bs[i].stride(0) == ldb, "B ", i);
+    TORCH_CHECK(outs[i].is_contiguous() && outs[i].numel() == R * C, "out ", i);
+    p.a[i] = As[i].data_ptr(); p.b[i] = Bs[i].data_ptr(); p.c[i] = outs[i].data_ptr();
+  }
+  auto arr = at::empty({3 * n}, As[0].options().dtype(at::kLong));
+  void** base = reinterpret_cast<void**>(arr.data_ptr());
+  const void** pa = const_cast<const void**>(base);
+  const void** pb = const_cast<const void**>(base + n);
+  void** pc = base + 2 * n;
+  k_wg_ptrs<<<1, WG_MAX, 0, S()>>>(p, pa, pb, pc);
+  cublasHandle_t h = at::cuda::getCurrentCUDABlasHandle();   // on the current stream, with PyTorch's workspace
+  const float alpha = 1.f, beta = add ? 1.f : 0.f;
+  const cublasStatus_t st = cublasGemmBatchedEx(h, CUBLAS_OP_N, CUBLAS_OP_T, (int)C, (int)R, (int)M, &alpha, pa, CUDA_R_16BF, (int)ldb, pb,
+                                                CUDA_R_16BF, (int)lda, &beta, pc, CUDA_R_32F, (int)C, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  TORCH_CHECK(st == CUBLAS_STATUS_SUCCESS, "cublasGemmBatchedEx: ", (int)st);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("wgrad_group", &wgrad_group);
   m.def("r1_fwd", &r1_fwd); m.def("r1_bwd", &r1_bwd); m.def("qk_fwd", &qk_fwd); m.def("qk_bwd", &qk_bwd);
   m.def("r3_fwd", &r3_fwd); m.def("r3_bwd", &r3_bwd); m.def("r4_fwd", &r4_fwd); m.def("r4_bwd", &r4_bwd);
   m.def("swiglu_fwd", &swiglu_fwd); m.def("swiglu_bwd", &swiglu_bwd); m.def("attn_prep", &attn_prep);
-  m.def("attn_fwd", &attn_fwd); m.def("attn_bwd", &attn_bwd); m.def("cast_seg", &cast_seg); m.def("colsum", &colsum); m.def("colsum_multi", &colsum_multi);
+  m.def("attn_fwd", &attn_fwd); m.def("attn_bwd", &attn_bwd); m.def("cast_seg", &cast_seg); m.def("colsum", &colsum); m.def("colsum_multi", &colsum_multi); m.def("colsum_multi_acc", &colsum_multi_acc); m.def("cond_bwd_acc", &cond_bwd_acc);
   m.def("cond_fwd", &cond_fwd); m.def("cond_bwd", &cond_bwd);
 }

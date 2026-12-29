@@ -44,8 +44,9 @@ def a100(t: torch.Tensor) -> bool:
 
 
 def sm86(t: torch.Tensor) -> bool:
-    """A CUDA tensor on an RTX A5000 / A6000 (capability 8.6): the classes whose sm_80 kernels fit its 99 KB of shared memory route there to them
-    (the LayerNorm / RMSNorm row kernels, <= 64 KB). Device only: capture-safe."""
+    """A CUDA tensor on an RTX A5000 / A6000 (capability 8.6, card keys ``a5000_sm86`` / ``a6000_sm86``): the ``"cuda"`` backends of the
+    classes whose sm_80 kernels fit its 99 KB of shared memory (the LayerNorm / RMSNorm row kernels, <= 64 KB), and of those whose sm_80
+    sources have a build with the 99 KB shared-memory guards (``-DMWE_SM120``), route there to them. Device only: capture-safe."""
     return t.device.type == "cuda" and _devcap(t.device) == (8, 6)
 
 
@@ -53,12 +54,6 @@ def sm120(t: torch.Tensor) -> bool:
     """A CUDA tensor on a GeForce RTX 5090 (capability 12.0, card key ``5090_sm120``): the ``"cuda"`` backends of the classes that have
     sm_120a builds route there to them (the H100 and A100 paths are unchanged). Device only: capture-safe."""
     return t.device.type == "cuda" and _devcap(t.device) == (12, 0)
-
-
-def sm86(t: torch.Tensor) -> bool:
-    """A CUDA tensor on an RTX A5000 / A6000 (capability 8.6, card keys ``a5000_sm86`` / ``a6000_sm86``): the ``"cuda"`` backends of the classes whose
-    sm_80 sources have a build with the 99 KB shared-memory guards (``-DMWE_SM120``) route there to them. Device only: capture-safe."""
-    return t.device.type == "cuda" and _devcap(t.device) == (8, 6)
 
 
 def b200(t: torch.Tensor) -> bool:
@@ -276,7 +271,9 @@ class LayerNorm(_Fp32ParamsMixin, BackendModule, nn.LayerNorm):
         """Normalise in at least fp32 (a fp32-pinned affine never dtype-mismatches a bf16 activation; fp64 stays fp64); restore the
         activation dtype."""
         w = wide(input, *(p for p in (self.weight, self.bias) if p is not None))
-        return F.layer_norm(input.to(w), self.normalized_shape, self.weight, self.bias, self.eps).to(input.dtype)
+        weight = None if self.weight is None else self.weight.to(w)  # a no-op unless the input is wider than the fp32-pinned affine (fp64 input)
+        bias = None if self.bias is None else self.bias.to(w)
+        return F.layer_norm(input.to(w), self.normalized_shape, weight, bias, self.eps).to(input.dtype)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         shape = stream_shape(stream, samples=samples, length=length, depth=depth, width=self.normalized_shape[-1])

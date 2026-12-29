@@ -219,7 +219,7 @@ void run(torch::Tensor& x, torch::Tensor& wab, torch::Tensor& h, int64_t sms, bo
 }  // namespace
 
 // x [M, K] (row stride may exceed K), wab [2H, K] packed per 256-row tile (see the header), h [M, H]: all bf16, or all fp32
-// (TF32 tensor cores). M % 128 == 0, K % 64 (bf16) / 32 (fp32) == 0, H % 128 == 0. grid: min(tiles, sms).
+// (TF32 tensor cores). M % 64 == 0 (a last 64-row tile: zero-filled loads, clipped stores), K % 64 (bf16) / 32 (fp32) == 0, H % 128 == 0. grid: min(tiles, sms).
 // (A variant that also stored [a | b] for the training backward, through the same staging tile, measured 731 us at
 // M = 36864 against 380 for cuBLAS + the row pass: the extra stores serialise the epilogue. Not kept.)
 // up: Boltz-2's up-gate transition, h = silu(a) b u: wab [3H, K] packed per 192-row tile [Wa 64 | Wb 64 | Wu 64] (bf16, ht 64).

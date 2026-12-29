@@ -4,6 +4,7 @@ Kernel bodies are raw-PTX wgmma / TMA hand-CUDA in ``h100_sources/`` (no CUTLASS
 path (``b200_triattn.py``): front (LN + projections + bias) | attention core | tail (gate + out-projection + residual), and the
 matching backward.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.triangle_attention.cuda.h100_sm90.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -100,7 +101,7 @@ FP8_PV_D64 = False
 #: node: FP8 / fp16 core 1.12 at L128,
 #: 1.04-1.06 at L256-512, 1.01 at L768, 0.986 at L1024, 0.944 at L1536, 0.930 at L2048; docs/fp8.md).
 #: ``FOLDJET_ENGINE_TRIATTN_D64_MINS=<s>`` overrides it (0 = no gate)
-FP8_PV_D64_MIN_S = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_D64_MINS", "1024"))
+FP8_PV_D64_MIN_S = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_D64_MINS", "1024"))
 
 
 #: True: V on two e4m3 planes (hi, and the rounding residual x16 rounded again): V^T [B, N, H, 2, 32, S], PV on m64n72k32; the V rounding
@@ -573,15 +574,30 @@ def wide(d_pair: int, d_hidden: int, n_head: int) -> bool:
 
 
 def inference(
-    pair, lnw, lnb, w4, wb16, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None, fold=None
+    pair,
+    lnw,
+    lnb,
+    w4,
+    wb16,
+    wo16,
+    mask=None,
+    eps=1e-5,
+    trans=False,
+    out=None,
+    flip=False,
+    gate_bias=None,
+    out_bias=None,
+    fold=None,
+    update=False,
 ):
     """pair + TriangleAttention(pair) for the starting node, no grad: front (LN + projections + bias) -> core -> tail (gate +
     out-projection + residual).  w4, wb16 = pack_front(...); wo16 = Wo in bf16; `out`: a contiguous tensor like pair to write into.  ``flip``: the ending node (``trans``) takes its
     bias from the pair as it is (:func:`flip_bias`). ``gate_bias`` [128] / ``out_bias`` [C]: biases of the gate / out-projection
     (RoseTTAFold3), added to the front's gate and to the result.  At a ``WIDE`` width (w4, wb16, wo16, fold = ``_pack_params(..., lnw, lnb)``,
-    the wide pack) the call runs :func:`inference_wide`."""
+    the wide pack) the call runs :func:`inference_wide`.  ``update``: return the update alone (the
+    tail without the residual add: the biases on the fp32 accumulator, one rounding to the update's own magnitude), not ``pair + update``."""
     if pair.shape[-1] != C:
-        return inference_wide(pair, fold, w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias)
+        return inference_wide(pair, fold, w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, update)
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
     m = _mod()
@@ -678,13 +694,28 @@ def inference(
     if INFERENCE_TAIL_GATE:  # w4 = [Wq; Wk; Wv; Wg]: rows 3C.. are Wg (contiguous)
         gate = dict(wg=w4[3 * C :], lnw=lnw, lnb=lnb, eps=eps)
         return m.tri_tail(
-            empty.bfloat16(), o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), **gate
+            empty.bfloat16(),
+            o.view(-1, C),
+            x,
+            wo16,
+            empty.bfloat16(),
+            L,
+            trans,
+            out,
+            bo=fp32(out_bias),
+            gb=fp32(gate_bias),
+            update=update,
+            **gate,
         ).view(B, L, L, C)
-    return m.tri_tail(g, o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias)).view(B, L, L, C)
+    return m.tri_tail(
+        g, o.view(-1, C), x, wo16, empty.bfloat16(), L, trans, out, bo=fp32(out_bias), gb=fp32(gate_bias), update=update
+    ).view(B, L, L, C)
 
 
 @torch.autocast("cuda", enabled=False)
-def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None):
+def inference_wide(
+    pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False, out=None, flip=False, gate_bias=None, out_bias=None, update=False
+):
     """``inference`` at a ``WIDE`` width (d_pair 256, 8 heads x 32): the wide front (LN + q | k | v | g + head-major bias in one kernel,
     ``tri_front_wide``) -> the core with the gate in its epilogue (u = sigmoid(g) o O, as the width-generic path) -> x + u Wo^T [+ bo]
     (cublasLt, the residual in its epilogue: the generic path's out-projection).  wpk, wb8, wo16, fold = ``_pack_params(..., lnw, lnb)``:
@@ -767,7 +798,7 @@ def inference_wide(pair, fold, wpk, wb8, wo16, mask=None, eps=1e-5, trans=False,
     else:
         u = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, False, g.view(shp), False)[3]
     bo = None if out_bias is None else out_bias.to(torch.bfloat16).contiguous()
-    return gen._lt().lt_mm(u.view(M, cw), wo16, x, L, trans, out, bo).view(B, L, L, cw)
+    return gen._lt().lt_mm(u.view(M, cw), wo16, None if update else x, L, trans, out, bo).view(B, L, L, cw)
 
 
 @functools.lru_cache(maxsize=None)
@@ -838,38 +869,53 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     o, lse, _, _ = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
-    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
+    if not SHARE_PACK:
+        return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse)
+    # the backward reads the same bf16 packs (w4, wo16): it gets them instead of packing the parameters again (one launch less); a pack that is
+    # the parameter itself (the torch fallback of an already bf16 wo) is copied, since a saved tensor of a custom op is a fresh allocation
+    return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse, w4, wo16.clone() if wo16.data_ptr() == wo.data_ptr() else wo16)
 
 
 #: training backward: the head backward and the parameter gradients in one launch (``tri_hw_bwd``: the five tensors both read come from
-#: DRAM once, dpair is written once); False: ``tri_head_bwd`` then ``tri_wgrad`` (the previous form, tests and A/B)
+#: DRAM once, dpair is written once); False: ``tri_head_bwd`` then ``tri_wgrad`` (the previous form, tests and A/B). A call with frozen
+#: weights (``wgrad=False``) takes the separate form whatever this says: it wants the head backward without the parameter gradients.
 TRAIN_HW = True
 
 
-def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, flip=False):
-    """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype."""
-    q, k, v, g, sbias, o, lse = saved
+def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved, trans=False, flip=False, wgrad=True):
+    """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo) of `train_forward`, each in its input's dtype.  `wgrad` False (frozen weights):
+    the parameter gradients are not made (`tri_wgrad` does not run), dpair first, then empty tensors."""
+    q, k, v, g, sbias, o, lse, *packs = saved
     B, L, _, _ = pair.shape
     x = pair.contiguous().view(-1, C)
-    m, bw = _mod(), _bwd()
-    w4, _, wo16 = _pack_params(wq, wk, wv, wg, wb, wo)
+    m, bw = _mod(), _bwd(BWD_DEFS)
+    w4, wo16 = packs if packs else _pack_params(wq, wk, wv, wg, wb, wo)[::2]
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
     drop = drop if drop is not None else empty.bfloat16()
-    dbias = torch.zeros(B, H, L, L, device=x.device, dtype=torch.float32)  # the query-side kernel adds its partials in
+    dbias = (torch.empty if FRESH_DBIAS else torch.zeros)(
+        B, H, L, L, device=x.device, dtype=torch.float32
+    )  # the query-side kernel adds its partials in
     dy = dy.contiguous().view(-1, C)
-    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not TRAIN_HW)
+    # the fused head + parameter-gradient launch only serves a call that wants the
+    # parameter gradients; frozen weights take the separate head backward, which
+    # writes the dpair the gate backward allocates for it
+    hw = TRAIN_HW and wgrad
+    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not hw)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
     dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
-    dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias)
+    dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, fresh=FRESH_DBIAS)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     if flip:  # the core's dbias is in the flipped frame; the front's backward wants the frame the front projected in
         dbias = dbias.transpose(-1, -2).contiguous()
+    if not wgrad:  # frozen weights: the head backward alone, then empty parameter gradients
+        m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
+        return (dpair.view(B, L, L, C), *(t.new_empty(0) for t in (lnw, lnb, wq, wk, wv, wg, wb, wo)))
     # fp32 outputs whenever any parameter is fp32 (master weights, or the bf16 model's fp32 LayerNorm affine): the wrapper's `.to` then
     # rounds the bf16 ones exactly as the kernel's own bf16 store would, and gamma / beta keep their fp32 value
     fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
-    if TRAIN_HW:
+    if hw:
         dpair, *grads = m.tri_hw_bwd(dq, dk, dv, dg, dbias, x, dy, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans)
     else:
         m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans)
@@ -949,16 +995,33 @@ def triangle_attention(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask=None, eps=1e
 #: ~96 CTAs (one sample, any g >= 1: the single launch as before).
 BWD_Q_WAVE = 96
 
+#: False (`FJE_FRESH_DBIAS=0`, or set before a graph is captured: the A/B switch): the dbias slabs of the query-side backward are zero-filled, added to by every
+#: group and summed by torch (a fill, a reduction and an add launch); True: the slabs are written by their first group (TMA store), summed by one kernel
+FRESH_DBIAS = _sw.ENV.get("FJE_FRESH_DBIAS", "1") != "0"
 
-def bwd_q(bw, q, k, v, sbias, do, lse, delta, scale, dbias, dq=None):
+#: False (`FJE_SHARE_PACK=0`, or set before a graph is captured: the A/B switch): the backward packs the parameters again; True: it reads the forward's packs
+SHARE_PACK = _sw.ENV.get("FJE_SHARE_PACK", "1") != "0"
+
+#: experiment: -D knobs of the backward build, ";"-joined (ab_mod "hs.BWD_DEFS=TB_ABL=8")
+BWD_DEFS: tuple = ()
+
+#: L2 eviction hints of the query-side backward (bits: 1 loads evict_first, 2 dbias reduces evict_last, 4 the slab sum evict_first; `FJE_TRIATTN_L2H`):
+#: -1 = by the slab footprint (3 while the slabs are <= 27 MB: they then stay in L2 against the streaming K / V reads), 0 = off
+BWD_L2H = int(_sw.ENV.get("FJE_TRIATTN_L2H", "-1"))
+
+#: experiment: the dbias slab count of the query-side backward (0 = the kernel's choice)
+BWD_Q_SLABS = 0
+
+
+def bwd_q(bw, q, k, v, sbias, do, lse, delta, scale, dbias, dq=None, fresh=False):
     """dq of the core's query side (dbias partials added into ``dbias``), the B samples in launches of ``g`` samples (see BWD_Q_WAVE)."""
     B, _, S, H, _ = q.shape
     g = max(1, BWD_Q_WAVE // (H * (S // TOK)))
     if g >= B:
-        return bw.triattn_bwd_q(q, k, v, sbias, do, lse, delta, scale, dbias, dq)
+        return bw.triattn_bwd_q(q, k, v, sbias, do, lse, delta, scale, dbias, dq, BWD_Q_SLABS, fresh, BWD_L2H)
     if dq is None:
         dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     for i in range(0, B, g):
         s = slice(i, min(B, i + g))
-        bw.triattn_bwd_q(q[s], k[s], v[s], sbias[s], do[s], lse[s], delta[s], scale, dbias[s], dq[s])
+        bw.triattn_bwd_q(q[s], k[s], v[s], sbias[s], do[s], lse[s], delta[s], scale, dbias[s], dq[s], BWD_Q_SLABS, fresh, BWD_L2H)
     return dq

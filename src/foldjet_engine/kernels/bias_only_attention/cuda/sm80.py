@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import torch
 
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._nvcc import build_failed
 
 HEAD_DIMS = (32, 48, 64)
@@ -49,7 +49,7 @@ def wanted(v: torch.Tensor, bias: torch.Tensor) -> bool:
     return not (torch.is_grad_enabled() and (v.requires_grad or bias.requires_grad) and v.shape[2] < MIN_TRAIN_LENGTH)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extensions; a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).  A process-level constant for ``torch.compile``."""
     try:

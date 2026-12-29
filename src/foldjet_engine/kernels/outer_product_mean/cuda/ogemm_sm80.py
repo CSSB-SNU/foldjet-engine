@@ -2,6 +2,7 @@
 (a CUTLASS 2.x sm_80 GEMM; a threadblock whose row or column tokens are all dead writes zeros). Exact: those O blocks are 0 in the dense product."""
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -77,7 +78,7 @@ def all_live(mask_u8: torch.Tensor) -> bool:
     captured after its eager warm-up calls, which have probed the same static mask. ``FOLDJET_ENGINE_OPM_PROBE=0`` always takes the skip kernel."""
     import os
 
-    if os.environ.get("FOLDJET_ENGINE_OPM_PROBE", "1") == "0":
+    if _sw.ENV.get("FOLDJET_ENGINE_OPM_PROBE", "1") == "0":
         return False
     key = (mask_u8.data_ptr(), mask_u8._version, tuple(mask_u8.shape), mask_u8.device.index)
     hit = _PROBES.get(key)

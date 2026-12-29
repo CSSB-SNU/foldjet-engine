@@ -34,10 +34,16 @@ TMN_DEVI float master_value(float v){return v;}
 using MasterDW=bf;
 TMN_DEVI bf master_value(float v){return __float2bfloat16_rn(v);}
 #endif
+// Per-CTA partial: 16384 dW_og + 16384 dW_o + 128 dgamma_out + 128 dbeta_out, and for the AlphaFold 2 (_c1) kernels 128 db_og +
+// 128 db_o -- the column sums of the two preactivation gradients, which ARE the bias gradients.
+constexpr int PART_PLAIN=33024,PART_BIAS=33280;
 struct Params {
  CUtensorMap xn,tri,dy,wp,wg,dg,dt,dsm;  // dsm: the dropout scale rows [B L, 128] (single_b1_split)
  const bf* x;const bf* ds;const float* gamma;const float* beta;
  bf* y;MasterDW* dwg;MasterDW* dwp;float* dgamma;float* dbeta;float* partial;int M,L;
+ // AlphaFold 2 (_c1 kernels only; null elsewhere): the gating-linear and output-projection constants [128] fp32 added to the
+ // recomputed preactivations, and the two gradients their column sums are.
+ const float *bias_og,*bias_o;float *dbias_og,*dbias_o;
 };
 TMN_DEVI int pos(int r,int c){return (c/64)*8192+swz128(r,(c%64)*2);}
 TMN_DEVI float val(uint8_t* sm,int r,int c){return __bfloat162float(*reinterpret_cast<bf*>(sm+pos(r,c)));}
@@ -86,10 +92,19 @@ TMN_DEVI void weight(float (&v)[64],uint8_t* a,uint8_t* b,bool add){
  });wgmma_commit();wgmma_wait<0>();fence_regs(v);
 }
 TMN_DEVI void stmap(const CUtensorMap* map,const void* src,int c,int r){asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0,{%2,%3}],[%1];"::"l"(map),"r"(smem_u32(src)),"r"(c),"r"(r):"memory");}
-template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar){
+// BIAS: AlphaFold 2's gating-linear / output-projection constants on the recomputed preactivations, and (backward) their column sums.
+// A separate instantiation, so the bias-free kernels keep their instruction stream.
+// RES=false (``residual=False``): the forward writes the UPDATE, not x + update, so it is rounded once to its own magnitude; the
+// caller keeps the pair stream in fp32 and adds there.  A separate instantiation, so the residual member is unchanged.
+template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar){
  int tid=threadIdx.x,wi=tid/128,lane=tid%32,warp=tid/32;
  float* mu=reinterpret_cast<float*>(sm+180224);float* rs=mu+64;
  float dwg[64]={},dwp[64]={},gg[4]={},bb[4]={};
+ float dbog=0.f,dbo=0.f;   // BIAS, backward: this thread's running column sums of dG / dP
+ // BIAS: the two [128] constants staged once per CTA past the kernel's shared memory (the host asks for the extra kilobyte on a _c1
+ // launch and on nothing else), so the recompute reads them from shared on every row tile instead of from global
+ float* sBiasO=reinterpret_cast<float*>(sm+SMEM);float* sBiasOG=sBiasO+128;
+ if constexpr(BIAS){if(tid<128){sBiasO[tid]=p.bias_o[tid];sBiasOG[tid]=p.bias_og[tid];}}
  if(tid==0){mbar_init(bar,1);mbar_init(bar+1,1);mbar_init(bar+2,1);fence_barrier_init();}__syncthreads();
  if(tid==0){mbar_arrive_expect_tx(bar,65536);for(int n=0;n<2;++n)for(int k=0;k<2;++k){
  tma_load_2d(sm+WP+n*16384+k*8192,&p.wp,bar,k*64,n*64);
@@ -174,6 +189,12 @@ template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar)
   }__syncthreads();fence_proxy_async();__syncthreads();
 #endif
   float gate[32]={},proj[32]={};project(gate,sXN,sm+WG);project(proj,sm+NORM,sm+WP);
+  // AlphaFold 2: the recomputed preactivations carry the gating-linear / output-projection constants of their own channel
+  // (element j of this thread lies at output channel wi * 64 + cc(j), as the dG / dP stores below use).
+  if constexpr(BIAS){
+#pragma unroll
+   for(int j=0;j<32;++j){const int c=wi*64+cc(j);gate[j]+=sBiasOG[c];proj[j]+=sBiasO[c];}
+  }
 #if B1_VEC
   if constexpr(!FWD){
    // the same per-element arithmetic, two adjacent columns per shared access and per dropout-scale load
@@ -201,7 +222,7 @@ template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar)
   {
   #pragma unroll
   for(int j=0;j<32;++j){int r=rr(j),c=wi*64+cc(j);float g=math::sigmoid(math::round_bf16(gate[j])),v=math::round_bf16(proj[j]);float ds=__bfloat162float(ds_rows[(r)*128+(c)]);
-   if constexpr(FWD){size_t ix=size_t(row+r)*128+c;p.y[ix]=__float2bfloat16_rn(__bfloat162float(p.x[ix])+v*g*ds);}
+   if constexpr(FWD){size_t ix=size_t(row+r)*128+c;p.y[ix]=__float2bfloat16_rn(RES?__bfloat162float(p.x[ix])+v*g*ds:v*g*ds);}
    else {float dy=math::round_bf16(val(sDY,r,c)*ds);set(sm+DP,r,c,dy*g);set(sm+DG,r,c,((dy*v)*g)*(1-g));}
   }}
   __syncthreads();
@@ -209,6 +230,12 @@ template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar)
    fence_proxy_async();__syncthreads();
    // Full-precision dW accumulators persist over the CTA's row tiles.
    weight(dwg,sm+DG,sXN,iteration>0);weight(dwp,sm+DP,sm+NORM,iteration>0);
+   // AlphaFold 2: db_og / db_o are the column sums of the same two staged planes dW_og / dW_o contract -- 2 threads per column,
+   // 32 of the tile's 64 rows each, in the plane's own bf16 (what the weight gradients read as well).
+   if constexpr(BIAS){const int cb=tid&127,hb=tid>>7;float sp=0.f,sg=0.f;
+#pragma unroll
+    for(int r=0;r<32;++r){sp+=val(sm+DP,hb*32+r,cb);sg+=val(sm+DG,hb*32+r,cb);}
+    dbo+=sp;dbog+=sg;}
    float dn[32];recompute_gemm<128,16384>(dn,sm+DP,sm+WP+wi*8192);
    #pragma unroll
 #if B1_VEC && !SINGLE_DEBUG
@@ -278,27 +305,42 @@ template<bool FWD> TMN_DEVI void body(const Params& p,uint8_t* sm,uint64_t* bar)
  if constexpr(!FWD){
   // One compact FP32 partial per CTA; final reduction runs after this kernel.
   #pragma unroll
-  for(int q=0;q<16;++q){int r=(tid/32%4)*16+lane/4+wi*64,c=q*8+2*(lane%4);float* base=p.partial+blockIdx.x*33024;
+  for(int q=0;q<16;++q){int r=(tid/32%4)*16+lane/4+wi*64,c=q*8+2*(lane%4);float* base=p.partial+(size_t)blockIdx.x*PART;
    stg64f(base+r*128+c,dwg[q*4],dwg[q*4+1]);stg64f(base+(r+8)*128+c,dwg[q*4+2],dwg[q*4+3]);
    stg64f(base+16384+r*128+c,dwp[q*4],dwp[q*4+1]);stg64f(base+16384+(r+8)*128+c,dwp[q*4+2],dwp[q*4+3]);
   }
   float* tmp=reinterpret_cast<float*>(sm);
   #pragma unroll
   for(int k=0;k<4;++k){tmp[warp*256+lane+k*32]=gg[k];tmp[warp*256+128+lane+k*32]=bb[k];}
-  __syncthreads();float s=0;for(int w=0;w<8;++w)s+=tmp[w*256+tid];p.partial[blockIdx.x*33024+32768+tid]=s;
+  __syncthreads();float s=0;for(int w=0;w<8;++w)s+=tmp[w*256+tid];p.partial[(size_t)blockIdx.x*PART+32768+tid]=s;
+  if constexpr(BIAS){
+   __syncthreads();tmp[2048+tid]=dbog;tmp[2304+tid]=dbo;__syncthreads();
+   if(tid<128)p.partial[(size_t)blockIdx.x*PART+33024+tid]=tmp[2048+tid]+tmp[2048+128+tid];
+   else p.partial[(size_t)blockIdx.x*PART+33152+tid-128]=tmp[2304+tid-128]+tmp[2304+tid];
+  }
  }
 }
 extern "C" __global__ __launch_bounds__(256,1) void single_output(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true>(p,sm,bar);}
 extern "C" __global__ __launch_bounds__(256,1) void single_b1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<false>(p,sm,bar);}
 #include "b1_split.cuh"  // single_b1_split: the served B1; single_b1 stays as its bit-identity reference
-extern "C" __global__ void single_reduce(__grid_constant__ const Params p,int count){
- int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=33024)return;float s=0;
+// AlphaFold 2 (_c1): the same kernels with the two output constants on the recomputed preactivations and their column sums appended
+// to the partial.
+extern "C" __global__ __launch_bounds__(256,1) void single_output_c1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true,true,PART_BIAS>(p,sm,bar);}
+// AlphaFold 2, update only (_c1u): y is the UPDATE, with no residual read and no residual add.
+extern "C" __global__ __launch_bounds__(256,1) void single_output_c1u(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<true,true,PART_BIAS,false>(p,sm,bar);}
+extern "C" __global__ __launch_bounds__(256,1) void single_b1_c1(__grid_constant__ const Params p){extern __shared__ __align__(1024) uint8_t sm[];__shared__ uint64_t bar[3];body<false,true,PART_BIAS>(p,sm,bar);}
+template<int PART,bool BIAS> TMN_DEVI void reduce_body(const Params& p,int count){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=PART)return;float s=0;
  int c=0;constexpr int U=33;  // U loads in flight, added in the same order
  for(;c+U<=count;c+=U){float v[U];
   #pragma unroll
-  for(int k=0;k<U;++k)v[k]=__ldg(p.partial+(size_t)(c+k)*33024+i);
+  for(int k=0;k<U;++k)v[k]=__ldg(p.partial+(size_t)(c+k)*PART+i);
   #pragma unroll
   for(int k=0;k<U;++k)s+=v[k];}
- for(;c<count;++c)s+=p.partial[c*33024+i];
- if(i<16384)p.dwg[i]=master_value(s);else if(i<32768)p.dwp[i-16384]=master_value(s);else if(i<32896)p.dgamma[i-32768]=s;else p.dbeta[i-32896]=s;
+ for(;c<count;++c)s+=p.partial[(size_t)c*PART+i];
+ if(i<16384)p.dwg[i]=master_value(s);else if(i<32768)p.dwp[i-16384]=master_value(s);else if(i<32896)p.dgamma[i-32768]=s;
+ else if(i<33024)p.dbeta[i-32896]=s;
+ else if constexpr(BIAS){if(i<33152)p.dbias_og[i-33024]=s;else p.dbias_o[i-33152]=s;}
 }
+extern "C" __global__ void single_reduce(__grid_constant__ const Params p,int count){reduce_body<PART_PLAIN,false>(p,count);}
+extern "C" __global__ void single_reduce_c1(__grid_constant__ const Params p,int count){reduce_body<PART_BIAS,true>(p,count);}

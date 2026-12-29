@@ -37,6 +37,7 @@ The cubins are built on first use by the newest nvcc here that knows sm_100a (``
 # history: docs/version_history/kernels.augmented_attention.cuda.b200_atom.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -539,7 +540,7 @@ def post_fwd(a, o, g, mod, Wo, Wu, Wd, save=False, eps=1e-5, *, packed_hopper=Fa
         return (out, *sv)
     import os
 
-    box3 = os.environ.get("MW_LD10_B3", "1") != "0"  # (round 3 part 10: 3-D tensor maps, fewer TMA boxes; BOX3 builds)
+    box3 = _sw.ENV.get("MW_LD10_B3", "1") != "0"  # (round 3 part 10: 3-D tensor maps, fewer TMA boxes; BOX3 builds)
     if box3:
         r3 = lambda t, cols=DM: _map(t, [64, t.shape[0], cols // 64], [t.stride(0) * 2, 128], [64, 16, 2 if cols == DM else 8])  # noqa: E731
         maps = (
@@ -579,7 +580,7 @@ def post_fwd(a, o, g, mod, Wo, Wu, Wd, save=False, eps=1e-5, *, packed_hopper=Fa
 
     # (measured: 2048 atoms 43.0 -> 38.9-41.0 us on Protenix / RoseTTAFold3 / Boltz-2; at <= 64 tiles level or slower -- ESMFold2Pair 1024
     # 38.9 -> 41.0 -- so only above half the SMs)
-    half = os.environ.get("MW_LD10_PG", "1") != "0" and 2 * ntile > num_sms(d)
+    half = _sw.ENV.get("MW_LD10_PG", "1") != "0" and 2 * ntile > num_sms(d)
     grid = (ntile + 1) // 2 if half else min(num_sms(d), ntile)
     (_box3_kernel if box3 else atom_kernel)(name, d)(
         (min(num_sms(d), grid), 1, 1),
@@ -1007,9 +1008,9 @@ def fused_kernel32(name: str, device_index: int):
     stem, func, smem, *defs = KERNELS_FUSED32_VAR[name] if name in KERNELS_FUSED32_VAR else KERNELS_FUSED32[name]
     import os
 
-    if os.environ.get("MW_LD14_XB") == "1" and defs and "PAIR=1" in defs[0]:  # (A / B: the tf32 PAIR build's t exchange by one bulk copy)
+    if _sw.ENV.get("MW_LD14_XB") == "1" and defs and "PAIR=1" in defs[0]:  # (A / B: the tf32 PAIR build's t exchange by one bulk copy)
         defs = [tuple(defs[0]) + ("XBULK=1",)]
-    if os.environ.get("MW_LD15_1R") == "0" and defs:  # (A / B: the 64-row F16 units' row loads round by round, part 14's form)
+    if _sw.ENV.get("MW_LD15_1R") == "0" and defs:  # (A / B: the 64-row F16 units' row loads round by round, part 14's form)
         defs = [tuple(d for d in defs[0] if d not in ("PRE1R=1", "POST1R=1"))]
     with torch.cuda.device(device_index):
         pair = any("PAIR=1" in d for d in defs[0]) if defs else False  # (the CTA-pair post builds launch as clusters of 2)
@@ -1042,7 +1043,7 @@ def _quarters(var: str) -> bool:
     32-row units, ``atom_pre_tf32`` 64-row x 256-column units. MW_LD5_PQ=0 / MW_LD5_PRQ=0 turn them off (A / B measurements)."""
     import os
 
-    return os.environ.get(var, "1") != "0"
+    return _sw.ENV.get(var, "1") != "0"
 
 
 def _wide(tiles, nsm_, var: str) -> bool:
@@ -1051,7 +1052,7 @@ def _wide(tiles, nsm_, var: str) -> bool:
     turn them off (A / B: the row-form half units)."""
     import os
 
-    return 4 * tiles > nsm_ and 2 * tiles <= nsm_ and os.environ.get(var, "1") != "0"
+    return 4 * tiles > nsm_ and 2 * tiles <= nsm_ and _sw.ENV.get(var, "1") != "0"
 
 
 def _pair_units(tiles, nsm_, var="MW_LD6_PAIR"):
@@ -1059,7 +1060,7 @@ def _pair_units(tiles, nsm_, var="MW_LD6_PAIR"):
     fit one wave (<= 18 tiles, 2304 rows), else None. MW_LD6_PAIR=0 turns it off (A / B)."""
     import os
 
-    mode = os.environ.get(var, "1")
+    mode = _sw.ENV.get(var, "1")
     if mode == "0":
         return None
     if _quarters("MW_LD5_PQ") and 8 * tiles <= nsm_:  # quarter units only (halves on pairs: 4096 atoms 71.7 -> 73.5 us)
@@ -1092,7 +1093,7 @@ def _f16cached(objs, build):
     capture makes are not the eager ones): it gets None, i.e. the tf32 kernels. MW_LD14_F16=0 turns the fp16-exact kernels off (A / B)."""
     import os
 
-    if os.environ.get("MW_LD14_F16", "1") == "0":
+    if _sw.ENV.get("MW_LD14_F16", "1") == "0":
         return None
     key = tuple(id(o) for o in objs)
     hit = _F16PK.get(key)
@@ -1170,11 +1171,11 @@ def pre32(s, s1, b1, wp, bq, rndmask, mks=None, mkb=None, eps=1e-5, nfull=None, 
     # 64-row ones by the part-11 rule (MW_LD14_PRW=1: at any 38..74 tiles -- measured slower at 40 / 48 unshared tiles: the early pair bias
     # beside it ran 2 us longer)
     hp = _f16pre(wp) if nfull is None else None
-    wide_any = hp is not None and os.environ.get("MW_LD14_PRW", "0") == "1"
-    big = hp is not None and nfull is None and 2 * tiles > num_sms(d) and os.environ.get("MW_LD14_BIG", "3") in ("1", "2")
+    wide_any = hp is not None and _sw.ENV.get("MW_LD14_PRW", "0") == "1"
+    big = hp is not None and nfull is None and 2 * tiles > num_sms(d) and _sw.ENV.get("MW_LD14_BIG", "3") in ("1", "2")
     if big or (
         nfull is None
-        and (wide_any or samples > 1 or mrows < M or tiles >= 52 or os.environ.get("MW_LD11_PRW") == "2")
+        and (wide_any or samples > 1 or mrows < M or tiles >= 52 or _sw.ENV.get("MW_LD11_PRW") == "2")
         and _wide(tiles, num_sms(d), "MW_LD11_PRW")
     ):
         name = "pre_rms" if rms else "pre_kq" if kq is not None else "pre"
@@ -1261,7 +1262,7 @@ def post32(o, g, s, so, s2, b2, st, wo, wu, ws, eps=1e-5, nfull=None, rms=False,
     hp = _f16post(wo, wu, ws, up) if (nfull is None or pair is not None) else None
     import os
 
-    big = hp is not None and nfull is None and pair is None and 2 * tiles > num_sms(d) and os.environ.get("MW_LD14_BIG", "3") in ("1", "3")
+    big = hp is not None and nfull is None and pair is None and 2 * tiles > num_sms(d) and _sw.ENV.get("MW_LD14_BIG", "3") in ("1", "3")
     if big or (nfull is None and pair is None and _wide(tiles, num_sms(d), "MW_LD11_PW")):  # (round 3 part 11) 64-row transposed units
         name = "post_rms" if rms else "post_up" if up else "post_pars" if pars else "post"
         fused_kernel32(name + ("_hw" if hp is not None else "_w"), d)(
@@ -1460,7 +1461,7 @@ def gemm32(
         and b_col0 % 32 == 0
         and a.shape[1] % 32 == 0
         and w.shape[1] % 32 == 0
-        and os.environ.get("MW_LD11_K64", "1") != "0"
+        and _sw.ENV.get("MW_LD11_K64", "1") != "0"
     )
     if k64:
         ma, mb = _tm32k(a), _tm32k(w)
@@ -1634,7 +1635,7 @@ def dh_swiglu_bwd32(dt, wsT, u):
     dt [M, K] fp32, wsT the tf32-rounded [256, K] -> d[a | b] [M, 512], h [M, 256]. None when MW_LD11_SB=0 (A / B: the two launches)."""
     import os
 
-    if os.environ.get("MW_LD11_SB", "1") == "0":
+    if _sw.ENV.get("MW_LD11_SB", "1") == "0":
         dab, hh = swiglu_bwd32(gemm32(dt, wsT), u)
         return dab, hh
     M, K = dt.shape

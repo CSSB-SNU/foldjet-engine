@@ -32,6 +32,7 @@ Environment (read at import):
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -52,13 +53,13 @@ from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 _dir = Path(__file__).parent
 
 POLICY = _fp8_env("FOLDJET_ENGINE_TRANSITION_FP8") or None  # None = off; "calib" = static h scale calibrated on the first eager call
-GUARD = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_HEADROOM", "16"))
-G1 = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_G1", "1"))
-G2 = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_G2", "1"))
-SIGT = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_SIGT", "1"))
-SLOTS = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_SLOTS", "4"))
-_MINROWS_ENV = os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_MINROWS")
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_HEADROOM", "16"))
+G1 = int(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_G1", "1"))
+G2 = int(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_G2", "1"))
+SIGT = int(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_SIGT", "1"))
+SLOTS = int(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_SLOTS", "4"))
+_MINROWS_ENV = _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_MINROWS")
 MIN_ROWS: int | None = int(_MINROWS_ENV) if _MINROWS_ENV else None  # replaces ROW_GATE for every width when set (0 = no gate)
 #: smallest row count routed per width (below it the 2.5.12 route runs). D 128: L128 = 16384 rows (0.66-0.71 of the default; fewer not
 #: measured).
@@ -68,9 +69,9 @@ MIN_ROWS: int | None = int(_MINROWS_ENV) if _MINROWS_ENV else None  # replaces R
 #: (docs/fp8.md), so the gate stays.
 ROW_GATE = {128: 16384, 256: 8192, 384: 65536, 512: 65536}
 # timing ablation only (wrong output): 3 no chunk loop, 4 no swiglu math
-ABL = int(os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_ABL", "0"))
+ABL = int(_sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_ABL", "0"))
 #: widths with an FP8 build: 128 / 256 (one fused kernel each), 384 / 512 (the wide chain); G1 / G2 pick the e4m3 GEMMs
-WIDTHS = tuple(int(w) for w in os.environ.get("FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS", "128,256,384,512").split(",") if w)
+WIDTHS = tuple(int(w) for w in _sw.ENV.get("FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS", "128,256,384,512").split(",") if w)
 
 E4M3_MAX = 448.0
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0, "calibrations": 0}

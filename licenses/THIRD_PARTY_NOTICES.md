@@ -215,3 +215,25 @@ Anthropic clone.
 No model weights, checkpoints, structures (PDB / mmCIF), alignments (MSA / A3M) or other datasets are distributed in the
 repository, the sdist or the wheels. Benchmark tables and plots under `benchmarks/` (repository only) are FoldJet Engine
 measurements.
+
+## AlphaProtein Novo (Apache-2.0)
+
+Upstream: https://github.com/google-deepmind/alphaprotein-novo (Copyright 2026 Google LLC; "Designing enzymes for new-to-nature chemistry and non-natural substrates with AlphaProtein
+Novo", bioRxiv 10.64898/2026.10.01.756017). `src/foldjet_engine/modules/apnovo/` is a PyTorch re-implementation of its denoiser with the upstream Flax parameter names. The generator
+parameters (`generator.bin.zst`) are not part of any distribution of this project: the user obtains them from Google under the AlphaProtein Novo Generator Model Parameters Terms of Use
+(non-commercial use by non-commercial organizations only; the parameters must not be shared) and FoldJet prints those terms on every run and requires `--accept-terms`.
+
+## ESM-IF1 (MIT)
+
+Upstream: https://github.com/facebookresearch/esm (Copyright (c) Meta Platforms, Inc. and affiliates; Hsu et al., "Learning inverse folding
+from millions of predicted structures", ICML 2022), whose GVP code adapts drorlab/gvp-pytorch and jingraham/neurips19-graph-protein-design
+(both MIT). `src/foldjet_engine/modules/esm_if1/` is a re-implementation of its GVP-Transformer with the upstream parameter names. The
+released weights (`esm_if1_gvp4_t16_142M_UR50.pt`) are not part of any distribution of this project: the user downloads them from Meta.
+
+## ESM3 open small (reference for five trunk operations)
+
+Upstream: https://github.com/evolutionaryscale/esm (now maintained as Biohub/esm; MIT licence, "Copyright 2026 Chan Zuckerberg Biohub, Inc." per its `LICENSE.md` at v3.5.1; ESM3, Hayes et al., Science 2025). `src/foldjet_engine/modules/esm3.py` and
+`src/foldjet_engine/kernels/esm3_trunk/` implement, from the published architecture, five operations of the ESM3 trunk block (the rotary
+embedding of the query and the key in the half-split layout, the SwiGLU gate `silu(gate) * up`, the attention core of the geometric attention, the LayerNorms of the query and the key fused with their rotary embedding, and the scaled residual add fused with the LayerNorm after it) as engine modules and CUDA kernels; no source
+file and no weight of ESM3 is part of any distribution of this project. The released weights (`esm3_sm_open_v1.pth` and the VQ-VAE / function-decoder
+files) are obtained by the user from https://huggingface.co/biohub/esm3-sm-open-v1, whose model card states an MIT licence (earlier revisions of that repository were gated under the EvolutionaryScale "Cambrian Non-Commercial License Agreement"; the user must check the terms of the copy they hold). FoldJet prints these terms on every run.

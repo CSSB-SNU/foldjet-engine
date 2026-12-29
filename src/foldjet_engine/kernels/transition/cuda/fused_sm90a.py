@@ -22,9 +22,11 @@ Numerics differ from the Triton path in the last bf16 ulp, not in the contract: 
 are the same LayerNorm statistics, the intermediate roundings happen at the same places, and
 ``dgamma``/``dbeta`` are summed in a fixed CTA order (no atomics), so a replay is bit-identical.
 """
+from foldjet_engine import _switches as _sw
 
 import functools
 import itertools
+import os
 from pathlib import Path
 
 import torch
@@ -47,6 +49,9 @@ ROWS = 128
 DW_REPL = 8
 #: Hidden multiples (the n of ``Transition(128, n)``) with a build.
 NS = (4, 2)
+#: False (``FJE_TRANSITION_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs
+#: the full backward (weight role and partial reductions) like any other
+FROZEN_BWD = _sw.ENV.get("FJE_TRANSITION_FROZEN_BWD", "1") != "0"
 
 
 @functools.lru_cache(maxsize=1)
@@ -389,6 +394,30 @@ def _bwd_launch(
     return tuple(_ext(config["ctas"], config["dw_repl"], True, wa.shape[0] // 128).transition_fused_bwd_native(*args))
 
 
+def _bwd_frozen_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws):
+    """Output structure only: dx."""
+    return (torch.empty_like(x),)
+
+
+@opaque(fake=_bwd_frozen_launch_fake, name="transition_fused_bwd_frozen_sm90a")
+def _bwd_frozen_launch(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    xn: torch.Tensor,
+    rstd: torch.Tensor,
+    c1: torch.Tensor,
+    gamma: torch.Tensor,
+    wa: torch.Tensor,
+    wb: torch.Tensor,
+    ws: torch.Tensor,
+) -> tuple[torch.Tensor]:
+    """The frozen-weights backward (no parameter wants a gradient): the same fused kernel built with ``DW_REPL`` 0, i.e. no weight role
+    -- every CTA runs the input role -- so only ``dx`` (the residual branch included) is made, bit-equal to ``_bwd_launch``'s."""
+    if _is_fake(dy, x):
+        return _bwd_frozen_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws)
+    return (_ext(num_sms(x.device), 0, True, wa.shape[0] // 128).transition_fused_bwd_native(dy, x, xn, rstd, c1, gamma, wa, wb, ws, False)[0],)
+
+
 def transition_candidates(sms, *, backward=False, n=4, rows=None):
     """Schedules of the D128 fused Transition, the measured default first (ported from the old autotune/fused_config.py).
     The backward gives the weight role ``2 n`` hidden slices times ``dw_repl`` replicas; the best split moves with the
@@ -453,6 +482,11 @@ class _FusedTransitionSM90A(torch.autograd.Function):
     def backward(ctx, dy):
         flat, xn, rstd, c1, gf, wa, wb, ws, *_raw = ctx.saved_tensors
         gdt, bdt, adt, bwdt, sdt = ctx.param_dtypes
+        if FROZEN_BWD and not any(ctx.needs_input_grad[1:6]):  # a design run: only x descends, no weight role in the kernel
+            (dx,) = _bwd_frozen_launch(
+                dy.reshape(-1, dy.shape[-1]).contiguous(), flat, xn, rstd, c1, gf, wa.contiguous(), wb.contiguous(), ws.contiguous()
+            )
+            return dx.reshape(ctx.shape), None, None, None, None, None, None
         dx, dgam, dbeta, dwa, dwb, dws = _bwd_launch(
             dy.reshape(-1, dy.shape[-1]).contiguous(),
             flat,

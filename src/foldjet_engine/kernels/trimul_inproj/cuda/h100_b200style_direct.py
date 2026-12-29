@@ -1,4 +1,5 @@
 """K1 consumes row-major projection weights and the original token mask."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -10,7 +11,7 @@ from . import _h100_runtime as T
 
 
 #: The wave-balanced tile schedule (h100_b200style_balance) for the calls whose last wave is mostly idle
-BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
+BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_BALANCE", "1") != "0"
 #: measurement switch: cap on the pieces a tail tile of the ring K1 is cut into (0 = the plan's)
 RING_PIECES = 0
 
@@ -60,11 +61,11 @@ def _smem(d, cfg):
 
 
 @T.device_cache
-def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False, dyn=False):
+def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False, dyn=False, tail=False):
     """lnm / extra: measurement builds only (lnm 0 = no input LayerNorm, extra e.g. -DTMN_K1_DIAG=2)."""
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
-    name = "mw_b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "")
+    name = "mw_b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "") + ("_tp" if tail else "")
     body = (
         '#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
@@ -96,8 +97,13 @@ def _kernel(d, h, cfg, lnm=1, extra=(), f8=False, f8c=False, bal=False, st=False
         *extra,
         *(["-DTMN_K1_EARLY_REL=1"] if _release(cfg) else []),
     ]
+    if tail:
+        assert not (f8 or f8c or st or dyn) and not _ring(cfg)
+        from .h100_b200style_tailpack import headers_k1
+
+        flags = [f"-I{headers_k1(f[2:])}" if f.startswith("-I") else f for f in flags]
     smem = _smem(d, cfg)
-    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "")).kernel(name)
+    kernel = T.load_unit(str(T.compile_text(body, flags)), "b200style_k1_direct" + ("_bal" if bal else "") + ("_st" if st else "") + ("_dyn" if dyn else "") + ("_tp" if tail else "")).kernel(name)
     kernel.set_max_dynamic_smem(smem)
     return kernel, smem
 
@@ -202,11 +208,20 @@ def f8c_kscale(o, qinv):
     )
 
 
-def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False, dynamic=False, dyn_ctr=None):
+def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed=False, wcache=None, amax=None, f8c=None, balance_ring=False, stats_t=False, dynamic=False, dyn_ctr=None, pad_geom=None, clip_cols=None, tail=False):
     """x [B, n, n, d]; B > 1: the samples stacked along K1's slow token axis (K1Params.rows = B n, planes [2 h, B n, n]), the token
     mask [B n] read per sample. One sample may take planes padded past n (ab [2 h, np, np], np = ab.shape[-1] >= n, a multiple of 16):
-    K1 writes zeros into the pad rows and columns, as the packaged K1 does."""
-    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
+    K1 writes zeros into the pad rows and columns, as the packaged K1 does.
+
+    clip_cols: the plane store map ends at this many columns (the frozen unpadded form: the dead keys are not stored).
+
+    pad_geom = (R, Lp): x is the UNPADDED pair [1, L, L, d] and K1 runs on the row-padded geometry (R pair rows of Lp tokens): the x map
+    has the real extents [d, L, L], so TMA zero-fills the pad columns and rows (the values the pad copy used to write)."""
+    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
+    xdims, xstr = [d, n, rows], [d * 2, n * d * 2]
+    if pad_geom is not None:
+        xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+        rows, n = pad_geom
     np_ = ab.shape[-1]
     if np_ != n and rows != n:
         raise ValueError("padded planes take one sample")
@@ -222,6 +237,13 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         raise ValueError("FP8 compute K1 needs the FP8 planes, the ring schedule and a width that is a multiple of 128")
     tj = -(-np_ // b)
     tiles = (-(-(rows if rows != n else np_) // a)) * tj
+    if tail:   # tail-packed tiles (h100_b200style_tailpack): the ragged last column chunk of the rows becomes tiles of tp_g rows x tw tokens
+        from .h100_b200style_tailpack import k1_counts, tail_geometry
+
+        if f8 or f8c is not None or stats_t or dynamic or rows != n or np_ != n or _ring(cfg):
+            raise ValueError("tail-packed K1: the plain one-sample plane store of the non-ring schedules")
+        tw_ = tail_geometry(n)[0]
+        tiles, tp_f, tj, tp_g, tp_j0 = k1_counts(rows, n, a, b)
     bal_s, bal_full = (
         (0, 0)
         if (f8 or f8c is not None or (_ring(cfg) and not balance_ring) or not BALANCE)
@@ -237,7 +259,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         bal_s = bal_full = 0
         ctr = torch.zeros(2, dtype=torch.int32, device=x.device) if dyn_ctr is None else dyn_ctr   # the claim counter of this launch (zero: none claimed yet)
         ctr_lo, ctr_hi = (v - (1 << 32) if v >= (1 << 31) else v for v in (ctr.data_ptr() & 0xFFFFFFFF, ctr.data_ptr() >> 32))
-    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None, bal=bool(bal_s), st=stats_t, dyn=dynamic)
+    kernel, smem = _kernel(d, h, cfg, *diag, f8=f8, f8c=f8c is not None, bal=bool(bal_s), st=stats_t, dyn=dynamic, tail=tail)
     if f8c is not None:  # e4m3 weights packed for the ring (the host built them once: static scales), the input scale in the LN affine
         weights = [f8c.wq]
         gi, bi = f8c.gs, f8c.bs
@@ -261,7 +283,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
         )
     fields = [
         I._map(
-            x, [64, b, a], [d, n, rows], [n * d * 2, d * 2] if transposed else [d * 2, n * d * 2]
+            x, [64, b, a], xdims, [n * d * 2, d * 2] if transposed else xstr
         ),  # transposed (EXPERIMENTAL, one sample): token (r, c) reads pair[c][r]
         T._launch_module().TensorMap(b"\0" * 128),
         (
@@ -275,7 +297,7 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
                 dtype="uint8",
             )
             if f8
-            else I._map(ab, [64, 1, cpb], [np_, rows if rows != n else np_, 2 * h], [np_ * 2, (rows if rows != n else np_) * np_ * 2])
+            else I._map(ab, [64, 1, cpb], [clip_cols or np_, rows if rows != n else np_, 2 * h], [np_ * 2, (rows if rows != n else np_) * np_ * 2])
         ),
         token_mask,
         gi,
@@ -319,11 +341,26 @@ def front(x, weights, token_mask, gi, bi, ab, xs, diag=(), qinv=None, transposed
             else [I._map(w, [64, cpb], [d, h], [d * 2]) for w in weights]
         ),
         *(
+            [
+                I._map(x, [64, tw_, a * b // tw_], xdims, xstr),
+                T._launch_module().tensor_map(
+                    ab, [tw_, 64 // tw_, cpb], dims=[clip_cols or np_, np_, 2 * h], strides_bytes=[np_ * 2, np_ * np_ * 2], swizzle="%dB" % (2 * tw_), l2="128B"
+                ),
+                tp_f,
+                tp_g,
+                tp_j0,
+                tw_,
+                1 if tw_ == 16 else 3,
+            ]
+            if tail
+            else []
+        ),
+        *(
             [qinv, amax, None if f8c is None else f8c.kscale, *([None] * 5)] if f8 else []
         ),  # K1ParamsF8: qinv (unused: the weights are prescaled), amax (uint32-ordered fp32 max of the scaled values; None = off), pad
     ]
     param = T._launch_module().Struct(fields)
-    assert len(param.pack()) == (1088 if f8 else 1024)
+    assert tail or len(param.pack()) == (1088 if f8 else 1024)
     kernel.launch(
         (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),

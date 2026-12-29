@@ -18,6 +18,7 @@ Same interface as the H100 module of the slot (``POLICY`` / ``GUARD`` / ``GUARD_
 # history: docs/version_history/kernels.trimul_inproj.cuda.sm120_fp8.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -33,9 +34,9 @@ from foldjet_engine.fp8 import env as _fp8_env
 E4M3_MAX = 448.0
 SCALE_FLOOR = 2.0**-30
 POLICY = _fp8_env("FOLDJET_ENGINE_TRIMUL_FP8") or None  # None = off; "calib" = static scales; "dynamic" = exact amax every call
-GUARD = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")  # "sync" | "lazy" | "off"
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
-_MINL_ENV = os.environ.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_GUARD", "sync")  # "sync" | "lazy" | "off"
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_HEADROOM", "16"))
+_MINL_ENV = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_MINL")
 #: smallest L the e4m3 chain takes (below it the default route runs): measured same-process A-B, docs/fp8.md "RTX 5090"
 MIN_L = 256
 #: d_pair widths of the route (D64: the template stacks, D512: IntelliFold2's trunk, as on the H100: k1w8 with the

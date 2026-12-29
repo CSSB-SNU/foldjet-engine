@@ -117,3 +117,19 @@ def test_b200_plan_ships_ieee_f32_sm100():
     (``kernels/ieee_f32`` built for sm_100a): the sm100 plan carries ``ieee_f32_sm100``."""
     assert "ieee_f32_sm100" in _list_names("sm100")
     assert "ieee_f32_sm100" not in _list_names("sm90a")
+
+
+def test_h100_plan_ships_design_model_kernels():
+    """The kernels the design models launch (RFD4's eleven extensions and its masked-row-skipping TriMul cubins, the AlphaFold 2 structure
+    module's IPA, the BoltzGen step rows, the fp32 stream add) are in the sm90a plan, so the wheel ships them (they compiled at first call
+    in a clean install)."""
+    names = _list_names("sm90a")
+    wanted = {
+        "rfd4_ae_sm90", "rfd4_aet_sm90", "rfd4_attn_bias_tc", "rfd4_embed_sm90", "rfd4_heads_sm90", "rfd4_optim_sm90",
+        "rfd4_pair_transition_sm90a", "rfd4_pair_write_sm90", "rfd4_seqfeat_sm90", "rfd4_step_glue_sm90", "rfd4_tok_sm90", "rfd4_tok_rg_sm90",
+        "ipa_attention_sm90", "ipa_tc_sm90", "boltz_step_rows_sm90a", "stream_add_sm90",
+        "trimul_h100/generated/mskip_order", "trimul_h100/generated/mw_b200style_k1_direct_mc1_uring", "trimul_h100/b200style/k3pipe.cu",
+        "trimul_h100/generated/mw_unpad_k3_save_unit", "trimul_h100/generated/mw_unpad_rows_unit",
+    }  # fmt: skip
+    assert wanted <= names, sorted(wanted - names)
+    assert not any(n.startswith("rfd4_") for n in _list_names("sm80"))

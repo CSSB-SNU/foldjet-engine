@@ -1,4 +1,4 @@
-"""Environment-variable names: ``FOLDJET_ENGINE_*`` since 1.0.0; the old ``MINIWORLD_*`` / ``MINIWORLD_ENGINE_*`` names still work.
+"""Environment-variable names: ``FOLDJET_ENGINE_*`` since 1.0.0; the old ``MINIWORLD_*`` / ``MINIWORLD_ENGINE_*`` spellings still work for the names that are still environment variables (build paths, FP8 / logit policies, kernel getenv); the development switches are not environment variables any more (``foldjet_engine._switches``).
 
 Every engine module that reads the environment imports this module first. On the first import it copies each old name to its
 new name when the new one is unset (one ``FutureWarning`` names them), and copies the new name back to the old one for the
@@ -18,6 +18,13 @@ OLD, NEW = "MINIWORLD_", "FOLDJET_ENGINE_"
 KERNEL_GETENV = ("A100_CLEANUP", "TRIATTN_B200_PDL", "TRIATTN_B200_L128_GB")
 
 
+def still_read(new: str) -> bool:
+    """Whether the new-spelling name ``new`` is still an environment variable: every name but the removed development switches."""
+    from foldjet_engine import _switches
+
+    return new not in _switches.NAMES
+
+
 def new_name(old: str) -> str:
     """``MINIWORLD_X`` / ``MINIWORLD_ENGINE_X`` -> ``FOLDJET_ENGINE_X``."""
     rest = old[len(OLD) :]
@@ -28,7 +35,7 @@ def sync(environ: MutableMapping[str, str] = os.environ) -> list[str]:
     """Copy old names to unset new names and the kernel-read new names back; return the old names that were copied."""
     copied = []
     for key in list(environ):
-        if key.startswith(OLD):
+        if key.startswith(OLD) and still_read(new_name(key)):
             new = new_name(key)
             if new not in environ:
                 environ[new] = environ[key]

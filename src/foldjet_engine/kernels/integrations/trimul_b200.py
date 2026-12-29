@@ -9,6 +9,7 @@ A call with more samples, or with more than fit in memory, runs in several launc
 # history: docs/version_history/kernels.integrations.trimul_b200.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -279,7 +280,7 @@ def update_inference(
     assert not rf3 or (d <= 128 and bsz == 1), "the RoseTTAFold3 factor in the forms: D64 / D128, one sample"
     # RoseTTAFold3 (D64 / D128, one sample): the length factor is applied inside the front kernels on the left projection (no per-call
     # forms launch; the forms are the plain cached ones). env TRIMUL_B200_RF3 = 0: the factor folded into W_l by the forms launch (A/B)
-    rf3_inline = bool(rf3) and os.environ.get("TRIMUL_B200_RF3", "1") == "1"
+    rf3_inline = bool(rf3) and _sw.ENV.get("TRIMUL_B200_RF3", "1") == "1"
     params = _inference_params(module, pair.dtype, (token_mask, n) if rf3 and not rf3_inline else None, rf3_inline=rf3_inline)
     if not rf3_inline:
         rf3_arg = -1.0

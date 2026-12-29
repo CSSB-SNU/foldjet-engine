@@ -104,3 +104,14 @@ def prebuild(target, rows):
         from foldjet_engine.kernels.outer_product_mean import chai as _chai
 
         yield _chai._f8_ext  # the opt-in e4m3 grouped product (FOLDJET_ENGINE_OPM_FP8=bound + the depth gate; docs/fp8.md)
+    # AlphaFold 2's shallow-MSA form (biased projections, divide after the out-projection with count_offset; d_pair 128): kernels/outer_product_mean/small_s.py
+    if any(
+        _kv(r["options"]).get("projection_bias") == "True"
+        and _kv(r["options"]).get("normalize_before_proj") == "False"
+        and "count_offset" in _kv(r["options"])
+        and _kv(r["dims"]).get("d_pair") == "128"
+        for r in rows
+    ):
+        from foldjet_engine.kernels.outer_product_mean import small_s as _small_s
+
+        yield _small_s.ext

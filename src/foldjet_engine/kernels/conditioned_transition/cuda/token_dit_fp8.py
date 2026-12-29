@@ -15,6 +15,7 @@ not needed here). Products: ``torch._scaled_mm`` with row-wise scales (bf16 out,
 # history: docs/version_history/kernels.conditioned_transition.cuda.token_dit_fp8.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -70,7 +71,7 @@ MIN_ROWS_SCOPED_RF3 = 10240
 #: RoseTTAFold3 (parallel block, rows_q8 + expand), every pack made once
 MIN_ROWS_RF3 = 1920
 #: one override for every placement (``FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS``; 0 = no gate), None: ``MIN_ROWS_PER``
-MIN_ROWS: int | None = int(os.environ["FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS"]) if os.environ.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS") else None
+MIN_ROWS: int | None = int(_sw.ENV["FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS"]) if _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS") else None
 
 _F8_PACKS: dict = _capture.weight_cache("conditioned_transition.token_fp8_packs")
 

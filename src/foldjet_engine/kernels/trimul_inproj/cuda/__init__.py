@@ -100,6 +100,29 @@ def prebuild(target, rows):
     if target.arch != "sm90":
         return
     yield from _h100(cells)
+    yield from _rfd4_h100()
+
+
+def _rfd4_h100():
+    """The masked-row-skipping inference builds of RFD4's engine TriMul (``modules/rfd4.py``: ``pair_dim`` 384, ``tri_hidden`` 256,
+    ``skip_masked_rows``; no requirements row names the model, so the list is fixed): the skip plan, the unified-ring K1 with the skip
+    patch and the software-pipelined K3 with ``K3OV_SKIP``, each the call ``h100_b200style._run_forward`` makes for that shape."""
+    from . import h100_b200style_k1_uring as U, h100_b200style_mskip as M, h100_b200style_static as S
+
+    d, h = 384, 256
+    mc, uring, cfg, off = U.CONFIG[(d, h)]
+    yield _call(M._unit)
+    yield _call(U._kernel, d, h, cfg, mc, uring, ("-DTMN_K1_FOLD64=1", f"-DTMN_K1_START_OFFSET={off}", "-DTMN_K1_SKIP=1"), 1, 2)
+    yield _call(S.pipelined_kernel, d, h, S.PIPELINED[(d, h)], False, ("-DK3OV_SKIP=1", "-DK3OV_FOLD=1"))
+    # the tail-packed row-padded inference form (RFD4: h100_b200style.TAIL, default on; FJE_TRIMUL_TAILPACK[_K1]=0 opts out): K1 and K3, plain and wave-balanced
+    from . import h100_b200style as BS, h100_b200style_direct
+
+    k1cfg = BS._config(d, n=272, direct=True, h=h)
+    for tail in (True, False):   # (the plain row-padded K1 / K3 of the same shape: every length without a packable tail, and the opt-out)
+        for bal in (False, True):
+            yield _call(h100_b200style_direct._kernel, d, h, k1cfg, bal=bal, tail=tail)
+            if tail or not bal:   # (the balanced row-padded K3 exists for the tail-packed schedule only)
+                yield _call(S.output_kernel, d, h, BS._inference_output_config(d), True, BS.K3_XBUF.get(d, 1), BS.K3_EXTRA.get(d, ()), bal=bal, tail=tail)
 
 
 def _h100(cells):
@@ -123,6 +146,9 @@ def _h100(cells):
         h100_b200style_ss_t64,
         h100_b200style_static,
         h100_b200style_tmasave,
+        h100_b200style_unpad,
+        h100_b200style_unpad_mlp,
+        h100_b200style_unpad_dxnln,
         h100_d64_b200gate,
         h100_inference,
         h100_output,
@@ -181,11 +207,33 @@ def _h100(cells):
         sel = json.loads((T.SOURCES / "single_output/selection.json").read_text())
         for n in sorted(m.lengths):
             cfg = sel[str(n) if str(n) in sel else str(_bucket(n))]
+            yield _call(h100_native.kernel, "k1", 128, tuple(cfg["k1"]), True, True, 128)
+            # AlphaFold 2 (TriangleMultiplicationAF2): the biased K1 is its own cubin (the template argument is in the generated
+            # source). The biased save-K3, B1 / reduce and B7 are extra kernels of the cubins above, so those builds already carry
+            # them, and the biased packaged K1 / K3 are extra instantiations of the (128, 128) inference unit.
+            yield _call(h100_native.kernel, "k1", 128, tuple(cfg["k1"]), True, True, 128, True)
+            yield _call(h100_single_output.k3_build, tuple(cfg["k3"]))
             for master in sorted(m.masters):
                 b7 = cfg["b7"]  # planned through the per-process cached build, undecorated like every device-cached loader
                 yield _call(h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"])
+                # the copy-free row-padded plane (unpadded pair: ``h100_single_b7`` / ``h100_single_output`` ``unpad`` members): new artifacts, the plain ones stay
+                yield _call(
+                    h100_single_b7._build, master, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, False, True
+                )
         for master in sorted(m.masters):
             yield _call(h100_single_output.build, False, master)
+            yield _call(h100_single_output.build, False, master, (), True)
+        # the frozen-weights backward (no parameter requires grad: design runs): B1 and B7 without the weight-side results, one cubin each
+        yield _call(h100_single_output.build_nowg)
+        yield _call(h100_single_output.build_nowg, True)
+        for n in sorted(m.lengths):
+            b7 = sel[str(n) if str(n) in sel else str(_bucket(n))]["b7"]
+            yield _call(
+                h100_single_b7._build, False, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, True
+            )
+            yield _call(
+                h100_single_b7._build, False, False, 2, 0, b7["rings"], b7["consumers"], b7.get("mode", 52), b7["clusters"], False, 0, False, True, True
+            )
 
     # D64 training: d_hidden 64 bidirectional (channels 128), single direction d_hidden 64 (channels 64), and single direction d_hidden
     # 128 (Protenix template module, channels 128: ``_hidden_twice``, served by the bidirectional D64 kernels)
@@ -237,6 +285,15 @@ def _h100(cells):
         if tr:
             save = {512: h100_b200style_tmasave, 384: h100_b200style_d384_tmasave, 256: h100_b200style_scalar_tmasave}[d]
             yield _call(save.output_kernel, d, h, cfg)
+            if d == 256 and h == d:   # the unpadded row-padded training form (trimul_h100.ROWPAD_UNPADDED): K3 save on 3-D maps, gate / LN_in rows
+                yield _call(h100_b200style_unpad.k3_save_kernel, d, h, cfg)
+                yield _call(h100_b200style_unpad._unit)
+                yield _call(h100_b200style_unpad._unit_skip)
+                yield _call(h100_b200style_unpad_mlp._unit, h100_b200style_unpad_mlp.CONFIG)   # FJ_TM_MEMBWD
+                yield _call(h100_b200style_unpad_dxnln._kernel, h100_b200style_unpad_dxnln.NSTAGE, h100_b200style_unpad_dxnln.PF, h100_b200style_unpad_dxnln.EPI)   # FJ_TM_DXNLN
+                for bal in (False, True):   # the key-clipped dplane-pipelined backward K1, plain and wave-balanced (FJ_TM_K1WB_BAL)
+                    yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, bal, True)
+                yield _call(BS._front_kernel, d, h, True, BS._config(d, True), False, False, True, True, True)   # + packed remainder tiles (FJ_TM_K1WB_REM)
 
     # inference planes past BS.SPLIT_PLANES_BYTES (OpenDDE's refiner, D384 at 2976 / 3968 structural tokens): K1 at half the hidden width
     for c, m in infer:

@@ -361,6 +361,9 @@ class _DecoderPreact(torch.autograd.Function):
         ctx.save_for_backward(edge_states, flat_indices, edge_weight, future, past)
         ctx.dtypes = (query.dtype, sequence.dtype, encoder.dtype, edge_weight.dtype)
         ctx.nodes = sequence.numel() // sequence.shape[-1]
+        # the node tables span the positions the neighbours index, which the decoding-step form (DecoderStepProjection) gives apart from
+        # the query rows: their gradient has the tables' shape, not the query's
+        ctx.table_shape = tuple(sequence.shape)
         return _preact_op(edge_states, query, sequence, encoder, flat_indices, edge_weight, future, past)
 
     @staticmethod
@@ -371,12 +374,12 @@ class _DecoderPreact(torch.autograd.Function):
         grad_edge, grad_q, grad_seq, grad_enc, grad_weight = _preact_bwd_op(
             grad_pre.contiguous(), edge_states, flat_indices, edge_weight, future, past, ctx.nodes, bool(need[0]), bool(need[5])
         )
-        node_shape = grad_q.shape  # [B, L, 128]
+        table_shape = ctx.table_shape  # [B, L, 128] (the query rows are [B, S, 128]; S == L in the teacher-forced forward)
         return (
             grad_edge if need[0] else None,
             grad_q.to(query_dtype) if need[1] else None,
-            grad_seq.view(node_shape).to(sequence_dtype) if need[2] else None,
-            grad_enc.view(node_shape).to(encoder_dtype) if need[3] else None,
+            grad_seq.view(table_shape).to(sequence_dtype) if need[2] else None,
+            grad_enc.view(table_shape).to(encoder_dtype) if need[3] else None,
             None,
             grad_weight.to(weight_dtype) if need[5] else None,
             None,
@@ -396,9 +399,12 @@ def triton_decoder_preact(
 ) -> torch.Tensor:
     """``pre[l, k] = q[l] + (f + p) E[l, k] We^T + p S[n] + f enc[n]`` as a bf16 ``[B, L, K, 128]`` with its autograd backward.
 
-    ``edge_states`` bf16 ``[B, L, K, 128]`` contiguous; ``query`` ``[B, L, 128]``; ``sequence`` / ``encoder`` ``[B, L, 128]`` node tables
-    (fp32 or bf16); ``flat_indices`` int64 ``[B, L, K]`` into the flattened ``B*L`` node axis; ``edge_weight`` the ``[128, 128]`` edge
-    block of the packed weight (row stride free, fp32 or bf16); ``future`` / ``past`` float ``[B*L*K]`` per-edge weights."""
+    ``edge_states`` bf16 ``[B, S, K, 128]`` contiguous; ``query`` ``[B, S, 128]``; ``sequence`` / ``encoder`` ``[B, L, 128]`` node tables
+    (fp32 or bf16); ``flat_indices`` int64 ``[B, S, K]`` into the tables' flattened ``B*L`` node axis; ``edge_weight`` the ``[128, 128]``
+    edge block of the packed weight (row stride free, fp32 or bf16); ``future`` / ``past`` float ``[B*S*K]`` per-edge weights.
+
+    The teacher-forced projection calls it with S == L (a query per position); a decoding step
+    (``modules.mpnn.layers.DecoderStepProjection``) with S the decoded rows alone and L the positions the neighbours span."""
     return _DecoderPreact.apply(edge_states, query, sequence, encoder, flat_indices, edge_weight, future, past)
 
 

@@ -27,12 +27,14 @@ Measurements and the rejected variants (lnr90.cuh: LN in place in the resident t
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from pathlib import Path
 
 import torch
 
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import grad_slots
 from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
 _dir = Path(__file__).parent
@@ -125,10 +127,37 @@ def _NOLIVE(t: torch.Tensor) -> torch.Tensor:
     return t.new_empty((0,), dtype=torch.int32)
 
 
+#: ``shared_live`` on: one block list per scope (False: one per call, as before)
+SHARE_LIVE = True
+_SHARED_LIVE: list = []
+
+
+@contextlib.contextmanager
+def shared_live(m: torch.Tensor):
+    """Within the block ``_live`` of a mask at this address and shape is made once: a trunk pass (no autograd) runs all its PairTransitions
+    over one pair mask (7 launches of ``live_blocks`` of an RFD4 pass, one needed). The caller guarantees the mask is not written to
+    inside the block. A graph captured inside the block makes the lists in the graph, once per replay."""
+    if not (SKIP and SHARE_LIVE) or torch.is_grad_enabled():
+        yield
+        return
+    _SHARED_LIVE.append([(m.data_ptr(), m.numel(), m.dtype), None])
+    try:
+        yield
+    finally:
+        _SHARED_LIVE.pop()
+
+
 def _live(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """(live, dead) block lists of the row mask (device-side, no host sync), or empty ones when SKIP is off."""
     if SKIP:
-        return tuple(_ext().live_blocks(m))
+        shared = _SHARED_LIVE[-1] if _SHARED_LIVE else None
+        key = (m.data_ptr(), m.numel(), m.dtype)
+        if shared is not None and shared[0] == key and shared[1] is not None:
+            return shared[1]
+        lists = tuple(_ext().live_blocks(m))
+        if shared is not None and shared[0] == key:
+            shared[1] = lists
+        return lists
     return _NOLIVE(m), _NOLIVE(m)
 
 
@@ -149,7 +178,11 @@ def _fwd_eval_fake(z2, gamma, beta, w1, b1, w2, b2, m, eps):
 def _fwd_eval(z2: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor,
               b2: torch.Tensor, m: torch.Tensor, eps: float) -> torch.Tensor:
     """out of z2 [M, D] without saving anything: lnf (w1 in its stored dtype: gamma is folded into it in fp32) + res_mask_swp."""
-    wp, uv, *_ = _ext().lnf_prep(w1, gamma, beta, b1, False, w1.new_empty((0,)))
+    from foldjet_engine.kernels._capture import param_forms
+
+    # W' and (u, v) are forms of the parameters: made once, a captured replay re-runs lnf_prep no more
+    wp, uv = param_forms("rfd4_pt_lnf_prep", (w1, gamma, beta, b1), lambda: tuple(_ext().lnf_prep(w1, gamma, beta, b1, False, w1.new_empty((0,)))[:2]),
+                         capture_reads_eager=True)
     live, dead = _live(m)
     r = _ext().lnf(z2, wp, uv, m, float(eps), False, gamma, beta, LNF_VAR, live, _NOLIVE(z2))[0]
     out = _ext().res_mask_swp(r, w2, b2, z2, m, live, _fold(dead))
@@ -255,27 +288,46 @@ def _fwd3(z2: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w1: torch.T
     return out, r, rstd, c1, wpt, w2t, live, dead
 
 
-def _bwd3_fake(dy, w2t, r, rstd, z2, wpt, m, c1, gamma, beta, w1, live, dead):
+#: the parameter (gamma, beta, w1, b1, w2, b2: bits of into_mask / add_mask) of each gradient of _bwd3 after dz
+_BWD3_PARAM = (4, 2, 3, 0, 1, 5)
+
+
+def _bwd3_fake(dy, w2t, r, rstd, z2, wpt, m, c1, gamma, beta, w1, live, dead, into, into_mask, add_mask):
     D, HID = z2.shape[1], r.shape[1]
     f32 = torch.float32
-    return (torch.empty_like(z2), z2.new_empty((D, HID), dtype=f32), z2.new_empty((HID, D), dtype=f32), z2.new_empty((HID,), dtype=f32),
-            z2.new_empty((D,), dtype=f32), z2.new_empty((D,), dtype=f32), z2.new_empty((D,), dtype=f32))
+    shapes = ((D, HID), (HID, D), (HID,), (D,), (D,), (D,))
+    return (torch.empty_like(z2), *(z2.new_empty(0, dtype=f32) if into_mask & (1 << p) else z2.new_empty(s, dtype=f32)
+                                    for p, s in zip(_BWD3_PARAM, shapes, strict=True)))
 
 
-@opaque(fake=_bwd3_fake, name="rfd4_pair_transition_bwd3")
+@opaque(fake=_bwd3_fake, name="rfd4_pair_transition_bwd3", mutates_args=("into",))
 def _bwd3(dy: torch.Tensor, w2t: torch.Tensor, r: torch.Tensor, rstd: torch.Tensor, z2: torch.Tensor, wpt: torch.Tensor, m: torch.Tensor,
-          c1: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w1: torch.Tensor, live: torch.Tensor, dead: torch.Tensor
+          c1: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, w1: torch.Tensor, live: torch.Tensor, dead: torch.Tensor,
+          into: list[torch.Tensor], into_mask: int, add_mask: int
           ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(dz, dW2, dW1, db1, dgamma, dbeta, db2), all fp32 but dz."""
+    """(dz, dW2, dW1, db1, dgamma, dbeta, db2), all fp32 but dz; the gradient of a parameter with an into_mask bit (_BWD3_PARAM) is
+    written into its tensor of ``into`` (in parameter order; added where add_mask has the bit) and an empty placeholder returned."""
+    slots = dict(zip([p for p in range(6) if into_mask & (1 << p)], into, strict=True))
     dps, p1 = _ext().drelu_swp(dy, w2t, r, rstd, live, _fold(dead))                # dps = rstd dpre, p1: db1 partials
-    dw2 = torch.mm(dy.t(), r, out_dtype=torch.float32)
+    if 4 in slots and not add_mask & (1 << 4):
+        torch.mm(dy.t(), r, out_dtype=torch.float32, out=slots[4])
+        dw2 = dy.new_empty(0, dtype=torch.float32)
+    elif 4 in slots:
+        slots[4].add_(torch.mm(dy.t(), r, out_dtype=torch.float32))
+        dw2 = dy.new_empty(0, dtype=torch.float32)
+    else:
+        dw2 = torch.mm(dy.t(), r, out_dtype=torch.float32)
     if SKIP and not FOLD_DEAD:
         _ext().zero_dead(dead, dps, _NOLIVE(dps))                 # skipped blocks: dps = 0 (read by the Gx GEMM)
     gx = torch.mm(dps.t(), z2, out_dtype=torch.float32)
     dz, p2 = _ext().lnb(dps, wpt, z2, dy, m, rstd, c1, LNB_VAR, live, _fold(dead))
     if SKIP and not FOLD_DEAD:
         _ext().zero_dead(dead, dz, _NOLIVE(dz))
-    dw1, db1, dgamma, dbeta, db2 = _ext().fin(gx, p1, p2, gamma, beta, w1)
+    order = _BWD3_PARAM[1:]   # fin outputs: dW1, db1, dgamma, dbeta, db2
+    none = gx.new_empty(0)
+    outs = [slots.get(p, none) for p in order]
+    add = sum(1 << i for i, p in enumerate(order) if p in slots and add_mask & (1 << p))
+    dw1, db1, dgamma, dbeta, db2 = _ext().fin(gx, p1, p2, gamma, beta, w1, outs, add)
     return dz, dw2, dw1, db1, dgamma, dbeta, db2
 
 
@@ -291,15 +343,21 @@ class _PairTransition3(torch.autograd.Function):
         out, r, rstd, c1, wpt, w2t, live, dead = _fwd3(z2, gf, bf, w1c, b1.float().contiguous(), w2c, b2.float().contiguous(), m1, eps)
         ctx.save_for_backward(z2, m1, rstd, c1, r, wpt, w2t, w1c, gf, bf, live, dead)
         ctx.shape, ctx.dtypes = shape, (gamma.dtype, beta.dtype, w1.dtype, b1.dtype, w2.dtype, b2.dtype)
+        ctx.params = (gamma, beta, w1, b1, w2, b2)
         return out.view(shape)
 
     @staticmethod
     def backward(ctx, dy):
         z2, m1, rstd, c1, r, wpt, w2t, w1c, gf, bf, live, dead = ctx.saved_tensors
         dy2 = dy.reshape(-1, z2.shape[1]).to(torch.bfloat16).contiguous()
-        dz, dw2, dw1, db1, dgamma, dbeta, db2 = _bwd3(dy2, w2t, r, rstd, z2, wpt, m1, c1, gf, bf, w1c, live, dead)
-        tg, tb, t1, tb1, t2, tb2 = ctx.dtypes
-        return (dz.view(ctx.shape), None, dgamma.to(tg), dbeta.to(tb), dw1.to(t1), db1.to(tb1), dw2.to(t2), db2.to(tb2), None)
+        fp32 = sum(1 << i for i, t in enumerate(ctx.dtypes) if t == torch.float32)
+        into, into_mask, add_mask = grad_slots(ctx.params, fp32)
+        dz, dw2, dw1, db1, dgamma, dbeta, db2 = _bwd3(dy2, w2t, r, rstd, z2, wpt, m1, c1, gf, bf, w1c, live, dead, into, into_mask, add_mask)
+        # written / added into the parameters' .grad by the kernels where they take it (_grad_into)
+        grads = [dgamma, dbeta, dw1, db1, dw2, db2]
+        ctx.params = None
+        grads = [None if into_mask & (1 << i) else g.to(t) for i, (g, t) in enumerate(zip(grads, ctx.dtypes))]
+        return (dz.view(ctx.shape), None, *grads, None)
 
 
 def pair_transition(z, m, gamma, beta, w1, b1, w2, b2, eps=1e-5):
@@ -309,7 +367,10 @@ def pair_transition(z, m, gamma, beta, w1, b1, w2, b2, eps=1e-5):
         z2 = z.reshape(-1, shape[-1]).contiguous()
         m1 = m.reshape(-1).to(torch.float32).contiguous()
         g, bt, bb1, bb2 = gamma.float().contiguous(), beta.float().contiguous(), b1.float().contiguous(), b2.float().contiguous()
-        w2b = w2.to(torch.bfloat16).contiguous()
+        # the bf16 W2 is a cached form of the parameter: a captured replay re-runs no cast
+        from foldjet_engine.kernels._capture import param_forms
+
+        w2b = param_forms("rfd4_pt_w2_bf16", (w2,), lambda: w2.to(torch.bfloat16).contiguous(), capture_reads_eager=True)
         if _use_lnf(z2.shape[1], w1.shape[0]) and w1.dtype in (torch.float32, torch.bfloat16):
             out = _fwd_eval(z2, g, bt, w1.contiguous(), bb1, w2b, bb2, m1, eps)
         else:

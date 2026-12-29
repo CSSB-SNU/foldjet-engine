@@ -148,7 +148,7 @@ def main():
     t_ae_graph = timed(graphed(part_ae))
     t_ae_eng, t_ae_eng_graph = t_ae, t_ae_graph
     if AE:
-        import rfd4_ae
+        from foldjet_engine.modules import rfd4_ae
         eng_ae = rfd4_ae.use_engine_ae(ae_blocks)
         def part_ae_eng():
             with torch.no_grad(), ac():

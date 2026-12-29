@@ -61,6 +61,27 @@ __global__ void __launch_bounds__(256) triattn_delta_kernel(const __nv_bfloat16*
 #define TB_ABL 0          // experiments (time only, wrong results): bit 8 drops the dbias
                           // TMA reduce-adds, bit 32 every other one, bit 64 three of four
 #endif
+#ifndef TB_L2H
+#define TB_L2H -1         // L2 eviction hints of the query side (runtime flag l2h): bit 1 = Q / dO / K / V / bias loads evict_first, bit 2 = the dbias reduce-adds / stores evict_last,
+                          // bit 4 = the slab sum reads evict_first.  -1: by the slab footprint (the slabs live in L2 only while they are <= 27 MB: measured), else the number itself
+#endif
+__device__ __forceinline__ uint64_t l2_pol_first() { uint64_t p; asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p)); return p; }
+__device__ __forceinline__ uint64_t l2_pol_last() { uint64_t p; asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(p)); return p; }
+__device__ __forceinline__ void load_2d_h(const void* map, uint32_t dst, uint32_t bar, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;\n"
+               :: "r"(dst), "l"(map), "r"(bar), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void reduce_add_2d_h(const void* map, uint32_t src, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group.L2::cache_hint [%0, {%2, %3}], [%1], %4;\n"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void store_2d_h(const void* map, uint32_t src, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3}], [%1], %4;\n"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
+#define LDQ(m, d, bar, c0, c1) do { if (l2h & 1) load_2d_h(m, d, bar, c0, c1, pf_); else load_2d(m, d, bar, c0, c1); } while (0)
+#define RDQ(m, s, c0, c1) do { if (l2h & 2) reduce_add_2d_h(m, s, c0, c1, pl_); else reduce_add_2d(m, s, c0, c1); } while (0)
+#define STQ(m, s, c0, c1) do { if (l2h & 2) store_2d_h(m, s, c0, c1, pl_); else store_2d(m, s, c0, c1); } while (0)
 #ifndef TB_TRACE
 #define TB_TRACE 0        // experiments: phase timestamps of CTA 0, warp 0 of each consumer warpgroup (key-side kernel)
 #endif
@@ -341,7 +362,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace qk
 
 __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
-    int N, int H, int S, int ntasks, int P, long slabrows, float scl, float scale,
+    int N, int H, int S, int ntasks, int P, int fresh, int l2h, long slabrows, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 128), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v, box (32, 64), 64B swizzle
@@ -389,6 +410,7 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+      const uint64_t pf_ = l2_pol_first(); (void)pf_;
       int lt = 0, st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
@@ -396,22 +418,23 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
         wait(qe, (lt & 1) ^ 1);
         expect_tx(qf, QR * 2 * QT * 2);
         for (int r = 0; r < QR; ++r) {
-          load_2d(&qmap, sQ(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
-          load_2d(&dmap, sD(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
+          LDQ(&qmap, sQ(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
+          LDQ(&dmap, sD(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
         }
         for (int j = 0; j < KS; ++j) {
           wait(se(st), ph ^ 1);
           expect_tx(sf(st), STG);
-          load_2d(&bmap, sBias(st), sf(st), j * BK, (b * H + h) * S + qt * BQ);
+          LDQ(&bmap, sBias(st), sf(st), j * BK, (b * H + h) * S + qt * BQ);
           for (int r = 0; r < QR; ++r) {
-            load_2d(&kmap, sKr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
-            load_2d(&vmap, sVr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
+            LDQ(&kmap, sKr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
+            LDQ(&vmap, sVr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
           }
           if (++st == NS) { st = 0; ph ^= 1; }
         }
        }
       }
     } else if (tid == 32) {                               // the storer: each step's dbias partials -> TMA reduce-adds
+      const uint64_t pl_ = l2_pol_last(); (void)pl_;
       int u = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
@@ -423,7 +446,10 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
             const uint32_t buf = sDB + (w_ * 2 + k) * DBT;
             for (int half = 0; half < 2; ++half)
               if (!(TB_ABL & 8) && !((TB_ABL & 32) && (j & 1)) && !((TB_ABL & 64) && (j & 3)))
-              reduce_add_2d(&dbmap, buf + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ + 64 * w_);
+              {   // fresh (uninitialised slabs): the slab's first group stores, the later groups add (a slab belongs to one task)
+                if (fresh && g == g0) STQ(&dbmap, buf + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ + 64 * w_);
+                else RDQ(&dbmap, buf + half * 64 * 128, j * BK + half * 32, (long)p * slabrows + (b * H + h) * S + qt * BQ + 64 * w_);
+              }
           }
           bulk_commit();
           bulk_wait_read<0>();
@@ -627,7 +653,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace q8
 
 __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
-    int N, int H, int S, int ntasks, int P, long slabrows, float scl, float scale,
+    int N, int H, int S, int ntasks, int P, int fresh, int l2h, long slabrows, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,             // q / dO [B*N*S][H*32] bf16, box (32, 64), 64B swizzle
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,             // k / v, box (32, 64), 64B swizzle
@@ -674,6 +700,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+      const uint64_t pf_ = l2_pol_first(); (void)pf_;
       int lt = 0, st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
@@ -681,22 +708,23 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
         wait(qe, (lt & 1) ^ 1);
         expect_tx(qf, QR * 2 * QT * 2);
         for (int r = 0; r < QR; ++r) {
-          load_2d(&qmap, sQ(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
-          load_2d(&dmap, sD(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
+          LDQ(&qmap, sQ(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
+          LDQ(&dmap, sD(r), qf, h * D, row0(b, g * QR + r) + qt * BQ);
         }
         for (int j = 0; j < KS; ++j) {
           wait(se(st), ph ^ 1);
           expect_tx(sf(st), STG);
-          load_2d(&bmap, sBias(st), sf(st), j * BK, (b * H + h) * S + qt * BQ);
+          LDQ(&bmap, sBias(st), sf(st), j * BK, (b * H + h) * S + qt * BQ);
           for (int r = 0; r < QR; ++r) {
-            load_2d(&kmap, sKr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
-            load_2d(&vmap, sVr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
+            LDQ(&kmap, sKr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
+            LDQ(&vmap, sVr(st, r), sf(st), h * D, row0(b, g * QR + r) + j * BK);
           }
           if (++st == NS) { st = 0; ph ^= 1; }
         }
        }
       }
     } else if (tid == 32) {                               // the storer: each step's summed dbias -> TMA reduce-adds
+      const uint64_t pl_ = l2_pol_last(); (void)pl_;
       int u = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
@@ -705,7 +733,8 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
           wait(dbf, u & 1);
           for (int half = 0; half < 2; ++half) {
             const int c1 = (int)((long)p * slabrows + (b * H + h) * S + qt * BQ), c2 = (j * BK + half * 32) >> 3;
-            if (P > 1 && g == g0) store_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);   // several slabs: the first group writes the slab
+            // several slabs, or one uninitialised dbias (`fresh`): the first group writes it, the later groups add
+            if ((P > 1 || fresh) && g == g0) store_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
             else if (!(TB_ABL & 8)) reduce_add_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
           }
           bulk_commit();
@@ -1188,6 +1217,42 @@ void sum_slabs(const torch::Tensor& slab, torch::Tensor& dbias, long P, int sms)
 }
 }  // namespace
 
+// out[i] = sum_p slab[p][i] (p in order: deterministic), fp32, n4 float4 per slab
+// the slabs are read once: with the hints on (l4) evict-first, so the sum does not keep them (evict_last from the reduces) in L2 for the next kernels
+#define SLAB_LD(p) (l4 ? __ldcs(p) : *(p))
+__global__ void __launch_bounds__(256) triattn_slab_sum_kernel(const float4* __restrict__ slab, float4* __restrict__ out, int P, long n4, int l4) {
+  const long i = (long)blockIdx.x * 256 + threadIdx.x;
+  if (i >= n4) return;
+  float4 a = SLAB_LD(&slab[i]);
+  int p = 1;
+  for (; p + 3 < P; p += 4) {                              // four loads in flight, added in slab order
+    const float4 b0 = SLAB_LD(&slab[(long)p * n4 + i]), b1 = SLAB_LD(&slab[(long)(p + 1) * n4 + i]), b2 = SLAB_LD(&slab[(long)(p + 2) * n4 + i]), b3 = SLAB_LD(&slab[(long)(p + 3) * n4 + i]);
+    a.x += b0.x; a.y += b0.y; a.z += b0.z; a.w += b0.w;
+    a.x += b1.x; a.y += b1.y; a.z += b1.z; a.w += b1.w;
+    a.x += b2.x; a.y += b2.y; a.z += b2.z; a.w += b2.w;
+    a.x += b3.x; a.y += b3.y; a.z += b3.z; a.w += b3.w;
+  }
+  for (; p < P; ++p) { const float4 b = SLAB_LD(&slab[(long)p * n4 + i]); a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w; }
+  out[i] = a;
+}
+
+// dbias := the sum of the P slabs (overwritten: no zero fill of dbias, no add)
+static void slab_sum(const torch::Tensor& slab, torch::Tensor& dbias, long P, int l4) {
+  const long n4 = dbias.numel() / 4;
+  TORCH_CHECK(dbias.numel() % 4 == 0, "dbias elements % 4");
+  triattn_slab_sum_kernel<<<(int)((n4 + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const float4*>(slab.data_ptr<float>()), reinterpret_cast<float4*>(dbias.data_ptr<float>()), (int)P, n4, l4);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// L2 eviction hints of the query side (TB_L2H bits): the caller's value if >= 0, else the compile-time TB_L2H, else by the slab footprint
+// (the slabs' reduce-adds stay in L2 only while the P slabs are <= 27 MB: measured L = 256 .. 384, B 1 - 2)
+static long pick_l2h(long want, long P, long B, long H, long S) {
+  if (want >= 0) return want;
+  if (TB_L2H >= 0) return TB_L2H;
+  return (double)P * B * H * S * S * 4.0 <= 27e6 ? 3 : 0;
+}
+
 // delta = rowsum(dout o out) fp32 [B, N, H, S]; dout / out [B, N, S, H, 32] bf16 (projection layout)
 torch::Tensor triattn_delta(torch::Tensor dout, torch::Tensor out) {
   check_proj(dout, dout, "dout"); check_proj(out, dout, "out");
@@ -1230,7 +1295,7 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
 // dQ and dbias of the core: q, k, v, dout [B, N, S, H, 32] bf16; sbias bf16 [B, H, S, S]; lse, delta fp32 [B, N, H, S];
 // dbias: a zeroed fp32 [B, H, S, S] the partials are added into -> dq [B, N, S, H, 32] bf16
 torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, torch::Tensor dout, torch::Tensor lse,
-                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs) {
+                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs, bool fresh, int64_t l2h) {
   check_proj(q, q, "q"); check_proj(k, q, "k"); check_proj(v, q, "v"); check_proj(dout, q, "dout");
   const long B = q.size(0), N = q.size(1), S = q.size(2), H = q.size(3);
   TORCH_CHECK(S % qk::BQ == 0, "S % 128 == 0");
@@ -1290,6 +1355,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
         if (util > 1.07 * best) { best = util; P8 = pc; }   // more slabs cost L2 / DRAM traffic: 5 beat 8 by 4 % at 48 tiles (L768) for 6 % less fill
       }
     }
+    l2h = pick_l2h(l2h, P8, B, H, S);
     torch::Tensor slab8 = P8 > 1 ? torch::empty({P8, B, H, S, S}, dbias.options()) : dbias;   // a task's first group stores: not zeroed
     CUtensorMap dbm8 = make_map<3>(slab8.data_ptr(), {8, (uint64_t)(P8 * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                    CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
@@ -1297,7 +1363,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
     const long nt8 = tiles8 * P8;
     triattn_bwd_q8_sm90<<<(int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-        (int)N, (int)H, (int)S, (int)nt8, (int)P8, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+        (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
         lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (P8 > 1) sum_slabs(slab8, dbias, P8, (int)sms);
@@ -1309,7 +1375,8 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   // slabs: chunks of a tile's pair-row groups, each run by one CTA into its own copy of dbias, enough to fill the SMs once (more
   // were measured slower: 8 tasks per CTA 1.0-1.5x); `slabs` > 0 sets the count
   const long P = slabs > 0 ? std::min<long>(slabs, NG) : std::max<long>(1, std::min<long>(NG, num_sms(q.device().index()) / tiles));
-  torch::Tensor slab_buf = P > 1 ? torch::zeros({P, B, H, S, S}, dbias.options()) : dbias;
+  l2h = pick_l2h(l2h, P, B, H, S);
+  torch::Tensor slab_buf = P > 1 ? (fresh ? torch::empty({P, B, H, S, S}, dbias.options()) : torch::zeros({P, B, H, S, S}, dbias.options())) : dbias;
   CUtensorMap dbm = make_map<2>(slab_buf.data_ptr(), {(uint64_t)S, (uint64_t)(P * B * H * S)}, {(uint64_t)S}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "dbias",
                                 CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
   static bool attr = false;
@@ -1317,10 +1384,10 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   const long ntasks = tiles * P;
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
   triattn_bwd_q_sm90<<<grid, qk::THREADS, qk::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)ntasks, (int)P, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
+      (int)N, (int)H, (int)S, (int)ntasks, (int)P, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (P > 1) dbias.add_(slab_buf.sum(0));                    // fixed-order sum of the slabs (dbias arrives zeroed)
+  if (P > 1) { if (fresh) slab_sum(slab_buf, dbias, P, (l2h >> 2) & 1); else dbias.add_(slab_buf.sum(0)); }   // fixed-order sum of the slabs (dbias arrives zeroed unless fresh)
   return dq;
 }
 
@@ -1338,7 +1405,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
   m.def("triattn_bwd_q", &triattn_bwd_q, "sm90 triangle-attention backward, query side: dq [B, N, S, H, 32] bf16; dbias partials added into a fp32 [B, H, S, S]",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"), py::arg("dbias"),
-        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0);
+        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0, py::arg("fresh") = false, py::arg("l2h") = -1);
   m.def("triattn_delta", &triattn_delta, "rowsum(dout o out) fp32 [B, N, H, S]");
   m.def("triattn_bwd_kv", &triattn_bwd_kv, "sm90 triangle-attention backward, key side: (dk, dv) [B, N, S, H, 32] bf16",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"),

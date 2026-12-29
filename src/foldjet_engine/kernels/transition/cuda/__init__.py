@@ -142,6 +142,8 @@ def _shapes(rows):
 
     out = {}
     for r in rows:
+        if r["module"] == "TransitionAF2":
+            continue  # AlphaFold 2's ReLU-with-biases transition: its own build (af2_sm90a), not the SwiGLU ones
         dims = _kv(r["dims"])
         d = dims.get("d_hidden") or dims.get("d_single") or dims.get("d_pair")
         if d is None:  # a row of a module that builds no hand-CUDA Transition (atom blocks: d_atom)
@@ -167,6 +169,12 @@ def prebuild(target, rows):
     if target.arch == "sm90":
         from . import fused_generic_sm90a, fused_sm90a, fused_wide_sm90a
 
+        # AlphaFold 2's pair transition (TransitionAF2): one extension, shape-independent (D / hidden are run-time arguments)
+        if any(r["module"] == "TransitionAF2" for r in rows):
+            from . import af2_sm90a
+
+            yield af2_sm90a._ext
+
         fused = {n: half[(128, n)] for n in fused_sm90a.NS if (128, n) in half}
         wide = {(d, n): half[(d, n)] for d, ns in fused_wide_sm90a.NS.items() for n in ns if (d, n) in half}
         if any(fused.values()) or any(wide.values()):
@@ -190,6 +198,8 @@ def prebuild(target, rows):
                     for c in configs:
                         builds.add((c["ctas"], c["dw_repl"], mode == "train", n))
                 builds.add((target.sms, fused_sm90a.DW_REPL, mode == "train", n))  # _ext_for: the fixed DW_REPL schedule
+                if mode == "train":
+                    builds.add((target.sms, 0, True, n))  # the frozen-weights backward (no weight role: DW_REPL 0)
         # the wave-balanced inference forward (tail build) at the row counts where it differs from the plain one
         for ctas, repl, sv, n in [b for b in builds if len(b) == 4 and not b[2] and b[0] == target.sms]:
             counts = set().union(*(c for (dt, m), c in shapes[(128, n)].items() if m == "eval" and dt != "float32"))
@@ -205,7 +215,7 @@ def prebuild(target, rows):
         # the wide widths: every build _ext_for picks (the row count only selects a saved-a/b D512 cell)
         exts = {}
         for (d, n), modes in wide.items():
-            for mode in modes:
+            for mode in sorted(modes):  # (a set of strings: its order changes between processes -- the plan must not)
                 counts = set().union(*(c for (dt, m), c in shapes[(d, n)].items() if m == mode and dt != "float32"))
                 for save_ab in (False, True) if mode == "train" else (False,):
                     for m in sorted(counts):
@@ -215,6 +225,10 @@ def prebuild(target, rows):
                         exts[(args, tuple(sorted(kwargs.items())))] = (args, kwargs)
         for args, kwargs in exts.values():
             yield ft.partial(fused_wide_sm90a._ext, *args, **kwargs)
+        # the frozen D256 backward (gate without h, d_xn + LayerNorm backward without the affine gradients: its own build per n) of every train row
+        for (d, n), modes in sorted(wide.items()):
+            if d == 256 and "train" in modes and fused_wide_sm90a.FROZEN_D256_BWD:
+                yield ft.partial(fused_wide_sm90a._frozen_ext, target.sms, n, fused_wide_sm90a.FROZEN_D256_EPI)
         # the opt-in FP8 route (docs/fp8.md, fp8_sm90a: inference on bf16 x, n 2 / 4, the default switches, ctas = the SM count): D128 the
         # fused build, D256 its own build, D384 / D512 the wide chain
         from . import fp8_sm90a as f8

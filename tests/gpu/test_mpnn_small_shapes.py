@@ -10,13 +10,31 @@ from foldjet_engine.modules.mpnn.module import ProteinMPNN, ProteinMPNNConfig
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
+#: The edge-tail replay backward asks for this much shared memory per block (the figure Triton reports when it refuses the
+#: launch). The RTX 5090 (sm_120) and the RTX A5000 (sm_86) both top out at 101,376, so the same case fails on both. It used
+#: to be gated on the capability major alone (>= 12), which marked the 5090 and left the A5000 failing hard on the same limit.
+_EDGE_TAIL_REPLAY_SHARED_BYTES = 116736
+
+
+def _offers_too_little_shared_memory() -> bool:
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    offered = getattr(properties, "shared_memory_per_block_optin", None)
+    if offered is None:  # a torch that does not report it: keep the old gate
+        return torch.cuda.get_device_capability()[0] >= 12
+    return offered < _EDGE_TAIL_REPLAY_SHARED_BYTES
+
 
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("train", [False, True])
 @pytest.mark.parametrize("length,samples", [(48, 1), (64, 1), (200, 3), (300, 1)])
 def test_small_shapes_launch(length, samples, train, replay, request):
-    if train and replay and torch.cuda.get_device_capability()[0] >= 12:
-        request.applymarker(pytest.mark.xfail(reason="edge-tail replay backward needs more shared memory than sm_120 has", strict=True))
+    if train and replay and _offers_too_little_shared_memory():
+        request.applymarker(
+            pytest.mark.xfail(
+                reason=f"edge-tail replay backward needs {_EDGE_TAIL_REPLAY_SHARED_BYTES} bytes of shared memory per block; this card offers fewer",
+                strict=True,
+            )
+        )
     torch.manual_seed(0)
     model = ProteinMPNN(ProteinMPNNConfig(k_neighbors=48, replay_in_backward=replay), backend="triton").to("cuda")
     model.train(train)

@@ -78,11 +78,29 @@ def _smem(kind: str, tf32: bool, options: tuple = ()) -> int:
 #: warps per CTA of a kernel (default NWARP): the fp32 transition backward measured faster with two warpgroups (565 -> 492 us)
 #: CTAs per SM the register allocation targets (bf16 kernels whose shared memory allows three)
 _MINB = {(k, False): 3 for k in ("cond", "cond_bwd", "cond_bwd_s")}  # post_bwd / pre_bwd spill: 417 -> 496, 330 -> 567 us
-_NWARP = {("tr_bwd", True): 8}
+#: the forward post kernel (out projection, SwiGLU, squeeze) on two warpgroups: 420 four-warp CTAs of a step's 27 k atoms were 1.6 waves at two CTAs per SM, 210 are one
+_NWARP = {("tr_bwd", True): 8, ("post", False): 8, ("post", True): 8}
 
 
 def nwarp(kind: str, tf32: bool) -> int:
     return _NWARP.get((kind, tf32), NWARP)
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def post_warps(M: int, tf32: bool, device_index: int) -> int:
+    """Warps per CTA of the forward post kernel for ``M`` rows: the two-warpgroup build (``_NWARP``) only where it makes fewer waves of CTAs than
+    the one-warpgroup build (two CTAs per SM either way; a step's 27 k atoms: 420 four-warp CTAs = 2 waves, 210 eight-warp CTAs = 1). Below that
+    (a few thousand atoms, one partial wave of four-warp CTAs) the eight-warp CTAs only halve the CTA count: 8-11 % slower at 1024 - 2048 atoms.
+    The two-warpgroup build takes whole 128-row tiles."""
+    big = _NWARP.get(("post", tf32), NWARP)
+    if big == NWARP or M % (big * 16):
+        return NWARP
+    wave = 2 * _sm_count(device_index)
+    return big if -(-(M // (big * 16)) // wave) < -(-(M // (NWARP * 16)) // wave) else NWARP
 
 
 _KERNELS = {
@@ -112,6 +130,8 @@ _KERNELS = {
 #:   KQLN   the affine LayerNorm of the flat q / k (RF3): in pre90, its backward the kqln_bwd90 row pass
 #:   RMS    ESMFold2's conditioning (AtomDiTESMFold2Pair, inference only: kernels/integrations/local_dit_esm.py): RMSNorm AdaLNs, tables of
 #:          silu(c), (1 + s) scales and raw gates (rms90.cuh)
+#:   SF32   bf16 compute with an fp32 residual stream: pre90 reads and post90 reads / writes the stream as fp32 (the block input / output), the
+#:          sums of the residual are not rounded; every other tensor (conditioning tables, q / k / v, gates, weights) is bf16
 #:   UP     the up-gate transition (Boltz-2): Wu chunks beside [Wa; Wb] in post90 / tr_bwd90, a 6-block dx2 in post_bwd90 (the pack90 jobs
 #: wu, wut)
 #: (one AdaLN for q and k / v is a runtime mode of pre90 and the pre_bwd90_sh entry.)
@@ -133,6 +153,7 @@ _OPTION_KERNELS = {
     "KQLN": ("pre", "pre_split"),
     "UP": ("post", "tr_bwd", "post_bwd", "post_bwd_s"),
     "RMS": ("cond", "cond_split", "pre", "pre_split", "post"),
+    "SF32": ("pre", "pre_split", "post"),  # bf16 operands, fp32 residual stream in / out (post: + an optional bf16 copy of the output)
 }
 
 
@@ -142,7 +163,7 @@ def _defs_for(kind: str, options: tuple) -> tuple:
     return tuple(f"-D{o}=1" for o in sorted(options) if base in _OPTION_KERNELS[o])
 
 
-def kernel_cubin(kind: str, tf32: bool, options: tuple = ()) -> str:
+def kernel_cubin(kind: str, tf32: bool, options: tuple = (), nw: int | None = None) -> str:
     """The cubin of kernel ``kind`` (``"<kind>_g"``: the grouped-sample launch, same code, larger dynamic shared memory) under the model
     ``options`` (build defines; none: the AF3 / Protenix block)."""
     base = kind.removesuffix("_g")
@@ -150,17 +171,17 @@ def kernel_cubin(kind: str, tf32: bool, options: tuple = ()) -> str:
     stem, _, *rest = _KERNELS[base]
     alias = ("-DGRP_ALIAS=1",) if (base == "tr_bwd" and not tf32) else ()
     defs = (*(rest[0] if rest else ()), *_defs_for(kind, options), *alias)
-    return cubin(stem, tf32, nwarp(build, tf32), _MINB.get((build, tf32), 1), defs)
+    return cubin(stem, tf32, nw or nwarp(build, tf32), _MINB.get((build, tf32), 1), defs)
 
 
 @functools.lru_cache(maxsize=None)
-def kernel(kind: str, tf32: bool, device_index: int, options: tuple = ()):
+def kernel(kind: str, tf32: bool, device_index: int, options: tuple = (), nw: int | None = None):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     func = _KERNELS[kind.removesuffix("_g")][1]
     with torch.cuda.device(device_index):
         return driver.Kernel(
-            kernel_cubin(kind, tf32, options),
+            kernel_cubin(kind, tf32, options, nw),
             func,
             _smem(kind.replace("_one", ""), tf32, options),
             pdl=True,
@@ -501,11 +522,13 @@ def pre_fwd(
     AdaLN's output (Protenix), 1 (True) of the raw x beside the first AdaLN (AlphaFold 3), 2 one AdaLN for q and k / v (xkv is x1).
     """
     M = x.shape[0]
-    if not tf32 and _kernel_pack_ok((p["pre"],)):
+    sf32 = "SF32" in options  # an fp32 stream x, bf16 everything else
+    adt = torch.bfloat16 if sf32 else x.dtype
+    if not tf32 and not sf32 and _kernel_pack_ok((p["pre"],)):  # (pre90t reads one stream: the fp32-stream form keeps pre90)
         tile = pre_t_tile(M, nmod, "KQLN" in options) if _PRE_T[0] == "auto" else _PRE_T[0]
         if tile is not None:
             return _pre_fwd_t(x, mod, mkv, p, save, eps, nmod, int(parallel_kv), options, kq, kq_eps, tile)
-    new = lambda: torch.empty(M, DS, device=x.device, dtype=x.dtype)  # noqa: E731
+    new = lambda: torch.empty(M, DS, device=x.device, dtype=adt)  # noqa: E731
     q, sg, k, v = new(), new(), new(), new()
     tiles = M // ROWS
     kqln = "KQLN" in options
@@ -515,9 +538,10 @@ def pre_fwd(
     x1 = new() if (save or (tf32 and ns == 1)) else None
     xkv = new() if (save and int(parallel_kv) != 2) else None
     qkr = torch.empty(M, 2 * DS, device=x.device, dtype=x.dtype) if (kqln and save) else None
+    nwp = NWARP if ns > 1 else nwarp("pre", tf32)  # warps per CTA (16 rows each) of the launched kernel
     kernel("pre_split" if ns > 1 else "pre", tf32, _dev(x), options)(
-        (tiles, ns, 1),
-        (NWARP * 32, 1, 1),
+        (M // (nwp * 16), ns, 1),
+        (nwp * 32, 1, 1),
         x,
         mod,
         mkv,
@@ -623,18 +647,24 @@ def _post_fwd_t(a, o, sg, mod, p, save: bool, eps: float, nmod: int, options: tu
 _POST_T: list = ["auto"]
 
 
-def post_fwd(a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5, nmod: int = 0, options: tuple = ()):
-    """-> out [M, 128] (and u, a2, x2, t when ``save``)."""
+def post_fwd(
+    a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5, nmod: int = 0, options: tuple = (), out16: bool = False
+):
+    """-> out [M, 128] (and u, a2, x2, t when `save`). `options` has "SF32": `a` is the fp32 stream, `out` the fp32 stream out and `out16`
+    asks for a bf16 copy of it too (returned as (out, out16))."""
     M = a.shape[0]
-    if not tf32 and _POST_T[0] is not None and _kernel_pack_ok((p["wo"], p["wab"], p["wd"])):
+    # (post90t reads one stream and writes one out: the fp32-stream form keeps post90)
+    if not tf32 and "SF32" not in options and _POST_T[0] is not None and _kernel_pack_ok((p["wo"], p["wab"], p["wd"])):
         na = post_t_na(M) if _POST_T[0] == "auto" else _POST_T[0]
         return _post_fwd_t(a, o, sg, mod, p, save, eps, nmod, options, na)
     new = lambda: torch.empty(M, DS, device=a.device, dtype=a.dtype)  # noqa: E731
     out = new()
+    copy = torch.empty(M, DS, device=a.device, dtype=torch.bfloat16) if (out16 and "SF32" in options) else None
     u, a2, x2, t = (new(), new(), new(), new()) if save else (None,) * 4
-    kernel("post", tf32, _dev(a), options)(
-        (M // ROWS, 1, 1),
-        (NWARP * 32, 1, 1),
+    nwq = post_warps(M, tf32, _dev(a))
+    kernel("post", tf32, _dev(a), options, nwq)(
+        (M // (nwq * 16), 1, 1),
+        (nwq * 32, 1, 1),
         a,
         o,
         sg,
@@ -652,7 +682,10 @@ def post_fwd(a, o, sg, mod, p, tf32: bool, save: bool = False, eps: float = 1e-5
         float(eps),
         int(save),
         p.get("wu"),
+        *((copy,) if "SF32" in options else ()),
     )
+    if copy is not None:
+        return out, copy
     return (out, u, a2, x2, t) if save else out
 
 

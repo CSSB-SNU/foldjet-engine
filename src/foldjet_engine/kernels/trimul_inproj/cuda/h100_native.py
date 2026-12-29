@@ -25,11 +25,15 @@ def headers():  # device-independent (publishes transformed headers): a plain ca
     return dst
 
 
-def k1_smem(D, cfg):
+def k1_smem(D, cfg, hidden=None, bias=False):
+    """``bias``: + the AlphaFold 2 staging area the biased K1 reads its two [2 hidden] fp32 constants from (past ``K1Cfg::SMEM``, so
+    no existing offset moves and a bias-free launch asks for no extra byte)."""
     bi, bj, slots, sk, minb = cfg
     ng = bi * bj // 64
     spb = D // 64 // sk
     size = bi * bj * D * 2 + slots * sk * 8192 + ng * 8192 + 8 * D + ((2 + 2 * slots) * 8 + 127) // 128 * 128
+    if bias:
+        size += 4 * (2 * D if hidden is None else hidden) * 4
     if D // 64 % sk or slots < 2 * spb or size * minb > 232448:
         raise ValueError("K1 resources")
     return size
@@ -65,17 +69,20 @@ def k3_smem(D, cfg):
 
 
 @T.device_cache
-def kernel(kind, D, cfg, emit_xn=True, normalize=True, hidden=None):
+def kernel(kind, D, cfg, emit_xn=True, normalize=True, hidden=None, bias=False):
+    """``bias``: the AlphaFold 2 instantiation, which adds ``K1Params.bias_g`` / ``bias_p`` (or ``K3Params.bias_og`` / ``bias_o``) to
+    the fp32 accumulators before the gate. A separate cubin, so the bias-free kernel's instruction stream never moves."""
     hidden = 2 * D if hidden is None else hidden
     inc = headers()
     defines = ["-DMW_MINB=" + str(cfg[4] if kind == "k1" else 1)]
+    c1 = str(bool(bias)).lower()
     if kind == "k1":
         bi, bj, slot, sk, mb = cfg
-        body = f'using Cfg=tmn::K1Cfg<{D},{hidden},false,{bi},{bj},{slot},{sk}>;\nextern "C" __global__ __launch_bounds__(Cfg::NTHR,Cfg::MINB) void width_k1(__grid_constant__ const tmn::K1Params p){{tmn::sm90::k1_body<Cfg,true,{1 if normalize else 0},false,{str(emit_xn).lower()}>(p);}}\n'
-        smem = k1_smem(D, cfg)
+        body = f'using Cfg=tmn::K1Cfg<{D},{hidden},false,{bi},{bj},{slot},{sk}>;\nextern "C" __global__ __launch_bounds__(Cfg::NTHR,Cfg::MINB) void width_k1(__grid_constant__ const tmn::K1Params p){{tmn::sm90::k1_body<Cfg,true,{1 if normalize else 0},false,{str(emit_xn).lower()},{c1}>(p);}}\n'
+        smem = k1_smem(D, cfg, hidden, bias)
     else:
         bi, bj, slot, acc = cfg
-        body = f'using Cfg=tmn::K3Cfg<{D},{2 * D},0,{bi},{bj},{slot},{acc}>;\nextern "C" __global__ __launch_bounds__(384,1) void width_k3(__grid_constant__ const tmn::K3Params p){{tmn::sm90::k3_body<Cfg,1>(p);}}\n'
+        body = f'using Cfg=tmn::K3Cfg<{D},{2 * D},0,{bi},{bj},{slot},{acc}>;\nextern "C" __global__ __launch_bounds__(384,1) void width_k3(__grid_constant__ const tmn::K3Params p){{tmn::sm90::k3_body<Cfg,1,false,{c1}>(p);}}\n'
         smem = k3_smem(D, cfg)
     source = (
         '// SPDX-License-Identifier: Apache-2.0\n// Anthropic v5 kernel body, width-specific experiment.\n#include "tmn_kernels.cuh"\n'
@@ -102,26 +109,35 @@ def kernel(kind, D, cfg, emit_xn=True, normalize=True, hidden=None):
 
 
 class Front:
-    def __init__(self, x, w, mask, g, b, cfg, emit_xn=True, normalize=True, saved=None, hidden=None):
-        """x [rows, n, D]: one sample (rows = n) or B samples stacked b-major (rows = B n; planes [2 hidden, B n, n], a token mask
-        [B n] or a pair mask [B n, n])."""
+    def __init__(self, x, w, mask, g, b, cfg, emit_xn=True, normalize=True, saved=None, hidden=None, bias=None, plane=None):
+        """``plane`` (R, Lp): x is the UNPADDED pair [L, L, D] and the plane is the row-padded [R, Lp] one (R >= L rows of Lp key tokens): the pair
+        map has the real extents (TMA zero-fills the padded tokens and rows), the planes / xn / pair mask are the padded ones.
+
+        x [rows, n, D]: one sample (rows = n) or B samples stacked b-major (rows = B n; planes [2 hidden, B n, n], a token mask
+        [B n] or a pair mask [B n, n]).
+
+        ``bias`` (AlphaFold 2): ``(gate, projection)`` fp32 [2 hidden] constants per plane channel, which the biased instantiation
+        adds to the accumulators before ``sigmoid(g) p m``; None = the bias-free kernel."""
         rows, n = x.shape[0], x.shape[1]
+        xrows, xn_len = rows, n
+        if plane is not None:
+            rows, n = plane
         D = x.shape[-1]
         hidden = 2 * D if hidden is None else hidden
         self.ab = saved[0] if saved else torch.empty((2 * hidden, rows, n), device=x.device, dtype=x.dtype)
-        self.xn = saved[2] if saved else torch.empty_like(x) if emit_xn else x.new_empty((0,))
+        self.xn = saved[2] if saved else (torch.empty_like(x) if plane is None else x.new_empty((rows, n, D))) if emit_xn else x.new_empty((0,))
         bi, bj, slots, sk, mb = cfg
-        self.k, self.smem, self.path = kernel("k1", D, tuple(cfg), emit_xn, normalize, hidden)
+        self.k, self.smem, self.path = kernel("k1", D, tuple(cfg), emit_xn, normalize, hidden, bias is not None)
         self.cfg = cfg
         U = T._launch_module()
         tm = lambda t, box, dims, strides: U.tensor_map(t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B")
-        mz = tm(x, [64, bj, bi], [D, n, rows], [D * 2, n * D * 2])
+        mz = tm(x, [64, bj, bi], [D, xn_len, xrows], [D * 2, xn_len * D * 2])
         mw = tm(w, [64, 64], [D, 4 * hidden], [D * 2])
         ma = tm(self.ab, [64, 1, 32], [n, rows, 2 * hidden], [n * 2, rows * n * 2])
         tj = (n + bj - 1) // bj
         tiles = ((rows + bi - 1) // bi) * tj
         self.params = U.Struct.fixed(
-            "h100_native:1b",
+            "h100_native:1c",
             [
                 mz,
                 mw,
@@ -145,6 +161,9 @@ class Front:
                 0,
                 0,
                 0 if rows == n else rows,  # K1Params.rows (batched samples; 0 = one sample)
+                # K1Params.bias_g / bias_p (AlphaFold 2): null pointers on the bias-free call, which land in the struct's padding
+                None if bias is None else bias[0],
+                None if bias is None else bias[1],
             ],
         )
         self.grid = min(

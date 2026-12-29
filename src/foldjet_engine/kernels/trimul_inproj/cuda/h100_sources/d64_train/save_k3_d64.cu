@@ -136,7 +136,9 @@ TMN_DEVI void emit_ln(const uint32_t (&f)[KS][4],const CUtensorMap* map,
  }
 #endif
 }
-template <class G, int LNM, bool UPD = false>
+// BIAS: AlphaFold 2's output projection / gate constants (K3Params.bias_o / bias_og) on the fp32 accumulators; a separate
+// instantiation, so the bias-free save-K3 is unchanged (as the D128 ``output/save_k3.cu``).
+template <class G, int LNM, bool UPD = false, bool BIAS = false, bool NORESID = false>
 TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
   const K3Params& p=tp.base;
   const int NI = tp.rows > 0 ? tp.rows : p.N;           // batched samples: B N rows of i
@@ -420,10 +422,14 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
 #pragma unroll
         for (int r=0;r<2;++r) {
           const int jr=jw+16*wiw+gq+8*r, c=BN*(b0+h)+8*j+q2;
-          const float p0=math::round_bf16(accP[4*j+2*r]);
-          const float p1=math::round_bf16(accP[4*j+2*r+1]);
-          const float g0=math::sigmoid(math::round_bf16(accG[4*j+2*r]));
-          const float g1=math::sigmoid(math::round_bf16(accG[4*j+2*r+1]));
+          // BIAS (AlphaFold 2): the output projection / gate constants of channels c, c + 1 on the fp32 accumulators, before the
+          // bf16 rounding the saved planes carry (the backward recomputes the same statement).
+          const float bo0=BIAS?__ldg(p.bias_o+c):0.f, bo1=BIAS?__ldg(p.bias_o+c+1):0.f;
+          const float bg0=BIAS?__ldg(p.bias_og+c):0.f, bg1=BIAS?__ldg(p.bias_og+c+1):0.f;
+          const float p0=math::round_bf16(BIAS?accP[4*j+2*r]+bo0:accP[4*j+2*r]);
+          const float p1=math::round_bf16(BIAS?accP[4*j+2*r+1]+bo1:accP[4*j+2*r+1]);
+          const float g0=math::sigmoid(math::round_bf16(BIAS?accG[4*j+2*r]+bg0:accG[4*j+2*r]));
+          const float g1=math::sigmoid(math::round_bf16(BIAS?accG[4*j+2*r+1]+bg1:accG[4*j+2*r+1]));
 #if MW_SAVE_PG
 #if MW_PG_METHOD==0
           pp[j>>1][2*(j&1)+r]=pack_bf16(p0,p1);gg[j>>1][2*(j&1)+r]=pack_bf16(g0,g1);
@@ -434,8 +440,10 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
           if (iw<NI && jr<p.N) {
             const uint32_t ds=ldg32(ds_rows+(size_t)jr*CZ+c);   // sample (iw / N) row jr
             const uint32_t res=rz[j>>1][2*(j&1)+r];
-            v[2*r]=fmaf(p0*g0,bf16lo(ds),bf16lo(res));
-            v[2*r+1]=fmaf(p1*g1,bf16hi(ds),bf16hi(res));
+            // NORESID (residual=False): the block returns the UPDATE, so the staged z is not added here -- the one place the
+            // FUSED training epilogue (K3ST) adds it.  rz / zdep stay, so the chunk-release schedule is the residual path's.
+            v[2*r]=NORESID?__fmul_rn(p0*g0,bf16lo(ds)):fmaf(p0*g0,bf16lo(ds),bf16lo(res));
+            v[2*r+1]=NORESID?__fmul_rn(p1*g1,bf16hi(ds)):fmaf(p1*g1,bf16hi(ds),bf16hi(res));
           }
         }
         fr[j>>1][2*(j&1)]=pack_bf16(v[0],v[1]);
@@ -468,7 +476,7 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
           if (it < nvalid) {
             const size_t boff = it * GSTRIDE + (size_t)(BN * b0 * OSZ);
             uint4 z0 = make_uint4(0u, 0u, 0u, 0u), z1 = z0;
-            if (!UPD && p.residual) { z0 = ldg128(zrow + boff); z1 = ldg128(zrow + boff + 16); }
+            if (!UPD && !NORESID && p.residual) { z0 = ldg128(zrow + boff); z1 = ldg128(zrow + boff + 16); }
             uint4 w0, w1;
             w0.x = __float_as_uint(math::residual_f32(__uint_as_float(z0.x), bf16lo(ov.x))); w0.y = __float_as_uint(math::residual_f32(__uint_as_float(z0.y), bf16hi(ov.x)));
             w0.z = __float_as_uint(math::residual_f32(__uint_as_float(z0.z), bf16lo(ov.y))); w0.w = __float_as_uint(math::residual_f32(__uint_as_float(z0.w), bf16hi(ov.y)));
@@ -479,7 +487,7 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
           continue;
         }
         uint4 zr = make_uint4(0u, 0u, 0u, 0u);
-        if (!UPD && !NORES && p.residual) {                        // z chunk rows are [BMT tok][128 B] 128B-swizzled;
+        if (!UPD && !NORES && !NORESID && p.residual) {                        // z chunk rows are [BMT tok][128 B] 128B-swizzled;
                                                                    // bf16: chunk b0/2, granule cg; fp32: chunk b0 + cg/8
           const uint32_t trow = (uint32_t)(tok0 + rl + RSTEP * it);
           zr = ZF32 ? lds128(sZ_u + (uint32_t)(b0 + (cg >> 3)) * (uint32_t)CHB + swz128(trow, (uint32_t)(16 * (cg & 7))))
@@ -583,3 +591,11 @@ TMN_DEVI void infer_k3_body(const RecomputeParams& tp) {
 }}}
 extern "C" __global__ __launch_bounds__(384,1)
 void save_k3(__grid_constant__ const tmn::sm90::RecomputeParams p){tmn::sm90::infer_k3_body<tmn::sm90::Cfg,1>(p);}
+// AlphaFold 2 (_c1): the same kernel with the two output constants on the accumulators.
+extern "C" __global__ __launch_bounds__(384,1)
+void save_k3_c1(__grid_constant__ const tmn::sm90::RecomputeParams p){tmn::sm90::infer_k3_body<tmn::sm90::Cfg,1,false,true>(p);}
+// AlphaFold 2, update only (_c1u): NORESID leaves the residual read out, so the staged z adds 0 and y is the UPDATE, rounded once
+// to its own magnitude.  NOT UPD: the training epilogue asserts !UPD (it is the bulk-store path the saves need), and the chunk-
+// release schedule must stay the residual path's, so only the read is dropped.  Every save the backward reads is unchanged.
+extern "C" __global__ __launch_bounds__(384,1)
+void save_k3_c1u(__grid_constant__ const tmn::sm90::RecomputeParams p){tmn::sm90::infer_k3_body<tmn::sm90::Cfg,1,false,true,true>(p);}

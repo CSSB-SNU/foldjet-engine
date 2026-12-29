@@ -47,6 +47,7 @@ LayerNorm are computed per block rather than once per stack.
 # history: docs/version_history/kernels.integrations.token_dit_train.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import contextlib
 import os
@@ -226,20 +227,20 @@ def _mm32(a, b, out=None):
 _ONES: dict = {}
 
 #: B200: independent stages of a captured training step as parallel branches of the graph (FOLDJET_ENGINE_TOKEN_B200_STREAMS=0: one chain)
-_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
+_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
 #: B200: weight gradients straight into their leaves, the rest of the final gradients beside the chain (``_final_b200``; 0: one final
 #: kernel)
-_FINAL_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FINAL", "1") != "0"
+_FINAL_B200 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_FINAL", "1") != "0"
 #: B200 bf16: attn_dkv reads the bias as stored (``sm100.backward(bias_nt=True)``, -DBIASNT=1) -- no bias_transpose launch on the
 #: backward chain (the same values). FOLDJET_ENGINE_TOKEN_B200_BIASNT=0: the transpose; 1: one sample only; 2 (default): every sample
 #: count -- the bias is shared by the samples, attn_dkv's tile does not depend on one
-_BIASNT_B200 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BIASNT", "2"))
+_BIASNT_B200 = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_BIASNT", "2"))
 #: B200 training: both to_scale weight gradients on side stream 0 right after dWo (dGg is complete there) instead of behind the four
 #: q | k | v | g weight gradients at the end of side stream 2, the step's last branch (FOLDJET_ENGINE_TOKEN_B200_GEARLY=0: behind them)
-_GEARLY_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
+_GEARLY_B200 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
 #: B200 bf16 training: attn_dqb on side stream 2 beside attn_dkv (both read only their inputs; dQ / dbias joined before
 #: qknorm_bwd / the pair backward). The two grids are heads x (L / 128)^2 and A heads L / 128 work items: 16 + 16 CTAs at L 128.
-_DQB_SIDE_B200 = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
+_DQB_SIDE_B200 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
 
 #: H100 bf16 (``_pair_apb``): the pair passes on a side stream (``attention_pair_bias_b200._PairSide``) up to this many samples A -- the forward
 #: one beside the conditioning GEMMs and the single track up to the core, the backward one beside what follows the attention backward. The
@@ -755,7 +756,7 @@ def _swiglu_gemm(xt, wab):
 #: B200 bf16 training up to this many rows: dchat = dG Wn ([M, 4D] x [4D, cond]) as ONE split-K cluster launch (``tdt_epi.mm``, K split
 #: 8, the partial tiles summed in rank order over distributed shared memory) -- cuBLAS splits K into a separate reduce kernel, both on
 #: the step's tail after the last row pass. Faster up to 256 rows; 6 % slower at 1024 rows, so not there. 0: cuBLAS
-_DC_B200_ROWS = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_DC_ROWS", "256"))
+_DC_B200_ROWS = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_DC_ROWS", "256"))
 
 
 #: The option leaves after the canonical ones (``_names_for`` with a model's options): the up-gate weight (Boltz-2) and the flat q / k

@@ -36,6 +36,7 @@ from collections.abc import Iterator
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 
 ENV = "FOLDJET_ENGINE_BIAS_LOGITS"
 MODES = ("fp32", "bf16")
@@ -54,7 +55,7 @@ def default() -> str:
     (``fp32`` / ``bf16``; empty = unset), else ``"fp32"``."""
     if _DEFAULT[0] is not None:
         return _DEFAULT[0]
-    v = os.environ.get(ENV, "").strip()
+    v = _sw.ENV.get(ENV, "").strip()
     return _check(v, ENV) if v else "fp32"
 
 

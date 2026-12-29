@@ -57,6 +57,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 from typing import Any, ClassVar, cast
 
@@ -468,8 +469,13 @@ class _LocalAtomDiT(BackendModule):
         elif dts == (_BF, _BF, _BF):
             if any(p.dtype not in (_BF, _F32) for p in params):
                 return "bfloat16 activations take bfloat16 or float32 parameters"
+        elif dts == (_F32, _BF, _BF):  # the stream route: bf16 operands, the residual stream in fp32 (sm90_atom option SF32), inference
+            if any(p.dtype not in (_BF, _F32) for p in params):
+                return "a float32 stream beside bfloat16 conditioning takes bfloat16 or float32 parameters"
+            if _needs_grad(self, single, cond, pair):
+                return "a float32 stream beside bfloat16 conditioning: inference only"
         else:
-            return f"dtypes {tuple(str(t) for t in dts)} (single / cond / pair all bfloat16 or all float32)"
+            return f"dtypes {tuple(str(t) for t in dts)} (single / cond / pair all bfloat16 or all float32, or a float32 single beside bfloat16 cond / pair)"
         if single.ndim != 4 or single.shape[3] != 128 or single.shape[2] == 0:
             return f"single must be [A, B, N, 128], got {tuple(single.shape)}"
         n = single.shape[2]
@@ -852,7 +858,7 @@ class AtomDiTProtenix(_LocalAtomDiT):
     kv_norm = "chained"
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4: the slid windows' padding-only query windows read [R - 128, R); cuda:b200_sm100 28: the slid tail on tensor cores
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 5, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 7, "cuda:b200_sm100": 28}
 
 
 class AtomDiTOpenFold3(_LocalAtomDiT):
@@ -878,7 +884,7 @@ class AtomDiTOpenFold3(_LocalAtomDiT):
     backends = ("pytorch", "anthropic", "cuda", "triton")
     # history: docs/version_history/modules.atom_dit.md
     # cuda:h100_sm90 4, cuda:b200_sm100 28: as AtomDiTProtenix
-    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 5, "cuda:b200_sm100": 28}
+    backend_versions: ClassVar[dict[str, int]] = {**_LocalAtomDiT.backend_versions, "cuda:h100_sm90": 7, "cuda:b200_sm100": 28}
     #: ``"keys"`` or ``"af3"`` (see the class docstring)
     mask_form: str = "keys"
 
@@ -973,7 +979,7 @@ class AtomDiTBoltz2(VariantAtomCuda, _LocalAtomDiT):
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 8,
         "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
@@ -1059,7 +1065,7 @@ class AtomDiTRoseTTAFold3(VariantAtomCuda, _LocalAtomDiT):
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 8,
         "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
@@ -1095,7 +1101,7 @@ class AtomDiTChai1(MasterEntryCast, VariantAtomCuda, _LocalAtomDiT):
     # cuda:a100_sm80 7: bf16 inference, expand + GLU and squeeze + gated residual each one GEMM (gemm_epi_sm80), k / v one batched GEMM
     backend_versions: ClassVar[dict[str, int]] = {
         **_LocalAtomDiT.backend_versions,
-        "cuda:h100_sm90": 5,
+        "cuda:h100_sm90": 7,
         "cuda:b200_sm100": 28,
         "cuda:a100_sm80": 7,
         "cuda:5090_sm120": 3,
@@ -1398,7 +1404,7 @@ def _b200_prefetch_hybrid(blocks, x) -> list | None:
 #: every block's weight forms (Wmod rounding, the block pack, the backward's Wd^T / Wo^T) and its modulation silu(c) Wmod^T on a side
 #: stream ahead of the blocks (_b200_prefetch_tf32): every block is conditioned on the same c, so none of these waits for the block
 #: before -- they leave the dependent chain
-_B200_TF32_PREFETCH = __import__("os").environ.get("SWA_TF32PRE", "1") == "1"
+_B200_TF32_PREFETCH = _sw.ENV.get("SWA_TF32PRE", "1") == "1"
 
 
 def _b200_prefetch_tf32(blocks, x, c) -> tuple[list, list] | None:
@@ -1450,8 +1456,8 @@ def _b200_prefetch_tf32(blocks, x, c) -> tuple[list, list] | None:
 #: development switches: ``_B200_EARLY_FORMS``: the TF32 route's weight forms (wprep / round) made on the side stream at the START of
 #: the embedder step (before the RoPE launch and the features: they do not depend on c), the modulation launches (they do) after the
 #: features; ``_B200_MOD0_MAIN``: the first block's modulation on the current stream (see _b200_prefetch_tf32)
-_B200_MOD0_MAIN = __import__("os").environ.get("SWA_MOD0_MAIN", "0") == "1"
-_B200_EARLY_FORMS = __import__("os").environ.get("SWA_EARLYFORMS", "0") == "1"
+_B200_MOD0_MAIN = _sw.ENV.get("SWA_MOD0_MAIN", "0") == "1"
+_B200_EARLY_FORMS = _sw.ENV.get("SWA_EARLYFORMS", "0") == "1"
 
 
 def _b200_prefetch_tf32_forms(blocks, x) -> bool:

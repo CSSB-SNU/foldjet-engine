@@ -74,6 +74,12 @@ def gate(x, tri, wpf, wgf, vec, xs, plan, n, dy2, dpr, dg, s1, s2):
     kernel.launch((min(m // 128, num_sms(x.device.index)), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
 
 
+def dwp_ext(dpr, tri, h, m):
+    """dP^T t^T [D, h + EXTRA_ROWS] fp32, as the GEMM leaves it: mwp in the first h columns, the two mean columns h, h + 1 after
+    (``grads_out(mwp_ld=h + EXTRA_ROWS)`` reads r1 from them, r0 = 0): no zeroing, adding or compacting launch."""
+    return torch.mm(dpr.t(), rows_view(tri, h, m).t(), out_dtype=torch.float32)
+
+
 def dwp_r1(dpr, tri, h, m, acc, d):
     """mwp = dP^T t^T [D, h] fp32 (contiguous) and acc[:d] = r0 = 0, acc[d : 2 d] = r1 from the two mean columns of the same GEMM."""
     ext = torch.mm(dpr.t(), rows_view(tri, h, m).t(), out_dtype=torch.float32)

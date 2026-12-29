@@ -326,6 +326,8 @@ def release_dead_inputs() -> int:
 #: (scope, (tag, ((pointer, version, dtype, shape), ...))) -> (weak references to the parameters, the forms). Also the Transition's ``Ws^T``
 #: (``transition/cuda/_weights.py``) and what FoldJet clears before it loads a model.
 _FORMS: dict = {}
+#: [the capture id the store was last pruned for, the size at which the next dead-reference sweep runs].
+_FORMS_SCAN: list = [None, 256]
 
 
 #: id -> form: the forms a capture read from the eager scope (``capture_reads_eager``): held for the life of the process, so a newer version
@@ -456,6 +458,8 @@ def weights_changed(*targets) -> int:
 
 
 weight_cache("capture.forms", _FORMS)
+#: (scope, tag, ids of the parameters) -> the ``_FORMS`` key made for them last (an index; a stale entry is checked against ``_FORMS`` on use).
+_FORMS_BY_IDS: dict = weight_cache("capture.forms_index")
 weight_cache("capture.input_lineages", _LINEAGES)
 
 
@@ -498,16 +502,31 @@ def param_forms(tag, params, build, *, inputs_scope: bool = False, capture_reads
     hit = _FORMS.get(sk)
     if hit is not None and all(r() is p for r, p in zip(hit[0], params, strict=True)):
         return hold(hit[1], sk[0] is None)
-    prune(_FORMS)
-    ids = [id(p) for p in params]
-    for k in [
-        k
-        for k, (refs, _) in _FORMS.items()
-        if any(r() is None for r in refs) or (k[0] == sk[0] and k[1][0] == tag and [id(r()) for r in refs] == ids)
-    ]:
-        del _FORMS[k]
+    # A capture makes one miss per call of every block: scanning every entry on each (the stale-scope prune, the dead-reference sweep, the same
+    # parameters at another version) was quadratic in the entries of the capture (seconds at AF2's 54 blocks x 3 passes). The prune runs when the
+    # scope changes (entries are only ever added under the current scope), the dead sweep when the store has doubled since the last one, and the
+    # same-parameters entry is found by an index.
+    scope = sk[0]
+    cid = capture_id()
+    if _FORMS_SCAN[0] != cid:
+        prune(_FORMS)
+        _FORMS_SCAN[0] = cid
+    if len(_FORMS) >= _FORMS_SCAN[1]:
+        for k in [k for k, (refs, _) in _FORMS.items() if any(r() is None for r in refs)]:
+            del _FORMS[k]
+        for ik in [ik for ik, k in _FORMS_BY_IDS.items() if k not in _FORMS]:
+            del _FORMS_BY_IDS[ik]
+        _FORMS_SCAN[1] = max(256, 2 * len(_FORMS))
+    ids = tuple(id(p) for p in params)
+    ikey = (scope, tag, ids)
+    old = _FORMS_BY_IDS.get(ikey)
+    if old is not None and old != sk:
+        refs = _FORMS.get(old)
+        if refs is not None and tuple(id(r()) for r in refs[0]) == ids:
+            del _FORMS[old]
     value = build()
     _FORMS[sk] = (tuple(weakref.ref(p) for p in params), value)
+    _FORMS_BY_IDS[ikey] = sk
     return hold(value, False)  # made now: inside a capture its memory is the graph's pool (held by a handle only)
 
 
@@ -853,3 +872,33 @@ def signature(root: torch.nn.Module, *tensors: torch.Tensor | None) -> tuple:
     equal for a graph captured on one set of static inputs to serve another item through ``refresh_static_inputs``. Host metadata only (no
     device read, no parameter walk: a changed weight is caught by the refresh itself, which raises :class:`StaleStaticInputs`)."""
     return (id(root), tuple(None if t is None else (tuple(t.shape), t.stride(), t.dtype, t.device) for t in tensors))
+
+
+# ------------------------------------------------------------------------------------------- a form of an activation, shared inside one capture
+#: (capture id, tag, (storage serial, offset, shape, stride, dtype, version) of each source) -> the form. Only ever filled inside a capture.
+_SHARED: dict = weight_cache("capture.shared_forms")
+_SHARED_SCAN: list = [None]
+
+
+def shared_form(tag, sources, build):
+    """``build()`` -- a small form of some ACTIVATIONS (a padded token mask, a pair-mask plane) -- made once per capture for the same sources
+    and handed to every later call of the capture, so a model that hands one mask to its N blocks runs the building kernels once, not N times.
+
+    The sources are named by storage (``tensor_serial``), offset, shape, stride, dtype and ``_version``: two views of one mask match, a
+    freed storage's address reused by another tensor does not, and an in-place edit of a source misses. Inside a capture only (the form is
+    built by the graph and re-made by every replay, so a replay with a changed source is still right); eager calls and unknown captures
+    just build. Entries of other captures are dropped when the capture changes; the form made inside a capture lives in its private pool."""
+    cid = _graph_capture_id()
+    if not cid or torch.compiler.is_compiling():
+        return build()
+    if _SHARED_SCAN[0] != cid:
+        _SHARED.clear()
+        _SHARED_SCAN[0] = cid
+    try:
+        key = (cid, tag, tuple((tensor_serial(t), t.storage_offset(), tuple(t.shape), t.stride(), t.dtype, t._version) for t in sources))
+    except RuntimeError:
+        return build()
+    hit = _SHARED.get(key)
+    if hit is None:
+        hit = _SHARED[key] = (build(), tuple(sources))   # (the sources are held: their storage keeps its serial and address while the entry lives)
+    return hit[0]

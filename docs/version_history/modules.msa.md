@@ -152,3 +152,54 @@ Each entry: `- **N** (date): text`.
   fork / join graph edges; the same bits); L128 depth 384 graph 44.9 -> 40.8 us.
 - **21** (2026-11-18): inference at that width, N 128: o = w . v (tcgen05, in place over v) and the gate pass in ONE launch (pwa_ctr_gate,
   PDL dependent of pwa_dual, grid counter) instead of cuBLAS bmm + pwa_gate_out; the same bits; L128 depth 384 graph 42.8 -> 38.9 us.
+
+## MSARowAttentionWithPairBias
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 7, new. Backends `pytorch`, `cuda` (the sm_90a pair-bias core of
+  `kernels/augmented_attention/cuda` wired by `kernels/msa_attention/cuda/h100.py`: forward and backward) and `triton`
+  (`kernels/msa_attention/triton/main.py`). AlphaFold 2's additive `1e9 (mask - 1)` key mask, per MSA row; its statement order (q scaled
+  after its projection, the key mask added to the raw products, the pair bias after it); gate and out-projection biases.
+
+### cuda:h100_sm90
+
+- **2** (2026-12-14): the wiring's own speed, same values: dQ / dK / dV come back bf16 from the kernels (`BWD_BF16=1`, which rounds the
+  same fp32 accumulator the caller used to round afterwards) instead of fp32 plus three conversion passes; q is scaled in one bf16 pass
+  instead of an fp32 round trip; the key mask is one `where`; `delta = rowsum(dO o)` is two kernels straight into the core's `[A, H, L]`
+  layout.
+
+## MSAColumnAttention
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 8, new. Same backends; the `cuda` one attends over the MSA rows and
+  refuses a stack below 128 rows (the core's query tile is the MSA depth).
+
+### cuda:h100_sm90
+
+- **2** (2026-12-14): the core's BIAS-FREE build (`BIAS_FREE=1`): with no pair bias the bias tile is not issued, not read and, in
+  `attn_dkv`, not allocated (two CTAs an SM where one fit before). Values unchanged -- adding a zeroed bias was exact -- and, measured,
+  times unchanged too: the tile was a TMA load overlapping the K / V stream out of an L2-resident plane. Plus the same wiring reductions
+  as `MSARowAttentionWithPairBias`.
+- **5** (2026-12-22, e-kaf3): a shallow MSA (<= 4 rows, a design run's two) takes the fused warp-per-(column, head) core
+  (`kernels/msa_attention/col_small.py`, `cuda/col_small.cu`; one launch each way for the module's two dozen tiny statements, the
+  backward recomputes the probabilities). Float64 accuracy at or below the `pytorch` backend (test_af2_shallow_msa); deeper MSAs unchanged.
+
+## MSAColumnGlobalAttention
+
+- **1** (2026-12-14): AlphaFold 2 / AlphaFold-Multimer Suppl. Alg. 19 (the extra-MSA stack's column attention), new. `pytorch` only: the
+  attention is a matvec per (residue, head) around two cuBLAS GEMMs, so there is nothing for a kernel to fuse.
+
+## AlphaFold 2 shallow-MSA routes (2026-12-22, e-kaf2; design runs: 1-2 MSA rows)
+
+- `OuterProductMean`, `cuda:h100_sm90` backend 7 -> 8: new route `small_s` (`kernels/outer_product_mean/small_s.py`, `cuda/small_s.cu`) for AlphaFold 2's form
+  (biased projections, `normalize_before_proj=False`, `count_offset`; d_hidden 32, d_pair 128; bf16, one stack, 1-4 MSA rows, H100). The out-projection is folded
+  through the left factor (K = 32 S per pair instead of 1024; the [L, L, 1024] product is never formed); forward = one pass writing the fp32 update, backward = two
+  passes over the incoming gradient (deterministic partials). `update_dtype` (default: the MSA's) asks the route for the update in the stream's dtype.
+- `MSARowAttentionWithPairBias`, `cuda:h100_sm90` backend 3 -> 4: the pair bias is one fused pass (`kernels/msa_attention/pair_bias.py`: LayerNorm + head
+  projection in one read of the pair, fp32 or bf16 pair; backward fused likewise, the weight gradients by a torch composition when asked) and an MSA of at most
+  4 rows runs the module's own attention statements around it (the H100 core's 128-query tiles and dbias pass lose to them at these depths). `update_only`
+  (all `_AF2MSAAttentionBase` modules) returns the dropped update, not `msa + update`.
+
+- (2026-12-24, z2bd1): `MSAPairWeightedAveraging.stack_tile_shape(msa)` and the pair-short call: an MSA that a caller padded to whole tiles ONCE (N a multiple of 128, S even, zero MSA, False key mask) with the real `[1, L, L, d]` pair is served
+  (`_pair_short`: the module pads only the pair to the MSA's width; the key mask must be given). `foldjet.modules.engine.graph.run_msa_stack` pads the MSA stack's MSA once and the blocks' MSA transition runs on the padded rows,
+  replacing one pad copy plus one cut copy (a strided clone inside the MSA transition) per block. Forward bit-identical to the per-call padded route, gradients equal to 1e-6 (relative rms; fp32 weight-gradient reduction order).
+  No `.cu` touched, no `backend_versions` bump (nothing in the judged routes changes: a call whose MSA is already padded and whose pair is as wide as the MSA takes the old branch).
+  BoltzDesign1 (real 229 tokens, extent 240, 1024 MSA rows, 4 MSA blocks): the strided bf16 copies per step 45 -> 36 calls, 1.45 -> 1.03 ms; kernel time of the captured step -0.35 ms.

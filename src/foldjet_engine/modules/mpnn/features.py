@@ -358,3 +358,127 @@ class BackboneFeatures(BackendModule):
         edge_features = self.edge_norm(edge_features)
         edge_features = torch.where(edge_mask.bool().unsqueeze(-1), edge_features, torch.zeros_like(edge_features))
         return NeighborGraph(edge_features=edge_features, neighbor_indices=neighbor_indices, edge_mask=edge_mask)
+
+
+class CABackboneFeatures(BackendModule):
+    """Calpha-only geometric features (dauparas ``CA_ProteinFeatures``): the Calpha trace -> the neighbour graph (:class:`NeighborGraph`).
+
+    The edge of residue ``i`` to its ``k`` nearest neighbours ``j`` (Calpha distance, masked and padded residues ranked last) is
+
+    * the relative-position embedding (16, the full model's),
+    * nine 16-centre radial bases of the distances between the Calpha of ``i`` and of ``j`` and of the residues just before and just after each of
+      them (``Ca_{i-1}``, ``Ca_i``, ``Ca_{i+1}`` against ``Ca_{j-1}``, ``Ca_j``, ``Ca_{j+1}``; the shifted copies are zero beyond the ends), and
+    * seven orientation numbers: the direction of ``j`` in the local frame of ``i`` (3) and the quaternion of the frame of ``j`` in the frame of
+      ``i`` (4), the frames built from the trace's own bonds (a Calpha-Calpha step outside 3.6-4.0 A is a chain break and contributes none),
+
+    projected 167 -> ``edge_width`` and layer-normalised, as the full model's edge features are. Only the Calpha of a ``[B, L, 4, 3]`` backbone is
+    read (the full model's interface, so the encoder, the decoder and every other child are the full model's and run on its backends).
+    Reference mathematics; no Triton / CUDA form (a few elementwise passes per residue, a sliver of the encoder's time). Distances use the original's
+    ``sqrt(sum d^2 + eps)``.
+    """
+
+    backends = ("pytorch",)
+
+    def __init__(
+        self,
+        edge_width: int,
+        position_width: int = 16,
+        num_rbf: int = 16,
+        k_neighbors: int = 48,
+        coordinate_noise: float = 0.0,
+        *,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__()
+        self.edge_width = edge_width
+        self.position_width = position_width
+        self.num_rbf = num_rbf
+        self.k_neighbors = k_neighbors
+        self.coordinate_noise = coordinate_noise
+        self.relative_position = RelativePositionEmbedding(position_width)
+        self.edge_projection = nn.Linear(position_width + num_rbf * 9 + 7, edge_width, bias=False)
+        self.edge_norm = MPNNLayerNorm(edge_width)
+        self.set_backend(backend)
+
+    @staticmethod
+    def _distances(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.sqrt(((a - b) ** 2).sum(-1) + 1e-6)
+
+    def _radial_basis(self, distances: torch.Tensor) -> torch.Tensor:
+        centres = torch.linspace(2.0, 22.0, self.num_rbf, device=distances.device, dtype=distances.dtype)
+        return torch.exp(-(((distances.unsqueeze(-1) - centres) / (20.0 / self.num_rbf)) ** 2))
+
+    @staticmethod
+    def _quaternions(rotation: torch.Tensor) -> torch.Tensor:
+        diagonal = torch.diagonal(rotation, dim1=-2, dim2=-1)
+        rxx, ryy, rzz = diagonal.unbind(-1)
+        magnitudes = 0.5 * torch.sqrt(torch.abs(1 + torch.stack([rxx - ryy - rzz, -rxx + ryy - rzz, -rxx - ryy + rzz], -1)))
+        signs = torch.sign(
+            torch.stack(
+                [rotation[..., 2, 1] - rotation[..., 1, 2], rotation[..., 0, 2] - rotation[..., 2, 0], rotation[..., 1, 0] - rotation[..., 0, 1]], -1
+            )
+        )
+        w = torch.sqrt(F.relu(1 + diagonal.sum(-1, keepdim=True))) / 2.0
+        return F.normalize(torch.cat((signs * magnitudes, w), -1), dim=-1)
+
+    def _orientations(self, trace: torch.Tensor, neighbor_indices: torch.Tensor) -> torch.Tensor:
+        """The seven orientation numbers per edge ``[B, L, K, 7]`` (the original's ``_orientations_coarse``, without the unused per-node angles)."""
+        steps = trace[:, 1:] - trace[:, :-1]
+        length = torch.linalg.vector_norm(steps, dim=-1)
+        steps = steps * ((length > 3.6) & (length < 4.0)).unsqueeze(-1)  # a chain break is no bond
+        unit = F.normalize(steps, dim=-1)
+        u_2, u_1 = unit[:, :-2], unit[:, 1:-1]
+        n_2 = F.normalize(torch.cross(u_2, u_1, dim=-1), dim=-1)
+        o_1 = F.normalize(u_2 - u_1, dim=-1)
+        frames = torch.stack((o_1, n_2, torch.cross(o_1, n_2, dim=-1)), 2).reshape(*o_1.shape[:2], 9)
+        frames = F.pad(frames, (0, 0, 1, 2))  # [B, L, 9]
+        neighbor_frames = gather_neighbors(frames, neighbor_indices).reshape(*neighbor_indices.shape, 3, 3)
+        neighbor_trace = gather_neighbors(trace, neighbor_indices)
+        frames = frames.reshape(*frames.shape[:2], 3, 3)
+        local = torch.matmul(frames.unsqueeze(2), (neighbor_trace - trace.unsqueeze(2)).unsqueeze(-1)).squeeze(-1)
+        relative = torch.matmul(frames.unsqueeze(2).transpose(-1, -2), neighbor_frames)
+        return torch.cat((F.normalize(local, dim=-1), self._quaternions(relative)), dim=-1)
+
+    def _supports_triton(self, *args, **kwargs) -> str | None:
+        return "no Triton form: Calpha-only features run the reference statements"
+
+    def _forward_pytorch(
+        self,
+        backbone: torch.Tensor,
+        residue_mask: torch.Tensor,
+        residue_index: torch.Tensor,
+        chain_index: torch.Tensor,
+        segment_lengths: torch.Tensor | None = None,
+    ) -> NeighborGraph:
+        if segment_lengths is not None:
+            raise ValueError("segment_lengths is not supported for the Calpha-only features")
+        mask = residue_mask.to(backbone.dtype)
+        trace = backbone[:, :, 1] * mask.unsqueeze(-1)
+        if self.training and self.coordinate_noise > 0:
+            trace = trace + self.coordinate_noise * torch.randn_like(trace)
+        batch, length = trace.shape[:2]
+        pair_mask = mask.unsqueeze(1) * mask.unsqueeze(2)
+        distances = pair_mask * self._distances(trace.unsqueeze(1), trace.unsqueeze(2))
+        row_max = distances.max(dim=-1, keepdim=True).values
+        adjusted = distances + (1.0 - pair_mask) * row_max
+        _, neighbor_indices = torch.topk(adjusted, min(self.k_neighbors, length), dim=-1, largest=False)
+        edge_mask = torch.gather(pair_mask, 2, neighbor_indices)
+
+        before = torch.zeros_like(trace)
+        after = torch.zeros_like(trace)
+        before[:, 1:] = trace[:, :-1]
+        after[:, :-1] = trace[:, 1:]
+        sources = (trace, before, after)
+        neighbors = [gather_neighbors(each, neighbor_indices) for each in sources]
+        radial = [self._radial_basis(self._distances(trace.unsqueeze(2), neighbors[0]))]
+        for a, b in ((1, 1), (2, 2), (1, 0), (1, 2), (0, 1), (0, 2), (2, 1), (2, 0)):
+            radial.append(self._radial_basis(self._distances(sources[a].unsqueeze(2), neighbors[b])))
+        neighbor_residue_index = gather_neighbors(residue_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
+        neighbor_chain_index = gather_neighbors(chain_index.unsqueeze(-1), neighbor_indices).squeeze(-1)
+        position = self.relative_position(
+            residue_index.unsqueeze(-1) - neighbor_residue_index, (chain_index.unsqueeze(-1) == neighbor_chain_index).long()
+        )
+        features = torch.cat((position, *radial, self._orientations(trace, neighbor_indices)), dim=-1)
+        edge_features = self.edge_norm(self.edge_projection(features))
+        edge_features = torch.where(edge_mask.bool().unsqueeze(-1), edge_features, torch.zeros_like(edge_features))
+        return NeighborGraph(edge_features=edge_features, neighbor_indices=neighbor_indices, edge_mask=edge_mask)

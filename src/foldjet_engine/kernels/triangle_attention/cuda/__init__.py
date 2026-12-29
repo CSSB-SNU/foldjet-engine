@@ -21,7 +21,7 @@ def prebuild(target, rows):
     if target.arch == "sm90":
         from foldjet_engine.kernels._nvcc import cutlass_include
 
-        from . import h100_dh, h100_sm90, h100_sm90_generic, h100_triattn
+        from . import h100_dh, h100_sm90, h100_sm90_generic, h100_triattn, h100_up64
 
         # the sm90 loaders (h100_sm90 / h100_sm90_generic): attention cores, the module kernels around them, the backward
         if needs("triangle_attention_fwd_sm90"):
@@ -57,6 +57,23 @@ def prebuild(target, rows):
             from . import h100_t64
 
             yield h100_t64.core_stream  # the inference core above L 256 (h100_t64.stream_serves)
+        # the masked-tail kernels of the training route at lengths that are multiples of 64, not of 128 (h100_up64): the same kernels
+        # as above with the tail tile handled, one extension per source
+        if needs("triangle_attention_fwd_sm90"):
+            yield h100_up64.core_t64
+            yield ft.partial(h100_up64.core_t64, (), True)  # the granule-16 copy (opt-in ``FJE_TRIATTN_FINE``: a length that is a multiple of 16, not of 64)
+            yield ft.partial(h100_up64.core_t64, (), True, True)  # + the LSE buffer from a once-filled chunk inside a capture (``FJE_TRIATTN_NOFILL``)
+        if needs("triangle_attention_front_sm90", "triangle_attention_tail_sm90", "triangle_attention_gate_bwd_sm90", "triangle_attention_head_bwd_sm90", "triangle_attention_wgrad_sm90"):
+            yield h100_up64.front_tail
+            yield ft.partial(h100_up64.front_tail, True)
+            yield ft.partial(h100_up64.front_tail, True, True)  # + the delta buffer from a once-filled chunk (``FJE_TRIATTN_NOFILL``)
+        if needs("triangle_attention_bwd_kv_sm90", "triangle_attention_bwd_q_sm90"):
+            yield h100_up64.bwd
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",))  # the query side's 6-row groups (``h100_up64.q8_plan``)
+            yield ft.partial(h100_up64.bwd, (), True)
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",), True)
+            yield ft.partial(h100_up64.bwd, (), True, True)  # the split key side (opt-in ``FJE_TRIATTN_KVSPLIT``)
+            yield ft.partial(h100_up64.bwd, ("TB_RW=3",), True, True)
         # the len64 tail-tile copies (lengths that are multiples of 64, not of 128: h100_t64): the same loaders the dispatch calls
         if needs(like="_t64_sm90"):
             from . import h100_t64

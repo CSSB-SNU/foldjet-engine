@@ -41,6 +41,7 @@ Each entry: `- **N** (date): text`.
 - **5** (2026-11-13): inference skips what a padded key mask makes dead (as cuda:a100_sm80 8).
 - **6** (2026-11-20): the fp32 TF32 training backward's gate / dO / dd glue in one kernel (eight launches before; dd summed in order,
   agrees to fp32 rounding).
+- **8** (2026-12-23, k1triattn): training at L % 128 != 0 on the H100 (design bucket 64: L 192 / 320 / ...): the call pads single / pair / mask to the next multiple of 128 with differentiable pad / cut ops (the pad keys masked) instead of being refused (the Triton fallback cost about 40 ms of copy / fill kernels on the Mosaic step); inference unchanged
 
 ### cuda:5090_sm120
 

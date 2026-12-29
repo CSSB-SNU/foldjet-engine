@@ -367,7 +367,8 @@ __device__ __forceinline__ void load8(const float* p, float (&f)[8]) {
   f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
 }
 __device__ __forceinline__ void load8(const bf16* p, float (&f)[8]) { unpack8(*reinterpret_cast<const uint4*>(p), f); }
-template <int LPR, typename TD>
+// RES = false: the update's own gradient (no `dy` term -- the residual's cotangent is the caller's to add); `dy` is then not read
+template <int LPR, typename TD, bool RES = true>
 __global__ void __launch_bounds__(256) ln_bwd_k(const TD* __restrict__ dyln, const bf16* __restrict__ x, const bf16* __restrict__ dy,
                                                 const float* __restrict__ w, const float* __restrict__ mean_i, const float* __restrict__ rstd_i,
                                                 bf16* __restrict__ dx, float* __restrict__ part, long M, int C, int L, int tr) {
@@ -413,7 +414,8 @@ __global__ void __launch_bounds__(256) ln_bwd_k(const TD* __restrict__ dyln, con
       const int idx = sub + LPR * a;
       if (idx < nv && ok) {
         float r[8];
-        unpack8(*reinterpret_cast<const uint4*>(dy + phys_row(row, L, tr) * C + idx * 8), r);
+        if constexpr (RES) unpack8(*reinterpret_cast<const uint4*>(dy + phys_row(row, L, tr) * C + idx * 8), r);
+        else for (int e = 0; e < 8; ++e) r[e] = 0.f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) r[e] += rstd * (g[a][e] - m1 - xh[a][e] * m2);
         *reinterpret_cast<uint4*>(dx + phys_row(row, L, tr) * C + idx * 8) = pack8(r);
@@ -575,7 +577,7 @@ void g_assemble(torch::Tensor dbias, torch::Tensor dall, int64_t H, int64_t L, i
 
 // -> (dx bf16 [M, C], partial sums fp32 [grid, 2, C])
 std::vector<torch::Tensor> g_ln_bwd(torch::Tensor dyln, torch::Tensor x, torch::Tensor dy, torch::Tensor w, torch::Tensor mean, torch::Tensor rstd,
-                                    int64_t L, bool trans) {
+                                    int64_t L, bool trans, bool update) {
   const long M = x.size(0);
   const int C = (int)x.size(1);
   TORCH_CHECK((dyln.scalar_type() == torch::kFloat32 || dyln.scalar_type() == torch::kBFloat16) && dyln.is_contiguous() && C % 8 == 0 && C <= 256 * MAXV,
@@ -587,6 +589,12 @@ std::vector<torch::Tensor> g_ln_bwd(torch::Tensor dyln, torch::Tensor x, torch::
   auto launch = [&](auto* dptr) {
     using TD = std::remove_cv_t<std::remove_pointer_t<decltype(dptr)>>;
     auto args = std::make_tuple(dptr, cbp(x), cbp(dy), w.data_ptr<float>(), mean.data_ptr<float>(), rstd.data_ptr<float>(), bp(dx), part.data_ptr<float>(), M, C, (int)L, (int)trans);
+    if (update) {   // the update's own gradient: its own instantiations, the residual form below is untouched
+      if (lpr == 8) std::apply([&](auto... a) { ln_bwd_k<8, TD, false><<<grid, 256, 0, stream()>>>(a...); }, args);
+      else if (lpr == 16) std::apply([&](auto... a) { ln_bwd_k<16, TD, false><<<grid, 256, 0, stream()>>>(a...); }, args);
+      else std::apply([&](auto... a) { ln_bwd_k<32, TD, false><<<grid, 256, 0, stream()>>>(a...); }, args);
+      return;
+    }
     if (lpr == 8) std::apply([&](auto... a) { ln_bwd_k<8, TD><<<grid, 256, 0, stream()>>>(a...); }, args);
     else if (lpr == 16) std::apply([&](auto... a) { ln_bwd_k<16, TD><<<grid, 256, 0, stream()>>>(a...); }, args);
     else std::apply([&](auto... a) { ln_bwd_k<32, TD><<<grid, 256, 0, stream()>>>(a...); }, args);
@@ -659,6 +667,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gate_bwd_in", &g_gate_bwd_in);
   m.def("gate_bwd_out", &g_gate_bwd_out);
   m.def("assemble", &g_assemble);
-  m.def("ln_bwd", &g_ln_bwd);
+  m.def("ln_bwd", &g_ln_bwd, py::arg("dyln"), py::arg("x"), py::arg("dy"), py::arg("w"), py::arg("mean"), py::arg("rstd"), py::arg("L"), py::arg("trans"),
+        py::arg("update") = false);
   m.def("pack", &g_pack);
 }

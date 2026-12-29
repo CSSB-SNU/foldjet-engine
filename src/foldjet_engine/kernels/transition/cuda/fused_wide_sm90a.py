@@ -20,8 +20,10 @@ D64 2.28x / 2.31x, D256 1.28x / 1.23x, D384 1.26x / 1.23x, D512 1.22x / 1.20x ag
 The wide widths use a tanh.approx sigmoid (forward and backward alike); D = 64 keeps the rcp/ex2 one of the D = 128 kernels.
 ``supported()`` is the whole gate; everything it rejects keeps the existing path.
 """
+from foldjet_engine import _switches as _sw
 
 import functools
+import os
 from pathlib import Path
 
 import torch
@@ -33,6 +35,7 @@ from ..._compile import opaque
 from ._weights import transposed_contiguous
 from ..._nvcc import build_failed, ensure_cuda_home, gencodes, host_flags, load_extension
 
+from . import fused_sm90a as _fused_sm90a
 from .fused_sm90a import _cuda_prepare, _native_ext
 
 _dir = Path(__file__).parent / "wide"
@@ -198,6 +201,14 @@ NATIVE64_D256: bool | None = None
 T64_ONECTA = False
 
 
+def pad128_applies(d: int, rows: int) -> bool:
+    """Opt-in (``FJE_T256_PAD128=1``, default off): a D256 training call whose row count is not a whole number of 128-row tiles runs the fused
+    forward and backward on the rows zero-padded to the next multiple of 128 (rows are independent: the padded rows are LayerNorm of zeros, their
+    output rows are sliced off and their dy rows are zero), instead of the generic multi-kernel path. Valid rows are bit-identical to the
+    whole-tile kernels' own output."""
+    return d == 256 and rows > 0 and rows % ROWS != 0 and _sw.ENV.get("FJE_T256_PAD128", "0") == "1"
+
+
 def native64_applies(d: int, rows: int) -> bool:
     if NATIVE64_D256 is False or d != 256 or rows % 64:
         return False
@@ -238,6 +249,46 @@ def _rt96_ext(n: int):
             "--expt-relaxed-constexpr",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+        ],
+        extra_cflags=["-std=c++17"],
+        verbose=False,
+    )
+
+
+#: Frozen D256 backward (no parameter requires grad, ``fused_sm90a.FROZEN_BWD``): the gate stage without the unread SwiGLU intermediate h and the
+#: d_xn + LayerNorm backward without dgamma / dbeta, in their own build (the D256 build above is untouched). dx bit-identical to the
+#: ``gate`` -> ``dxln_partials`` chain. False (or FJE_T256_FROZEN_BWD=0): that chain.
+FROZEN_D256_BWD = _sw.ENV.get("FJE_T256_FROZEN_BWD", "1") != "0"
+
+#: Opt-in (default off) dedicated-epilogue-warpgroup d_xn + LayerNorm backward for the frozen D256 backward (``wide/dxln_frozen_epi.cu``: two mainloop warpgroups
+#: dump their accumulators to shared memory, two epilogue warpgroups run the LayerNorm backward while the next tile's mainloop proceeds); dx bit-identical
+#: to the shipped ``dxln_frozen.cu``. FJE_T256_FROZEN_EPI=1 enables it.
+FROZEN_D256_EPI = _sw.ENV.get("FJE_T256_FROZEN_EPI", "0") == "1"
+
+
+@functools.lru_cache(maxsize=4)
+def _frozen_ext(ctas: int, n: int = 4, epi: bool = False, defs: tuple = ()):
+    ensure_cuda_home()
+    tag = ("_epi" if epi else "") + "".join("_" + d.replace("=", "") for d in defs)
+    return load_extension(
+        name=f"transition_wide_sm90a_d256_frozen_bwd_c{ctas}_n{n}{tag}_v1",
+        sources=[str(_dir / s) for s in ("bind_d256_frozen.cu", "gate_noh.cu", "dxln_frozen_epi.cu" if epi else "dxln_frozen.cu")],
+        extra_cuda_cflags=[
+            *host_flags(),
+            "-std=c++17",
+            "-O3",
+            *gencodes("90a"),
+            f"-I{_dir.parent / 'anthropic_v5'}",
+            f"-I{_dir}",
+            f"-I{_dir / 'kernels'}",
+            "-DWIDE_D=256",
+            f"-DWIDE_N={n}",
+            f"-DWIDE_SMS={ctas}",
+            *(f"-D{d}" for d in defs),
+            "--expt-relaxed-constexpr",
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
             "-U__CUDA_NO_BFLOAT162_OPERATORS__",
@@ -316,6 +367,8 @@ def supported(x: torch.Tensor, wa: torch.Tensor, ws: torch.Tensor) -> bool:
     rows = x.numel() // d
     if native64_applies(d, rows) and not _needs_grad(x, wa, ws):
         return True  # the native 64-row inference forward
+    if rows % ROWS and pad128_applies(d, rows) and _needs_grad(x, wa, ws):
+        return True  # the training forward and backward on zero-padded whole 128-row tiles (``pad128_applies``)
     return rows % ROWS == 0
 
 
@@ -525,16 +578,18 @@ def _bwd_launch_fake(
     fp32_dw=False,
     asaved=None,
     bsaved=None,
+    wgrad=True,
 ):
-    """Output structure only: (dx, dgamma, dbeta, dWa, dWb, dWs); the weight gradients are fp32 at D >= 256."""
+    """Output structure only: (dx, dgamma, dbeta, dWa, dWb, dWs); the weight gradients are fp32 at D >= 256 (empty when ``wgrad`` is False)."""
     wdt = torch.float32 if fp32_dw else wa.dtype
+    shape = (lambda w: w.shape) if wgrad else (lambda w: (0,))
     return (
         torch.empty_like(x),
         torch.empty_like(gamma),
         torch.empty_like(gamma),
-        torch.empty(wa.shape, dtype=wdt, device=wa.device),
-        torch.empty(wb.shape, dtype=wdt, device=wb.device),
-        torch.empty(ws.shape, dtype=wdt, device=ws.device),
+        torch.empty(shape(wa), dtype=wdt, device=wa.device),
+        torch.empty(shape(wb), dtype=wdt, device=wb.device),
+        torch.empty(shape(ws), dtype=wdt, device=ws.device),
     )
 
 
@@ -553,11 +608,13 @@ def _bwd_launch(
     fp32_dw: bool = False,
     asaved: torch.Tensor | None = None,
     bsaved: torch.Tensor | None = None,
+    wgrad: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns (dx, dgamma, dbeta, dWa, dWb, dWs); ``dx`` already carries the residual branch. ``hsaved`` is the forward's
-    h [M, 4D] when it was kept (save_h) and a placeholder otherwise."""
+    """Returns (dx, dgam, dbeta, dWa, dWb, dWs); ``dx`` already carries the residual branch. ``hsaved`` is the forward's
+    h [M, 4D] when it was kept (save_h) and a placeholder otherwise. ``wgrad`` False (frozen weights: no parameter requires grad): the two
+    weight-gradient GEMMs and their cast do not run (D >= 128 chain; D 64 runs ``bwd_master`` whole) and dWa / dWb / dWs come back empty."""
     if _is_fake(dy, x):
-        return _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, hsaved, fp32_dw)
+        return _bwd_launch_fake(dy, x, xn, rstd, c1, gamma, wa, wb, ws, hsaved, fp32_dw, asaved, bsaved, wgrad)
     ext = _ext_for(x, asaved is not None, n=wa.shape[0] // x.shape[-1])
     d = x.shape[-1]
     if d == 64:
@@ -565,6 +622,12 @@ def _bwd_launch(
     h = wa.shape[0]
     have_h = hsaved.shape[0] == x.shape[0]
     wst = _cuda_prepare(wa, wb, ws)[3]
+    if not wgrad and d == 256 and asaved is None and FROZEN_D256_BWD and x.shape[0] % ROWS == 0:
+        # frozen weights: nothing reads h and nothing sums dgamma / dbeta (see ``FROZEN_D256_BWD``); dx bit-identical
+        fz = _frozen_ext(num_sms(x.device), wa.shape[0] // d, FROZEN_D256_EPI)
+        dab = fz.gate_noh(xn, dy, _pack(wa, wb, 128), wst)
+        dx = fz.dxln(dab, _native_ext().pair_layout(wa, wb, 0, True), x, dy, gamma, rstd, c1)
+        return dx, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)
     if asaved is not None:
         assert have_h and bsaved is not None
         hid, dab = hsaved, ext.gate_saved(dy, wst, asaved, bsaved)
@@ -572,8 +635,9 @@ def _bwd_launch(
         hid, dab = ext.gate(xn, dy, _pack(wa, wb, 128), wst, not have_h)
     if have_h:
         hid = hsaved
-    dws = _mm_f32(dy.t(), hid)  # [D, H]
-    dwab = _mm_f32(dab.t(), xn)  # [2H, D]: dWa then dWb (dab holds dA | dB, unpacked)
+    if wgrad:
+        dws = _mm_f32(dy.t(), hid)  # [D, H]
+        dwab = _mm_f32(dab.t(), xn)  # [2H, D]: dWa then dWb (dab holds dA | dB, unpacked)
     del hid
     w_ab = _native_ext().pair_layout(wa, wb, 0, d == 256)
     if d == 256:
@@ -596,6 +660,8 @@ def _bwd_launch(
         )  # D768: 3 resident CTAs per SM (170 registers)
     # The opaque op forbids even disjoint output views of one storage. Copy/cast
     # all three leaves together, producing the final parameter-gradient dtype.
+    if not wgrad:
+        return dx, dgam, dbeta, dx.new_empty(0), dx.new_empty(0), dx.new_empty(0)  # three tensors: an op may not return one tensor twice
     dwa, dwb, dws = _cast_cuda.cast([dwab[:h], dwab[h:], dws], [torch.float32 if fp32_dw else torch.bfloat16] * 3, force=True)
     return dx, dgam, dbeta, dwa, dwb, dws
 
@@ -646,6 +712,7 @@ class _WideTransitionSM90A(torch.autograd.Function):
     def backward(ctx, dy):
         flat, xn, rstd, c1, gf, wa, wb, ws, h, a, b, *_raw = ctx.saved_tensors
         gdt, bdt, adt, bwdt, sdt = ctx.param_dtypes
+        wgrad = not (_fused_sm90a.FROZEN_BWD and not any(ctx.needs_input_grad[1:6]) and flat.shape[-1] != 64)  # frozen weights: dx alone
         dx, dgam, dbeta, dwa, dwb, dws = _bwd_launch(
             dy.reshape(-1, dy.shape[-1]).contiguous(),
             flat,
@@ -660,7 +727,10 @@ class _WideTransitionSM90A(torch.autograd.Function):
             adt == torch.float32,
             a,
             b,
+            wgrad,
         )
+        if not wgrad:
+            return dx.reshape(ctx.shape), None, None, None, None, None, None
         if any(dw.dtype != dt for dw, dt in zip((dwa, dwb, dws), (adt, bwdt, sdt))):
             dwa, dwb, dws = _cast_cuda.cast(
                 [dwa, dwb, dws], [torch.float32 if dt == torch.float32 else torch.bfloat16 for dt in (adt, bwdt, sdt)]
@@ -732,9 +802,15 @@ def transition_wide_sm90a(x, gamma, beta, wa, wb, ws, eps):
             out[start : start + rows] = part
             del part
         return out.reshape(shape)
-    out = _WideTransitionSM90A.apply(x, gamma, beta, wa, wb, ws, eps)
     from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_output
 
+    d = x.shape[-1]
+    if pad128_applies(d, x.numel() // d):
+        rows = x.numel() // d
+        xp = torch.nn.functional.pad(x.reshape(rows, d), (0, 0, 0, -rows % ROWS))
+        out = _WideTransitionSM90A.apply(xp, gamma, beta, wa, wb, ws, eps)[:rows].reshape(x.shape)
+    else:
+        out = _WideTransitionSM90A.apply(x, gamma, beta, wa, wb, ws, eps)
     return _native_caller_output(out, x, gamma, beta, wa, wb, ws, force=True)
 
 

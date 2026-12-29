@@ -10,6 +10,7 @@ head-major (a fused WMMA LayerNorm + projection kernel measured 3.4-3.6x slower 
 # history: docs/version_history/kernels.conditioned_transition.cuda.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -133,10 +134,13 @@ def _token_swiglu(device_index, M=None):
     """The sm_90a SwiGLU GEMM; ``M`` the activation rows: a multiple of 64 that is not of 128 takes the ragged-tile build."""
     from .gemm_swiglu import GemmSwigluSm90
 
+    if M is not None and M % 64:  # a tight-extent step (rows a multiple of 8): the any-row-count build
+        return GemmSwigluSm90(device_index, tight=True)
     return GemmSwigluSm90(device_index, ragged=M is not None and M % 128 != 0)
 
 
 #: Hopper fp32 token inference: the expand GEMM with the SwiGLU in its epilogue on TF32 wgmma (False: cuBLAS + ``swiglu_rows``)
+_TIGHT_FUSED = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_TIGHT_FUSED", "0") == "1"
 _FP32_SWIGLU_GEMM = True  # expand + SwiGLU as one TF32 wgmma GEMM; xa is RNA-rounded by its row kernel (the TMA-fed operands truncate)
 _TF32_WAB: dict = _capture.weight_cache("conditioned_transition.tf32_wab")
 _BF16_WAB64: dict = _capture.weight_cache("conditioned_transition.bf16_wab64")  # the bf16 pack's SwiGLU rows per 64 (``_bf16_wab64``)
@@ -148,7 +152,7 @@ _PAIR_BIAS: dict = _capture.weight_cache(
 def _swiglu_gemm_ok(xa, wab) -> bool:
     return (
         torch.cuda.get_device_capability(xa.device) == (9, 0)
-        and xa.shape[0] % 64 == 0
+        and xa.shape[0] % 8 == 0  # (a last 128-row tile is ragged: ``gemm_swiglu_tl_sm90.cu`` serves a row count that is not a multiple of 64)
         and xa.shape[1] % 32 == 0
         and (wab.shape[0] // 2) % 128 == 0
         and wab.shape[1] == xa.shape[1]
@@ -349,6 +353,44 @@ _PDL = _pdl.enabled()
 #: ``token_pack_vector``, then ``_cond_fold_pack``.
 _FOLD_PACK = True
 
+#: The chained blocks of a stack (``TokenDiTStack``): a bf16 inference block of the sigmoid AdaLN with the folded conditioning ends in
+#: ``resgate_out_cf`` and the next block begins in ``adaln_in_cf`` -- two passes over the same rows, 3-5 us each at a sampler step's few
+#: rows (launch and dependency, not traffic). Under ``chained(True)`` a block does not launch ``resgate_out_cf``: it records the operands in
+#: ``_CHAIN["pending"]`` and returns its (not yet written) output; the next block's first row pass is then ONE kernel,
+#: ``resgate_out_adaln_in_cf``, which writes that output and the next block's AdaLN rows (the same fp32 operations in the same order, the output
+#: rounded to bf16 before the LayerNorm reads it: the bits of the two passes). A block that is not handed the pending output flushes the
+#: pending pass first, and the stack flushes in a ``finally``. ``FOLDJET_ENGINE_TOKEN_CHAIN=0`` turns the chain off.
+CHAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_CHAIN", "1") != "0"
+#: Boltz-2's up-gate expand of a bf16 H100 step: up to this many rows (A B L) cuBLAS + the SwiGLU row pass, above it the SwiGLU GEMM with the
+#: gate in its epilogue. H100 graph replay, K 768, hidden 1536: M = 128 6.6 us cuBLAS + rows against 9.0 fused, M = 256 8.4 against 9.1 (the
+#: fused kernel's 128 x 192 tiles leave SMs idle), M = 640 12.1 against 8.3.
+_UP_CUBLAS_MAX_ROWS = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_UP_CUBLAS_ROWS", "256"))
+_CHAIN: dict = {"defer": False, "pending": None}
+
+
+class chained:
+    """``with chained(defer):`` the blocks called inside hand their output pass to the next call when ``defer`` (a stack's non-last blocks)."""
+
+    def __init__(self, defer: bool) -> None:
+        self.defer = bool(defer) and CHAIN
+
+    def __enter__(self):
+        self.prev = _CHAIN["defer"]
+        _CHAIN["defer"] = self.defer
+        return self
+
+    def __exit__(self, *exc):
+        _CHAIN["defer"] = self.prev
+        return False
+
+
+def flush_chain() -> None:
+    """Launch the deferred ``resgate_out_cf`` pass, if one is pending."""
+    p = _CHAIN["pending"]
+    if p is not None:
+        _CHAIN["pending"] = None
+        _ext().resgate_out_cf_cuda(p[0], p[1], p[2], p[3], p[4], p[5], _PDL)
+
 
 def _cond_gemm(c, wc, fkey, made=False):
     """G = c [W1; W2]^T in fp32 ([P, 6 D]) of the block whose fold pack key is ``fkey``: grouped and pipelined when possible
@@ -442,7 +484,7 @@ _STATIC_PACKS: dict = _capture.weight_cache(
 )  # the weight packs of the blocks with model options (``token_inference``)
 _NO_GATE = 1.0e4  # gate logits of a block without a gating query: sigmoid(1e4) == 1.0 in fp32
 #: B200 bf16 inference with B trunk_seeds: every fold in one core launch (0: one launch per fold)
-_B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
+_B200_FOLDS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: B200 bf16 inference: the pair pass on a side stream too, issued after the folded conditioning GEMM (part 3: 1-8 % faster at L 128 -
 #: 512; part 2 had measured the fork 1-10 % slower with the pair pass issued first, where it held the SMs the chain needed).
 #: OFF by default (FOLDJET_ENGINE_TOKEN_B200_BF16_FORK=1 turns it on): with several shapes' sampler graphs alive in one process
@@ -450,45 +492,45 @@ _B200_FOLDS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_FOLDS", "1") != "0"
 #: 12,
 #: 27 targets: 9 of 27); with the fork off 12 / 12 finite. Recording the side-stream outputs on the caller's stream did not fix it: cause
 #: open.
-_B200_BF16_FORK = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
+_B200_BF16_FORK = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_BF16_FORK", "0") == "1"
 #: H100 fp32 inference inside a capture: the B200 fp32 schedule's side stream (the pair pass and the gates' GEMM beside the chain, v^T beside the q / k GEMM,
 #: joined before the core): the same kernels, so the outputs are bitwise those of the one-stream order (0: one chain)
-_H100_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
+_H100_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
 #: B200 fp32 inference inside a capture, one sample: the v^T GEMM on the chain (0: beside it)
-_B200_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
+_B200_VT_MAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VT_MAIN", "1") != "0"
 #: B200 fp32 inference inside a capture, several samples (round 3 part 6, measured per row): v^T on the chain at L 128 when the
 #: conditioning is shared by the samples or there is no gating query (the chain to the core is short there: the side stream's pair pass
 #: + v^T were the longer path; Chai-1 r110 / r111 96.1 -> 94.1 us, shared-cond rows 2-11 % faster; per-sample rows with a gate 2-9 %
 #: slower, left beside); on a stream of its own at L 256 with a shared conditioning (beside the q | k rows and the pair pass:
 #: Boltz-2 r183 132.8 -> 126.9 us). 0: v^T beside the chain as before
-_B200_VT_RULE = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VT_RULE", "1") != "0"
+_B200_VT_RULE = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VT_RULE", "1") != "0"
 #: B200 fp32 inference without a gating query (Chai-1): the gate columns from the q | k | g GEMM (zero rows, bias +1e4; 0: fill + a q | k
 #: GEMM)
-_B200_NOGATE_GEMM = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_NOGATE_GEMM", "1") != "0"
+_B200_NOGATE_GEMM = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_NOGATE_GEMM", "1") != "0"
 #: B200 fp32: the pair -> bias pass and the v^T GEMM of a captured inference step as a parallel branch of the graph, joined before the
 #: core (``bias_only_dit.cuda.side``; FOLDJET_ENGINE_TOKEN_B200_STREAMS=0: one chain). The pair pass is the largest stage of a step whose
 #: bias is rebuilt per replay (36 of 213 us at L 768 bf16, 115 of 372 us fp32) and reads nothing of the conditioning / single chain.
-_B200_STREAMS = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
+_B200_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_STREAMS", "1") != "0"
 #: B200 fp32 inference, several samples: one q | k | v | g GEMM, v read MN-major by the core (``-DVMN``; 0: the v^T GEMM)
-_B200_VMN = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_VMN", "1") != "0"
+_B200_VMN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_VMN", "1") != "0"
 #: B200 parallel blocks inside a capture: the transition on its own stream beside the attention (0: on the chain after it)
-_B200_PAR = os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
+_B200_PAR = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_PAR", "1") != "0"
 #: B200 fp32 inference, several samples (part 9): the CTA-pair TF32 GEMMs (``pair32``) for q | k | v | g with the TF32 rounding of q | k | v
 #: in
 #: the epilogue, the out projection and the up-gate expand with the SwiGLU epilogue (0: cuBLAS + the row passes)
-_B200_PAIR32 = int(os.environ.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
+_B200_PAIR32 = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_PAIR32", "5"))  # bits: 1 q | k | v | g, 2 out projection, 4 expand
 
 
 #: fp32 token inference on the NATIVE 64-ROW TILES (``gemm_swiglu_m64_sm90.cu``, ``gemm_tf32_m64_sm90.cu``, the attention core's 64-row build at every L):
 #: every tile is 64 rows by design, valid at each multiple of 64 (``FOLDJET_ENGINE_TOKEN_NATIVE64``: 1 on, 0 off)
-_NATIVE64 = os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
+_NATIVE64 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64", "1") != "0"
 #: relative time of a tile per 64 rows by its width (the MMA work is linear in it; H100, graph)
 #: the 64-row attention core serves the even lengths up to this (the odd ones always take it); above, the 128-row build is faster (L 704: 104 us against 82
 #: at five samples)
-_N64_ATTN_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
+_N64_ATTN_MAXL = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64_ATTN_MAXL", "0"))
 #: ``attn_tf32_t64kv.cu`` (native 64-row / 64-key tiles, K / V multicast): the inference core up to this length (``FOLDJET_ENGINE_TOKEN_T64_MAXL``; 0: never; -1, the
 #: default: the measured table of ``_t64_route``)
-_N64_T64_MAXL = int(os.environ.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "-1"))
+_N64_T64_MAXL = int(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_T64_MAXL", "-1"))
 
 
 def _t64_route(L: int, samples: int) -> bool:
@@ -500,7 +542,7 @@ def _t64_route(L: int, samples: int) -> bool:
     return samples >= 4 and (L // 64) % 2 == 1 and L >= 320 and L % 64 == 0
 
 
-_N64_FIXED = float(os.environ.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
+_N64_FIXED = float(_sw.ENV.get("FOLDJET_ENGINE_TOKEN_NATIVE64_FIXED", "16"))
 
 
 def _n64_pick(M: int, width: int, nsm: int, opts) -> int:
@@ -536,7 +578,7 @@ def _nsm(device) -> int:
 
 
 #: H100 fp32 inference inside a capture: v^T on the chain at the measured calls of ``_h100_vt_main`` (0: always behind the pair pass)
-_H100_VT_MAIN = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
+_H100_VT_MAIN = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_H100_VT_MAIN", "1") != "0"
 
 
 def _h100_vt_main(L: int, d_pair: int, samples: int) -> bool:
@@ -594,7 +636,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
         or pair.dtype != single.dtype
         or (B != 1 and single.dtype is not torch.bfloat16)  # B trunk_seeds: bf16 only (the TF32 core keeps one shared bias)
         or (heads, D) not in ((16, 768), (24, 768), (12, 768), (16, 1024))
-        or L % (128 if b200 else 64)
+        or L % (128 if b200 else 16 if (heads, D) == (16, 768) and (single.dtype is torch.bfloat16 or pair.shape[-1] == 128) else 64)  # H100: a tight extent (16 rows; ``attn_fwd_tl`` / ``attn_tf32_tl``, ``gemm_swiglu_tl``)
         or not (
             cond.shape[-1] in (384, 768)  # 768: ESMFold2's token DiT, conditioned at its own width
             or (cond.shape[-1] in WIDE_COND and not b200)  # 512: OpenDDE-v2 (H100, token_dit_wide.cu)
@@ -999,8 +1041,12 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     x = single.new_empty((0 if fold else M, D), dtype=torch.float32)
     xa = single.new_empty((M, D))
     # the fused kernel loses to cuBLAS + the SwiGLU rows below ~768 rows (its 128 x 256 tiles leave SMs idle): measured per cell
-    n64 = _NATIVE64 and fp32 and not b200
-    fused_expand = fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32)
+    n64 = _NATIVE64 and fp32 and not b200 and M % 64 == 0  # (a tight extent, M not a multiple of 64: the 128-row tiles, ragged-M builds)
+    # (a tight extent, M not a multiple of 64: the 128-row tile of the fused expand is slower than cuBLAS + the SwiGLU rows -- H100 graph, A 5, 36.5 us fused at M = 800 against
+    # ~31 us -- and the native 64-row tiles need M % 64: off unless FOLDJET_ENGINE_TOKEN_TIGHT_FUSED=1)
+    fused_expand = (
+        fp32 and _FP32_SWIGLU_GEMM and not up and not b200 and M >= 768 and _swiglu_gemm_ok(xa, wab_fp32) and (M % 64 == 0 or _TIGHT_FUSED)
+    )
     # EXPERIMENTAL e4m3 placements (opt-in, default off: ``token_dit_fp8.PLACES`` empty -> f8 empty, the bf16 route below unchanged)
     # (``identity``: Chai-1's form, the parallel block with the identity AdaLN, no up-gate / k-q LayerNorm / per-head q-k norm: expand, out,
     # squeeze only,
@@ -1039,7 +1085,23 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             else _f8_wab(wab, M, ws.shape[1], single.device.index),
             bqkvg,
         )
-    if f8 and "qkvg" in f8:
+    pend = _CHAIN["pending"]
+    if pend is not None:
+        # the previous block deferred its output pass (``chained``): ONE kernel does it and this block's first AdaLN when this block was
+        # handed that output and runs the plain folded sigmoid path; anything else launches the deferred pass first
+        _CHAIN["pending"] = None
+        if fold and not parallel and sig and not f8 and pend[5].data_ptr() == xin.data_ptr() and pend[5].shape == xin.shape and (
+            _capture.capture_id() == pend[6]
+        ):
+            xt = xa
+            _ext().resgate_out_adaln_in_cf_cuda(*pend[:6], G, r1, b1f, b2f, c, stats, xa, ada_eps, 1e-5, _PDL)
+            pend = ()
+        else:
+            _ext().resgate_out_cf_cuda(*pend[:6], _PDL)
+            pend = None
+    if pend == ():
+        pass
+    elif f8 and "qkvg" in f8:
         xt = xa
         xa8 = torch.empty((M, D), device=single.device, dtype=_fp8.E4M3)
         sxa = torch.empty((M, 1), device=single.device, dtype=torch.float32)
@@ -1077,7 +1139,7 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
             # wait for the core's CTAs (Chai-1 L512 A5: 1.044 with 148 CTAs, 0.964 with 96): ``token_dit_fp8.B200_PAR_CTAS``)
             nsm_f8 = _fp8.B200_PAR_CTAS if b200 and xpar else _fp8_nsm(single.device.index)
             _fp8.ext().gemm_swiglu_f8(xt8, a8, h, sxt, sa8, nsm_f8, ht, _PDL, up)
-        elif up and not fp32 and not b200:
+        elif up and not fp32 and not b200 and M > _UP_CUBLAS_MAX_ROWS:
             # silu(a) b u in the SwiGLU GEMM's epilogue (128 x 192 tiles, [Wa 64 | Wb 64 | Wu 64]): [a | b | u] never reaches HBM.
             # H100 graph replay, K 768, H 1536: M = 640 8.3 against 12.1 us for cuBLAS + the row pass, 1920 20.6 / 30.0, 5120 55.6 / 87.8
             op = _token_swiglu(single.device.index, M)
@@ -1320,7 +1382,10 @@ def token_inference(single, cond, pair, mask, weights, qk, eq, ek, heads, extra=
     _side.join(single.device, spar)
     out = torch.empty_like(xa)
     if fold:  # out = (xin + sigmoid(gA) ya) + sigmoid(gT) y: both schedules' output
-        _ext().resgate_out_cf_cuda(xin, ya, y, G, b2f, out, _PDL)
+        if _CHAIN["defer"] and not parallel and sig and not f8 and not torch.is_grad_enabled():
+            _CHAIN["pending"] = (xin, ya, y, G, b2f, out, _capture.capture_id())  # the next block's first pass launches it (``chained``)
+        else:
+            _ext().resgate_out_cf_cuda(xin, ya, y, G, b2f, out, _PDL)
         if cond_join is not None:
             # a capture: the look-ahead GEMM this block issued joins here (it ran under this block's kernels; the next block reads it first)
             torch.cuda.current_stream(single.device).wait_event(cond_join)
@@ -1534,6 +1599,7 @@ def prebuild(target, rows):
         yield gemm_tf32.ext64  # the native 64-row tile builds (gemm_tf32_m64_sm90.cu, gemm_swiglu_m64_sm90.cu)
         yield _gemm_tf32_sk.ext  # the squeeze's 128-row tile (gemm_tf32_sk_sm90.cu)
         yield functools.partial(GemmSwigluSm90, 0, False, True)
+        yield functools.partial(GemmSwigluSm90, 0, False, False, True)  # the any-row-count build (tight extents, gemm_swiglu_tl_sm90.cu)
     if holds("cond_transition_gemm_swiglu_ab"):  # the training expand with the SwiGLU epilogue (gemm_swiglu_ab_sm90.cu)
         yield ext_ab_sm90
     if holds("cond_transition_gemm_lt_nomemset"):  # [cfp-b6] memset-free cuBLASLt algorithms (lt_nomemset.py, inline extension)

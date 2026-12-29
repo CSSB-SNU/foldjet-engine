@@ -11,6 +11,7 @@ Each module is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_f
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 from dataclasses import dataclass
@@ -190,12 +191,12 @@ class PackedContextProjection(BackendModule, nn.Linear):
 
 
 #: Backward of the ligand kernels: the Triton kernels (True) or the PyTorch recompute under autograd (False; the A/B reference).
-_BACKWARD_KERNELS = os.environ.get("FOLDJET_LIGAND_BACKWARD", "triton") != "pytorch"
+_BACKWARD_KERNELS = _sw.ENV.get("FOLDJET_LIGAND_BACKWARD", "triton") != "pytorch"
 #: Which ligand kernels run at all (the A/B switch of the step benchmark): a subset of {"message", "pair", "node"}.
-_KERNELS = set(os.environ.get("FOLDJET_LIGAND_KERNELS", "message,pair,node").split(","))
+_KERNELS = set(_sw.ENV.get("FOLDJET_LIGAND_KERNELS", "message,pair,node").split(","))
 #: Training keeps the message kernel's ``pre`` / ``projected`` (2 x 2 bytes x 128 per edge row) so its backward does not recompute them:
 #: "1" always, "0" never (default: 3% faster, 5 GiB more at 10k tokens on an H100), "auto" on sm90 and when they fit ``_SAVE_BYTES`` (the other cards' tables were tuned without it).
-_SAVE_ACTIVATIONS = os.environ.get("FOLDJET_LIGAND_SAVE", "0")
+_SAVE_ACTIVATIONS = _sw.ENV.get("FOLDJET_LIGAND_SAVE", "0")
 _SAVE_BYTES = 6 << 30
 
 

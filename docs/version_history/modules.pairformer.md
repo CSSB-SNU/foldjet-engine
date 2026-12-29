@@ -75,3 +75,13 @@ Each entry: `- **N** (date): text`. The block itself has no kernel: its versions
 ### anthropic / anthropic:a100_sm80
 
 - **2** / **3** (2026-11-13): the blocks' anthropic paths (see PairformerBlock).
+
+- (2026-12-23, o4mos): `PairformerBlock.pair_track(pair, mask)`: the pair track alone (triangle updates and pair transition) of a block that has a
+  single track. The pair track never reads the single track, so a distogram readout (FoldJet Mosaic / BoltzDesign1) skips the single attention and
+  single transition of all 64 blocks and gets the same pair bits. No module `version` / `backend_versions` change (nothing computed differently).
+
+- (2026-12-24, r1bd1): `PairformerBlock.stack_pad_length(pair)`: the common padded token extent of a STACK of D64 pair-only blocks (the template stack) when the TriMul's
+  padded length and the triangle attention's multiple of 128 agree (240 -> 256, 200 -> 256; 256 / 270 / 128 -> None). A caller (FoldJet `engine.graph.run_stack`) pads the stacked
+  pair ONCE (zero pair, False mask) and cuts after the last block: the blocks then take the unpadded route at that length, the same kernels at the same shapes as the per-update padded
+  calls, real region bit-identical (forward and the pair's gradient, `tests/gpu/test_pairformer_stack_pad.py`). BoltzDesign1 229 tokens (extent 240, FINE + ROWPAD_D128): the 4 + 4 pad
+  clones of [4, 240, 240, 64] per step and their cut / backward copies are gone (79 -> about 40 direct-copy kernels, about 2.2 ms of 123.6 ms kernel time). No `version` / `backend_versions` change.

@@ -18,6 +18,7 @@ but the query's, so those slots hold constants (the LN weights 1, the scale bias
 # history: docs/version_history/kernels.integrations.local_dit_esm_b200.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -194,7 +195,7 @@ ROUTE_TRAINING = True
 
 
 def _route_training() -> bool:
-    return os.environ.get("MW_ESM_TT", "1" if ROUTE_TRAINING else "0") == "1"
+    return _sw.ENV.get("MW_ESM_TT", "1" if ROUTE_TRAINING else "0") == "1"
 
 
 @functools.lru_cache(maxsize=8)
@@ -206,7 +207,7 @@ def _side2(index: int) -> torch.cuda.Stream:
 
 def _fork_rows() -> int:
     """Up to how many rows the training block forks independent work onto side streams (``MW_ESM_FORK`` overrides)."""
-    return int(os.environ.get("MW_ESM_FORK", "4096"))
+    return int(_sw.ENV.get("MW_ESM_FORK", "4096"))
 
 
 def _fork(dev, m, build, second=False):
@@ -824,10 +825,10 @@ def _esm_fwd32_fake(single, cond, pair, mask, weights, qkw, cos, sin, save):
 
 #: fp32 inference: the pair bias as the programmatic dependent of pre32, beside it (``esm.esm_bias_early``; it ran
 #: serially between the table GEMM and pre32: 5.9 us at 1024 atoms, 8.2 at 2048)
-_ESM_EB32 = os.environ.get("MW_LD12_EE", "1") != "0"
+_ESM_EB32 = _sw.ENV.get("MW_LD12_EE", "1") != "0"
 #: ... up to this many rows of one sample (any with several): above, one sample's pre32 holds every SM and the bias beside it
 #: rides its critical path (us: 7168 atoms 92.2 -> 98.3, 8192: 98.3 -> 104.4; 5120: 86.0 -> 79.9; 8192 x 5: 286.7 -> 278.5)
-_ESM_EB32_ROWS = int(os.environ.get("MW_LD12_EER", "6144"))
+_ESM_EB32_ROWS = int(_sw.ENV.get("MW_LD12_EER", "6144"))
 
 
 @opaque(fake=_esm_fwd32_fake, name="local_dit_esm_b200_fwd_tf32")

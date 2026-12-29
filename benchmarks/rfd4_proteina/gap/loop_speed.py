@@ -108,7 +108,7 @@ if cfg == "release":
             s = blk(s, None, ae_c, mask_ae)
         return s
 else:
-    import rfd4_ae
+    from foldjet_engine.modules import rfd4_ae
     eng_ae = rfd4_ae.use_engine_ae(ae_blocks)
     def run_ae():
         return eng_ae(ae_in, ae_c, mask_ae)

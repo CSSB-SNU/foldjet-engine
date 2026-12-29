@@ -218,7 +218,7 @@ attn_tf32_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_consta
   uint64_t* qbar = empty + STAGES;
 
   const int tid = threadIdx.x;
-  const int mt = L / QM;
+  const int mt = (L + QM - 1) / QM;   // L % QM == 64: a last tile of 64 real rows (its stores are masked, its bias rows clamped)
   const int samp = blockIdx.x % A, cid = blockIdx.x / A;
   const int m_tile = cid % mt, head = cid / mt;
   const int m0 = m_tile * QM, qcol = head * DH, srow = samp * L;
@@ -280,8 +280,8 @@ attn_tf32_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_consta
                                                                                                   // (descriptors in uniform registers)
   const int g = lane >> 2, t = lane & 3;
   const int row = m0 + wg * 64 + warp * 16 + g;                     // this lane's rows: row, row + 8 (within the sample)
-  const float* brow0 = Bias + ((size_t)head * L + row) * L + 2 * t;
-  const float* brow1 = brow0 + 8 * (size_t)L;
+  const float* brow0 = Bias + ((size_t)head * L + min(row, L - 1)) * L + 2 * t;                  // (a row past the sample, L % QM == 64: a real row's bias; its output is not stored)
+  const float* brow1 = Bias + ((size_t)head * L + min(row + 8, L - 1)) * L + 2 * t;
   const float* kmr = HASM ? KM + (size_t)samp * L + 2 * t : nullptr;
   float acc[ACC];
 #pragma unroll
@@ -483,6 +483,7 @@ attn_tf32_fwd_kernel(const __grid_constant__ CUtensorMap mq, const __grid_consta
     const float inv = 1.f / l;
     const size_t r = (size_t)srow + row + 8 * h;
     if constexpr (GATED) {
+      if (row + 8 * h >= L) continue;                                // the tail tile: rows past the sample are the next sample's q -- never written
       float* orow = OUT + r * so + qcol;
 #pragma unroll
       for (int j = 0; j < JJ; ++j) {
@@ -1372,10 +1373,10 @@ void launch(int A, int L, const CUtensorMap& mq, const CUtensorMap& mk, const CU
 #endif
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
 #if FWD_PIPE
-  kern<<<A * NH * (L / QM), 128 * NWG + 32, smem, at::cuda::getCurrentCUDAStream()>>>(mq, mk, mvt, bias, km, o, lse, out, so,
+  kern<<<A * NH * ((L + QM - 1) / QM), 128 * NWG + 32, smem, at::cuda::getCurrentCUDAStream()>>>(mq, mk, mvt, bias, km, o, lse, out, so,
                                                                                     goff, L, A);
 #else
-  kern<<<A * NH * (L / QM), 128 * NWG + 32, smem, at::cuda::getCurrentCUDAStream()>>>(mq, mk, mvt, mb, bias, km, o, lse, out, so,
+  kern<<<A * NH * ((L + QM - 1) / QM), 128 * NWG + 32, smem, at::cuda::getCurrentCUDAStream()>>>(mq, mk, mvt, mb, bias, km, o, lse, out, so,
                                                                                     goff, L, A, kmb);
 #endif
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1454,7 +1455,7 @@ void attn_tf32_inf(torch::Tensor qkg, torch::Tensor vt, torch::Tensor bias_all, 
   for (auto* t : {&qkg, &vt, &bias_all}) check_f32(*t, "operand");
   const uint64_t rows = (uint64_t)S * L, rs = qkg.size(1);
   TORCH_CHECK(qkg.size(0) == (int64_t)rows && rs >= 2 * DM && goff + DM <= (int64_t)rs && vt.size(0) == DM
-              && vt.size(1) == (int64_t)rows && bias_all.size(2) == L && bias_all.size(0) >= (block + 1) * NH && L % QM == 0,
+              && vt.size(1) == (int64_t)rows && bias_all.size(2) == L && bias_all.size(0) >= (block + 1) * NH && L % 64 == 0,
               "shapes");
   const at::cuda::CUDAGuard guard(qkg.device());
   float* base = qkg.data_ptr<float>();

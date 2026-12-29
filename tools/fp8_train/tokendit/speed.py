@@ -9,6 +9,10 @@ import statistics
 import sys
 import time
 
+from foldjet_engine import _switches
+
+sys.argv[:] = _switches.apply_argv(sys.argv)  # --switch NAME=VALUE (the development switches have no environment path), before the kernels are imported
+
 import common
 import torch
 

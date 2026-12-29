@@ -33,6 +33,7 @@ caller's ``allow_tf32``.
 # history: docs/version_history/kernels.integrations.augattn_sm80.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import math
@@ -45,7 +46,7 @@ import torch.nn.functional as F
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels import _capture, _sm120
 from foldjet_engine.kernels import ieee_f32 as _ieee
-from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels._nvcc import build_failed
 
@@ -79,7 +80,7 @@ def _pad(length: int) -> int:
     return -(-length // 128) * 128
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """Builds (first call) or loads the extensions of the path (the core, the gates, the AttentionPairBias pair kernels); a failed build / load raises ``_nvcc.KernelBuildError`` (never a fallback).
 
@@ -94,7 +95,7 @@ def _loads() -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads_tf32() -> bool:
     """:func:`_loads` for the fp32 path: the core's TF32 extension, the shared pair-bias / gate kernels (no AttentionPairBias kernel: its width is bf16 only)."""
     try:
@@ -291,7 +292,7 @@ def _hoist_token_bias(save: bool, batch: int, mask_kind: int, heads: int, padded
         and not pair.is_inference()
         and not (torch.is_grad_enabled() and pair.requires_grad)
         and heads * padded * padded * dt.itemsize <= TOKEN_BIAS_HOIST_MAX_BYTES
-        and os.environ.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
+        and _sw.ENV.get("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1") != "0"
         and _devcap(pair.device) in ((8, 0), (8, 6), (12, 0))  # A100, RTX A5000 / A6000 (sm_86) and RTX 5090 (same sources, sm_120a)
     )
 

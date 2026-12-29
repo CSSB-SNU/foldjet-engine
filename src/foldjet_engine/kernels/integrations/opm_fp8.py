@@ -23,6 +23,7 @@ below it the bf16 default runs unchanged).
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import math
@@ -38,13 +39,13 @@ from foldjet_engine.fp8 import env as _fp8_env
 E4M3_MAX = 448.0
 
 POLICY = _fp8_env("FOLDJET_ENGINE_OPM_FP8") or None
-GUARD = os.environ.get("FOLDJET_ENGINE_OPM_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_OPM_FP8_HEADROOM", "16"))
-FAST_ACCUM = os.environ.get("FOLDJET_ENGINE_OPM_FP8_FASTACC") == "1"
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_HEADROOM", "16"))
+FAST_ACCUM = _sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_FASTACC") == "1"
 #: the (padded) shapes the FP8 route takes; below them the bf16 default route runs unchanged. Module time, CUDA graph, same-cubin control
 #: (docs/fp8.md "OuterProductMean"): FP8 / default 0.74-0.93 at S 1024 from L 256 (1.05 at L 128), 0.62-0.93 at S 2048 (every L), 0.93-1.34
 #: at S 512 (no gain). ``FOLDJET_ENGINE_OPM_FP8_MINS=<s>`` replaces the rule by one depth gate (0 = none).
-MIN_S: int | None = int(os.environ["FOLDJET_ENGINE_OPM_FP8_MINS"]) if "FOLDJET_ENGINE_OPM_FP8_MINS" in os.environ else None
+MIN_S: int | None = int(_sw.ENV["FOLDJET_ENGINE_OPM_FP8_MINS"]) if "FOLDJET_ENGINE_OPM_FP8_MINS" in _sw.ENV else None
 
 
 def _gate(s: int, n: int) -> bool:

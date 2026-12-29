@@ -9,10 +9,10 @@ preactivations survive forward. Backward uses B200's folding identities and
 recomputes front preactivations in a WGMMA K1 epilogue. No architecture-100
 instructions are imported: the shared B200 auxiliary sources are plain CUDA.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_b200style.md
 
 import functools
-import os
 from functools import lru_cache
 
 import torch
@@ -20,6 +20,7 @@ from torch.autograd.function import once_differentiable
 
 from foldjet_engine.kernels._device import num_sms
 from foldjet_engine.kernels._compile import opaque
+from foldjet_engine.kernels._grad_into import grad_slots
 from . import _h100_runtime as T
 from . import h100_uni_wide_inference as I
 from . import h100_wide_inference as BI
@@ -29,41 +30,54 @@ from ._h100_pack import owned_bf16_mask, pack_into_cuda, cast_training_weights
 R = T.SOURCES / "b200style"
 WIDTHS = (256, 384, 512)
 #: Inference at L % 128 == 64 on the any-L row form instead of the token-flat kernels (``integrations.trimul_h100.ROWPAD_ODD64``)
-ROWPAD_ODD64 = os.environ.get("FJ_TM_ROWPAD64", "0") == "1"
+ROWPAD_ODD64 = _sw.ENV.get("FJ_TM_ROWPAD64", "0") == "1"
 #: A/B measurement switch (default off): the any-L form at L % 128 == 0 as well (``integrations.trimul_h100.ROWPAD_EVEN128``)
-ROWPAD_EVEN128 = os.environ.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
+ROWPAD_EVEN128 = _sw.ENV.get("FJ_TM_ROWPAD_EVEN128", "0") == "1"
 #: Inference-only widths (Mol-1: pair = hidden = 448 / 320, 7 x 64 and 5 x 64): one direction, no grad. The direct K1 (K1Cfg<D, D>) and the
 #: static K3 whose last column block is narrower than the others (``h100_b200style_static``: 448 = 256 + 192, 320 = 192 + 128); no
 #: training build exists for them (``integrations.trimul_h100`` serves them for inference only).
 INFER_WIDTHS = (320, 448)
 #: The wave-balanced K3 schedule (h100_b200style_balance) for the inference calls whose last wave of token tiles is mostly idle
-BALANCE_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
+BALANCE_K3 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_BALANCE", "1") != "0"
 #: D256 one-direction inference at L192 (len64): the ring-schedule K1 on the wave-balanced schedule (h100_b200style_balance.patch_ring: 288 tiles
 #: on 132 SMs ran as 3 waves of one tile, 2.18 of work); planes bit-identical to the unbalanced ring K1. 320 / 448 / 704 measured no gain or slower.
-ODD64_BALANCE = os.environ.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
+ODD64_BALANCE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE", "1") != "0"
 ODD64_BAL_N: dict = {256: (192,)}
 #: D256 one-direction inference: the lengths whose ring K1 claims its tiles dynamically (h100_b200style_balance.patch_ring_dyn)
-DYN_K1 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
+DYN_K1 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_DYNAMIC", "1") != "0"
 DYN_K1_N: dict = {256: (320,)}
 #: One-direction incoming inference, one sample: pair width -> the lengths whose K1 reads the pair transposed (``front(transposed=True,
 #: stats_t=True)``: planes in the K-major, outgoing form, LN statistics at the swapped token) so the contraction runs the NT form, which
 #: cuBLAS runs 5 % faster than the TN form there (D128 L832: 673 -> measured in docs/h100/trimul.md). Planes are exact transposes: t, y bit-identical.
 INCOMING_TRANSPOSED: dict = {128: (832,)}
-INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if os.environ.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
+INCOMING_TRANSPOSED_ON = INCOMING_TRANSPOSED if _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_INCOMING_TRANSPOSED", "1") != "0" else {}
 #: ... and the lengths whose self-paced K1 / K3 run in that form (measured on the module: the NT contraction saves more than the
 #: transposed read of the pair costs; at the other lengths the two forms tie or the transposed read loses: docs/h100/trimul.md)
 INCOMING_TRANSPOSED_SELF: dict = {128: (320, 1152, 1216, 1408, 1472)} if INCOMING_TRANSPOSED_ON else {}
 
 #: ... and for the training forward's TMA-saving K3 (k3d384_tmasave.cu at D320 / D384 / D448, k3tmasave.cu at D512; one column block at D256 cannot split)
-BALANCE_K3_SAVE = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
+BALANCE_K3_SAVE = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE", "1") != "0"
 BALANCE_SAVE_WIDTHS = (320, 384, 448, 512)
 #: The wave-balanced backward front k1wb (the plain header; D320 / D448, whose backward K1 has no variants of its own)
-BALANCE_BWD = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
+BALANCE_BWD = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_BWD_BALANCE", "1") != "0"
+#: The frozen unpadded D256 backward K1 (k1wb_d256_dplpipe_unpad) with the wave-balanced schedule where its last wave is partial (bit-identical outputs)
+K1WB_BAL = _sw.ENV.get("FJ_TM_K1WB_BAL", "1") != "0"
+#: ... and with the live keys past the last full 64-key block packed into remainder tiles (R mod 64 in 4 / 8 / 16 / 32; h100_b200style_k1wb_rem; dcat bit-identical)
+K1WB_REM = _sw.ENV.get("FJ_TM_K1WB_REM", "1") != "0"
+#: The frozen unpadded D256 training forward K1 (ring schedule): wave-balanced (K1F_BAL_RING) or dynamically claimed tiles (K1F_DYN); bit-identical planes
+K1F_BAL_RING = _sw.ENV.get("FJ_TM_K1F_BAL", "1") != "0"
+K1F_DYN = _sw.ENV.get("FJ_TM_K1F_DYN", "0") != "0"
 BAL_BWD_WIDTHS = (320, 448)
 #: One-direction (pair width, hidden width) pairs with hidden != pair that the port serves (K1 / K3 are templated on both:
 #: K1Cfg<CZ, CH>, k3.cu WIDTH / HIDDEN; the contraction and the backward GEMMs run on the hidden planes). RFD4-Proteina's release
 #: flow model: pair 384, tri_mult_c 256.
 HIDDEN_NE_WIDTH = ((384, 256),)
+#: Bidirectional (D, h = 2D) pairs run on the hidden != pair kernels: no unit dropout scale in training (K3 and the gate backward skip the
+#: per-element ds loads), the unified-ring K1, the dplane-pipelined backward K1 (K1WB_DPLPIPE), the row backward (BWD_ROWS) and, under the caller's
+#: skip_masked_rows contract, masked-row skipping (the update of a masked pair row is zero in both directions) with the software-pipelined
+#: K3 (static.PIPELINED). RFD4-Proteina-psk (pair 384, one bidirectional TriMul, hidden 384 per direction), B4 N256 training fwd + bwd
+#: kernels: 8.64 -> 7.36 ms at 24 % masked rows, 8.17 -> ~6.9 ms at 45 %; same accuracy against fp64 as before.
+BIDIR_TUNED = ((384, 768),)
 #: Hidden != pair forward K1 through ``h100_b200style_k1_uring`` (False: the direct K1, ``h100_b200style_direct``)
 K1_URING = True
 #: The self-paced K1 / K3 of the D128 one-direction any-L inference (``h100_b200style_self``); bit-identical to the direct K1 / static K3
@@ -79,9 +93,100 @@ SKIP = 4
 #: (direction | REGEN); the saved slots of P / G hold the folded weights (wpf, wgf) instead. False: keep P / G (the previous path).
 REGEN_PG = True
 REGEN = 8
+#: Row-padded training on the UNPADDED pair (``h100_b200style_unpad``): x [1, L, L, D], the token mask over the Lp padded keys; rides on the
+#: direction argument of the training ops (direction | UNPAD)
+UNPAD = 16
+#: Tail-packed row-padded inference (h100_b200style_tailpack) for a caller that opts in (the RFD4 adapter: skip_masked_rows): rides on the direction argument
+#: (direction | TAIL) of the inference ops; the switches FJE_TRIMUL_TAILPACK / _K1 still override it ("0" = opt out, "1" / "2" explicit)
+TAIL = 32
+#: What the TAIL bit selects when the switches are unset: K3 wave-balanced packed items (2) and the packed K1 (1); bit-identical to the unpacked route
+TAIL_DEFAULT = ("2", "1")
 #: The fused gate backward (h100_b200style_k3gate): under the masked-row skip contract the training path keeps no P / G (as REGEN_PG) and
 #: the backward runs K3 with the gate backward in its epilogue instead of regenerating P / G for gate_bwd
 GATE_FUSED = True
+#: The row-padded unpadded training form (ef2inv trunk) runs without the unit dropout scale: K3 and the gate backward skip their per-element ds loads (same products)
+UNPAD_NODS = _sw.ENV.get("FJ_TM_UNPAD_NODS", "1") != "0"
+#: Frozen-weight caches of the unpadded row-padded training form (no parameter requires grad: a design run): the bf16 casts, the LN_out / LN_in
+#: fold, and the packed [w1; wg] operand of the backward are made once per parameter version (``_capture.param_forms``) instead of per call;
+#: the pair-mask planes of an unmasked call are built once per (L, Lp); the contraction's pad strips are not zeroed (the pad tokens are dead:
+#: every kernel but the contraction is token-wise, the contraction reads the real [R, R] block, and no weight gradient sums over tokens).
+#: False: per call, zero strips (the previous behaviour).
+FROZEN_FORMS = _sw.ENV.get("FJ_TM_FROZEN_FORMS", "1") != "0"
+#: The row-padded form runs R = L rounded up to a multiple of 8 pair rows (was: even): the contraction GEMMs on a block whose extent is a multiple of 8
+#: take the Hopper kernels (R = 196: cutlass_80 align-2, 53 us each, against ~30 us at 200); the extra rows are masked pad rows (zero planes), as the odd
+#: row always was. False: even.
+ROWS8 = _sw.ENV.get("FJ_TM_ROWS8", "1") != "0"
+
+
+def unpad_rows(length):
+    """The pair rows R of the row-padded planes of a ``length``-token pair."""
+    return -(-length // 8) * 8 if ROWS8 else length + length % 2
+
+
+#: set by the training op around its forward / backward kernels while the frozen-form caches apply (one op at a time)
+_FROZEN = [False]
+#: With the frozen forms and no weight gradient: gate / LN_in / LN_out backward skip the dead pad tokens (key >= R: outside the contraction block)
+PAD_SKIP = _sw.ENV.get("FJ_TM_PAD_SKIP", "1") != "0"
+#: Frozen skip backward (design): the dt GEMM without the cuBLAS workspace (no memset node) and one memset for s1 / s2 instead of two fills; bit-identical. FJ_TM_FROZEN_GLUE=0 disables.
+FROZEN_GLUE = _sw.ENV.get("FJ_TM_FROZEN_GLUE", "1") != "0"
+#: Same route: the dxn GEMM runs per pair row over the R live key tokens (a strided batch of R GEMMs [R, 1280] x [1280, 256]) instead of the padded Lp tokens
+DXN_LIVE = _sw.ENV.get("FJ_TM_DXN_LIVE", "1") != "0"
+DXNLN = _sw.ENV.get("FJ_TM_DXNLN", "0") == "1"   # the dxn GEMM + LN_in backward kernel (h100_b200style_unpad_dxnln); read at import
+#: Same route: the backward K1 reads and writes only the live keys (dplane loads, dcat stores through key-clipped 3-D maps; no xn emission)
+CLIP = _sw.ENV.get("FJ_TM_CLIP", "1") != "0"
+#: The backward's [R, Lp] pair-mask plane of one token-mask tensor is built once per capture on the frozen unpadded route (False: per call).
+SHARED_PM = _sw.ENV.get("FJ_TM_SHARED_KEEP", "1") != "0"
+_KEEP = {}   # (device, L, Lp) -> keep mask of an unmasked row-padded call; _PM: (keep.data_ptr(), R) -> its [R, Lp] bf16 pair mask
+_PM = {}
+
+
+def keep_mask(device, length, lp):
+    """The token mask of an unmasked row-padded call (True on the first ``length`` keys), shared across calls (the pointer keys ``_PM``)."""
+    key = (device, length, lp)
+    keep = _KEEP.get(key)
+    if keep is None:
+        keep = torch.zeros(1, lp, dtype=torch.bool, device=device)
+        keep[:, :length] = True
+        if not torch.cuda.is_current_stream_capturing():   # a capture's private pool may be freed under the cache
+            _KEEP[key] = keep
+    return keep
+
+
+def _frozen_wcat(wl, wlg, wr, wrg, wg):
+    """[[4 h + d], d] the K1 weight stream (``pack_into_cuda``'s order) then wg, once per parameter version (frozen weights)."""
+    from foldjet_engine.kernels import _capture
+
+    def build():
+        w1 = wl.new_empty((4 * wl.shape[0], wl.shape[1]))
+        pack_into_cuda(w1, wl, wlg, wr, wrg)
+        return torch.cat((w1, wg))
+
+    return _capture.param_forms(("trimul_unpad_wcat",), (wl, wlg, wr, wrg, wg), build)
+
+
+def _frozen_wcat_t(wl, wlg, wr, wrg, wg, wcat):
+    """``_frozen_wcat`` transposed to [d, 4 h + d] (K-major B operand of the fused dxn kernel), once per parameter version."""
+    from foldjet_engine.kernels import _capture
+
+    return _capture.param_forms(("trimul_unpad_wcat_t",), (wl, wlg, wr, wrg, wg), lambda: wcat.t().contiguous())
+
+
+def _pair_mask(tok, brows, shared=False):
+    """[R, Lp] bf16 pair mask of the token mask (rows = its first R); cached for the shared unmasked masks. ``shared`` (the frozen unpadded
+    route): built once per capture for one token-mask tensor (``shared_form``: storage / version), not by every block's backward."""
+    if shared and SHARED_PM:
+        from foldjet_engine.kernels._capture import shared_form
+
+        return shared_form(("trimul_pm", brows), (tok,), lambda: (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous())
+    ptr = tok.data_ptr()
+    if any(k.data_ptr() == ptr for k in _KEEP.values()):
+        pm = _PM.get((ptr, brows))
+        if pm is None:
+            pm = (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
+            if not torch.cuda.is_current_stream_capturing():
+                _PM[(ptr, brows)] = pm
+        return pm
+    return (tok[:brows, None] & tok[None, :]).to(torch.bfloat16).contiguous()
 
 
 def regen_pg(x, tri, wpf, wgf, vec, xs, plan, n):
@@ -232,11 +337,11 @@ def _output_config(d):
 K1_DIRECT_256 = (2, 64, 12, 1, 1, 6, 128)
 #: Native 64-token K1 tile at D256 (measurement route): one consumer warpgroup per CTA, two CTAs per SM, n64 weight blocks
 K1_NATIVE64_256 = (1, 64, 8, 1, 2)
-NATIVE64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
+NATIVE64 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K1_NATIVE64", "0") != "0"
 #: The any-L inference K3 as a 64-token tile with one consumer warpgroup (measurement route; h100_b200style_static.patch_t64)
-K3_T64 = os.environ.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
+K3_T64 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_K3_T64", "0") != "0"
 #: Bidirectional contraction through ``_h100_bmm.bmm`` (no cuBLAS workspace); measurement switch
-WSFREE_BIDIR = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
+WSFREE_BIDIR = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS", "0") != "0"
 #: The direct K1 tile at the inference-only widths, (pair, hidden) -> cfg (``K1_DIRECT_256``'s fields); hidden d / 2 = the
 #: ``SPLIT_PLANES_BYTES`` halves. Measured on H100 (docs/h100/trimul.md "Mol-1 widths").
 K1_DIRECT_INFER = {
@@ -278,20 +383,20 @@ K3_EXTRA: dict = {64: K3_PIPE, 128: K3_PIPE}
 
 #: (pair, hidden) whose backward K1 keeps a dedicated dplane tile (h100_b200style_dpl_pipeline, as the D256 front): the next dplane
 #: TMA load overlaps the epilogue
-K1WB_DPLPIPE = {(384, 256)}
+K1WB_DPLPIPE = {(384, 256), (384, 768)}
 #: (pair, hidden) whose gate / LN_in backward run the warp-per-row kernels of h100_b200style_bwd_rows
-BWD_ROWS = {(384, 256)}
+BWD_ROWS = {(384, 256), (384, 768)}
 #: (pair, hidden) whose dt GEMM runs with the LN_out backward in its epilogue (h100_b200style_dtl)
 BWD_DTL = {(384, 256)}
 
 
 @T.device_cache
-def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
+def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False, clip=False, rem=False):
     a, b, slots, sk, mb = cfg[:5]
     schedule = cfg[5] if len(cfg) > 5 else 1
     name = "mw_b200style_k1wb" if backward else "mw_b200style_k1"
     headers = _headers(backward)
-    if bal:   # the wave-balanced backward front (h100_b200style_balance.headers(backward=True)): the plain k1wb of the widths without its own variants
+    if bal and d != 256:   # the wave-balanced backward front (h100_b200style_balance.headers(backward=True)): the plain k1wb of the widths without its own variants
         assert backward and d in BAL_BWD_WIDTHS and not pipe and not skip
         from .h100_b200style_balance import headers as bal_headers
 
@@ -324,12 +429,27 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
         from .h100_b200style_emitxn_tma import headers as emit256_headers
 
         headers = emit256_headers(headers)
+        if clip:   # frozen unpadded: the dead pad tokens neither loaded nor stored, no xn (h100_b200style_unpad_clip)
+            from .h100_b200style_unpad_clip import headers as clip_headers
+
+            name += "_unpad"
+            headers = clip_headers(headers)
+        if bal:   # wave-balanced schedule over the clipped front (h100_b200style_k1wb_bal)
+            from .h100_b200style_k1wb_bal import headers as bal256_headers
+
+            name += "_bal"
+            headers = bal256_headers(headers)
+            if rem:   # packed remainder tiles (h100_b200style_k1wb_rem)
+                from .h100_b200style_k1wb_rem import headers as rem_headers
+
+                name += "_rem"
+                headers = rem_headers(headers)
     body = (
         f'#include "tmn_kernels.cuh"\n'
         f"using C=tmn::K1Cfg<{d},{h},false,{a},{b},{slots},{sk},{schedule}>;\n"
         'extern "C" __global__ __launch_bounds__(C::NTHR,C::MINB) '
         f"void {name}(__grid_constant__ const tmn::K1Params p){{"
-        f"tmn::sm90::k1_body<C,true,1,{str(not backward).lower()},{str(backward and d in (256, 384)).lower()},1>(p);}}"
+        f"tmn::sm90::k1_body<C,true,1,{str(not backward).lower()},{str(backward and d in (256, 384) and not clip).lower()},1>(p);}}"
     )
     flags = [
         "-std=c++17",
@@ -345,6 +465,8 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
         "-DTMN_WSKIP=1",
         f"-DTMN_K1_BULK_STORE={int(not backward)}",
     ]
+    if clip and _sw.ENV.get("FJ_TM_K1WB_OFF"):
+        flags.append("-DTMN_K1_START_OFFSET=" + _sw.ENV["FJ_TM_K1WB_OFF"])
     if skip:
         assert backward and d == 384
         flags.append("-DTMN_K1_SKIP=2")
@@ -356,7 +478,7 @@ def _front_kernel(d, h, backward, cfg, pipe=False, skip=False, bal=False):
     return kernel, smem
 
 
-def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None):
+def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized=False, plan=None, pad_geom=None, clip=False):
     if x.shape[-1] == 512:
         if dcat is not None and not normalized:
             from .h100_b200style_ss import front
@@ -366,29 +488,47 @@ def _front(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, normalized
             from .h100_b200style_ss_regtune import front
 
         return front(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn)
-    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan)
+    return _front_rs(x, w1, mask, gi, bi, ab, xs, dpl, dcat, xn, plan, pad_geom, clip)
 
 
-def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None):
+def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=None, pad_geom=None, clip=False):
     # Batched samples (x [B, n, n, d], B > 1): K1 takes the samples stacked along the slow token axis (K1Params.rows = B n; planes
     # [2 h, B n, n], the pair mask [B n, n]); the token-major saves (xs, xn, dpl, dcat) are [B n n, .] b-major.
-    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1], ab.shape[0] // 2
+    rows, n, d, h = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1], ab.shape[0] // 2
+    xdims, xstr = [d, n, rows], [d * 2, n * d * 2]
+    if pad_geom is not None:   # x is the unpadded pair [1, L, L, d]; the geometry is the row-padded one (R rows of Lp tokens)
+        xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+        rows, n = pad_geom
     m = rows * n
     if d in (256, 384) and dcat is not None and xn is None:
         raise ValueError("D256/D384 backward K1 requires its normalized-input output")
     cfg = _config(d, dcat is not None)
+    if pad_geom is not None and dcat is not None and _sw.ENV.get("FJ_TM_K1WB_CFG"):
+        cfg = tuple(int(v) for v in _sw.ENV["FJ_TM_K1WB_CFG"].split("x"))
     a, b, _, _, mb = cfg[:5]
     bwd = dcat is not None
     tj = n // b
     tiles = (rows // a) * tj
     bal_s, bal_full = (0, 0)
+    rem = None
+    if bwd and clip and d == 256 and K1WB_REM and plan is None and (d, h) in K1WB_DPLPIPE | {(256, 256)}:   # frozen unpadded: pack the live keys past the last full key block
+        nf, rk = divmod(rows, 64)
+        if nf >= 1 and rk in (4, 8, 16, 32) and rows % a == 0:
+            rpu = 64 // rk
+            main = (rows // a) * nf
+            tj, tiles = nf, main + (-(-rows // rpu) + 1) // 2
+            rem = (main, nf * 64, rk, rpu, rk.bit_length() - 1)
     if bwd and BALANCE_BWD and d in BAL_BWD_WIDTHS and plan is None and (d, h) not in K1WB_DPLPIPE:
         from . import h100_b200style_balance as _B
 
         bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
-    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s))
+    elif bwd and clip and d == 256 and K1WB_BAL and plan is None:   # frozen unpadded D256: whole waves, then the tail tiles split over the weight blocks
+        from . import h100_b200style_balance as _B
+
+        bal_s, bal_full = _B.plan(tiles, mb * num_sms(x.device.index), 2 * h // 64)
+    kernel, smem = _front_kernel(d, h, bwd, cfg, bwd and (d, h) in K1WB_DPLPIPE, plan is not None, bal=bool(bal_s) or rem is not None, clip=clip, rem=rem is not None)
     fields = [
-        I._map(x, [64, b, a], [d, n, rows], [d * 2, n * d * 2]),
+        I._map(x, [64, b, a], xdims, xstr),
         I._map(w1, [64, 64], [d, 4 * h], [d * 2]),
         I._map(ab, [64, 1, 32], [n, rows, 2 * h], [n * 2, m * 2]),
         mask,
@@ -411,16 +551,26 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         0,
     ]
     if dcat is not None:
-        fields.insert(3, I._map(dcat, [64, 64], [dcat.shape[1], m], [dcat.shape[1] * 2]))
-        fields.insert(4, I._map(dpl, [64, 32], [m, 2 * h], [m * 2]))
+        if clip:   # 3-D maps (col | key | row) over the R live keys: the dead keys are zero-filled on load, dropped on store
+            fields.insert(3, I._map(dcat, [64, 64, 1], [dcat.shape[1], rows, rows], [dcat.shape[1] * 2, n * dcat.shape[1] * 2]))
+            fields.insert(4, I._map(dpl, [64, 1, 32], [rows, rows, 2 * h], [n * 2, m * 2]))
+        else:
+            fields.insert(3, I._map(dcat, [64, 64], [dcat.shape[1], m], [dcat.shape[1] * 2]))
+            fields.insert(4, I._map(dpl, [64, 32], [m, 2 * h], [m * 2]))
         if d in (256, 384):
             fields.insert(5, I._map(xn, [64, 64], [d, m], [d * 2]))
         fields += [dpl, dcat, dcat.shape[1]]
     fields.append(0 if rows == n else rows)  # K1Params.rows (batched samples; 0 = one sample)
     if plan is not None:  # K1Params stats_t + skip fields (TMN_K1_SKIP builds): stats_t, plan, z1, dcat, xn, ldcat
         fields += [0, plan, None, dcat, xn, dcat.shape[1]]
-    if bal_s:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
+    if bal_s or rem is not None:   # K1Params.stats_t, bal_s, bal_full (h100_b200style_balance)
         fields += [0, bal_s, bal_full]
+    if rem is not None:   # K1Params.rem_* (h100_b200style_k1wb_rem): first remainder tile, first remainder key, keys, rows per unit, log2 keys; pad; the unit maps
+        rt0, rj0, rk, rpu, rsh = rem
+        fields += [rt0, rj0, rk, rpu, rsh, 0, 0, 0]
+        fields.append(I._map(x, [64, rk, rpu], xdims, xstr))
+        fields.append(T._launch_module().tensor_map(dpl, [rk, rpu, 32], dims=[rows, rows, 2 * h], strides_bytes=[n * 2, m * 2], swizzle="none", l2="128B"))
+        fields.append(I._map(dcat, [64, rk, rpu], [dcat.shape[1], rows, rows], [dcat.shape[1] * 2, n * dcat.shape[1] * 2]))
     kernel.launch(
         (mb * num_sms(x.device.index) if bal_s else min(tiles, mb * num_sms(x.device.index)), 1, 1),
         (128 * (a * b // 64 + 1), 1, 1),
@@ -428,7 +578,7 @@ def _front_rs(x, w1, mask, gi, bi, ab, xs, dpl=None, dcat=None, xn=None, plan=No
         smem,
     )
 
-    return d in (256, 384) and dcat is not None and xn is not None
+    return d in (256, 384) and dcat is not None and xn is not None and not clip
 
 
 @T.device_cache
@@ -494,6 +644,15 @@ def _contract(ab, d, direction, out=None, table=None):
     return _contract_bf16(ab, d, direction, out, table)
 
 
+def _mm_nows(a, b):
+    """``torch.mm(a, b)`` through cublasGemmStridedBatchedEx without a cuBLAS workspace: the same nvjet product (stream-K scheduler variant), no workspace memset node before it."""
+    from ._h100_bmm_rect import _gemm
+
+    out = a.new_empty((a.shape[0], b.shape[1]))
+    _gemm(a.unsqueeze(0), b.unsqueeze(0), out.unsqueeze(0))
+    return out
+
+
 def _contract_bf16(ab, d, direction, out=None, table=None):
     from .b200_infer import _contract as contract, _fold
 
@@ -549,8 +708,10 @@ def _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow, np_, d
     return tri
 
 
-def _saved(x, direction, h=None):
-    rows, n, d = x.shape[0] * x.shape[1], x.shape[1], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
+def _saved(x, direction, h=None, geom=None):
+    rows, n, d = x.shape[0] * x.shape[1], x.shape[2], x.shape[-1]  # batched samples: planes [c, B n, n], token saves [B n n, .]
+    if geom is not None:   # UNPAD: the saves keep the row-padded geometry (R rows of Lp tokens)
+        rows, n = geom
     m = rows * n
     h = d * (2 if direction == 0 else 1) if h is None else h  # h: wp.shape[1] (both directions' hidden at direction 0)
     return [
@@ -569,7 +730,7 @@ def _forward_fake(leaves, mask, ds, direction):
     """[y, *saved activations]: y like x, the saves as ``_saved`` lays them out."""
     x = leaves[0]
     plan = ([x.new_empty((2 + 3 * x.shape[0] * x.shape[1] // 2,), dtype=torch.int32)] if direction & SKIP else [])   # the skip plan
-    saved = _saved(x, direction & ~(SKIP | REGEN), leaves[6].shape[1])
+    saved = _saved(x, direction & ~(SKIP | REGEN | UNPAD), leaves[6].shape[1], (unpad_rows(x.shape[1]), mask.numel()) if direction & UNPAD else None)
     if direction & REGEN:   # the P / G slots hold the folded weights
         saved[6:8] = [torch.empty_like(leaves[6]), torch.empty_like(leaves[5])]
     return [torch.empty_like(x), *saved, *plan]
@@ -615,7 +776,7 @@ def _folded(wp, go, bo, wg, gi, bi, also=()):
     return _capture.param_forms(("trimul_port_fold", wp.shape[0], wp.shape[1]), (wp, go, bo, wg, gi, bi, *also), build)
 
 
-def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, self_paced=True):
+def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, self_paced=True, tail=False):
     """The any-L inference K3 of one sample (or B samples stacked b-major, L % 16 == 0): tri [h, (B) np, np] planes of the contraction, xs the
     LN_in (mean, rstd) per pair row [B n n, 2] (the port K1's, or the packaged K1's save-statistics variant), the LayerNorm affines folded
     into the projection / gate weights (fold launch, ``vec`` [4, d] fp32 receives up, vp, ug, vg). Returns y [B, n, n, d]."""
@@ -634,10 +795,36 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, 
         cfg = _inference_output_config(d)
         from .h100_b200style_static import output_kernel
 
-        kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()))
-        bn = cfg[0]
+        from .h100_b200style_tailpack import tail_geometry
+
+        mode = _sw.ENV.get("FJE_TRIMUL_TAILPACK", TAIL_DEFAULT[0] if tail else "0")   # "1": tail-packed work items; "2": and the wave-balanced schedule (full waves, then the last tiles cut into column-block runs)
+        tg = tail_geometry(n) if (bsz == 1 or n % 16 == 0) and mode in ("1", "2") and d == 384 else None
+        pipe3 = _sw.ENV.get("FJE_TRIMUL_ANYL_K3", "0") != "0" and bsz == 1 and d == 384 and h == 256
+        bn = 192 if pipe3 else cfg[0]   # k3pipe: static.PIPELINED[(384, 256)] = (192, 4)
         cj = -(-n // 64)
         tiles = -(-(rows * cj) // 2)
+        bal3 = (0, 0)
+        if tg is not None:
+            from .h100_b200style_tailpack import counts
+
+            tf, _, tiles = counts(rows, n)
+            if mode == "2":
+                from . import h100_b200style_balance as _B
+
+                bal3 = _B.plan(tiles, num_sms(x.device.index), -(-d // bn))
+        elif pipe3 and mode == "2":
+            from . import h100_b200style_balance as _B
+
+            bal3 = _B.plan(tiles, num_sms(x.device.index), -(-d // 192))
+        if pipe3:
+            from .h100_b200style_k3pipe_rowpad import kernel as _pipe_kernel
+            from .h100_b200style_static import PIPELINED as _PIPE
+
+            cfg = _PIPE[(d, h)]
+            bn = cfg[0]
+            kernel, smem = _pipe_kernel(d, h, cfg, tail=tg is not None, bal=bool(bal3[0]), tg=tg[1] if tg is not None else 0)
+        else:
+            kernel, smem = output_kernel(d, h, cfg, rowpad=True, xbuf=K3_XBUF.get(d, 1), extra=K3_EXTRA.get(d, ()), tail=tg is not None, bal=bool(bal3[0]))
         fields = [
             I._map(tri, [64, 1, 64], [npad, prow, h], [npad * 2, prow * npad * 2]),
             I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
@@ -645,6 +832,18 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, 
             I._map(wgf, [64, bn], [d, d], [d * 2]),
             I._map(x, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
             I._map(y, [64, 64, 1], [d, n, rows], [d * 2, n * d * 2]),
+            *(
+                [
+                    T._launch_module().tensor_map(
+                        tri, [tg[0], 64, tg[1]], dims=[npad, h, prow], strides_bytes=[prow * npad * 2, npad * 2], swizzle="%dB" % (2 * tg[0]), l2="128B"
+                    ),  # [tw tokens][64 channels][G rows]: the MN-major operand of the packed tail (swizzle 2 tw bytes)
+                    I._map(x, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                    I._map(x, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                    I._map(y, [64, tg[0], tg[1]], [d, n, rows], [d * 2, n * d * 2]),
+                ]
+                if tg is not None
+                else []
+            ),
             vec,
             xs,
             rows,
@@ -655,14 +854,16 @@ def rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out=None, folds=None, 
             None,
             None,
             n,
+            *(bal3 if bal3[0] else ()),   # Params.bal_s / bal_full (h100_b200style_balance), after L
             npad,
             cj,
+            *([tf, tg[1]] if tg is not None else []),
         ]
-        kernel.launch((min(tiles, num_sms(x.device.index)), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
+        kernel.launch(((num_sms(x.device.index) if bal3[0] else min(tiles, num_sms(x.device.index))), 1, 1), (384, 1, 1), [T._launch_module().Struct(fields)], smem)
         return y
 
 
-def _run_rowpad(leaves, mask, direction, out=None, tri_only=False):
+def _run_rowpad(leaves, mask, direction, out=None, tri_only=False, tail=False):
     """Any L: K1 writes planes padded to the next multiple of 16 (zero pad rows / columns, as the packaged K1; B samples need no pad
     and stack b-major), the contraction runs on the planes, K3 walks 64-token chunks of one pair row (k3.cu ROWPAD) and reads /
     writes x / y through 3-D maps that clip the ragged row end. Same arithmetic per token as the token-flat path (pad terms are
@@ -696,36 +897,56 @@ def _run_rowpad(leaves, mask, direction, out=None, tri_only=False):
             tri = _front_contract_halves(front, x, weights, token, gi, bi, xs, h, prow_, npad, direction)
         else:
             ab = x.new_empty((2 * h, prow_, npad))
+            from .h100_b200style_tailpack import tail_geometry
+
+            # (the tail-packed and unified-ring K1 are the pair-384 route's: they do not meet the self-paced d == h == 128 one)
+            tail_k1 = bsz == 1 and d == 384 and not tr_in and tail_geometry(n) is not None and _sw.ENV.get("FJE_TRIMUL_TAILPACK_K1", TAIL_DEFAULT[1] if tail else "0") == "1"
+            anyl_k1 = _sw.ENV.get("FJE_TRIMUL_ANYL_K1", "0") if (bsz == 1 and d == 384 and h == 256 and not tr_in) else "0"
             if SELF_K1 and self_paced:
                 from .h100_b200style_self import front as self_front
 
                 self_front(x, weights, token, gi, bi, ab, xs, transposed=tr_self)
+            elif anyl_k1 != "0":   # the unified-ring (uring) K1 of the 128-multiple route on the padded-plane any-L geometry
+                from .h100_b200style_k1_uring import front as _uring_front
+
+                _uring_front(x, weights, token, gi, bi, ab, xs)
             else:
-                front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}))
+                front(x, weights, token, gi, bi, ab, xs, **({"transposed": True, "stats_t": True} if tr_in else {}), **({"tail": True} if tail_k1 else {}))
             # D64 / D128 (hidden = D, integrations.trimul_h100.ROWPAD_FROM on): the measured single-direction table
             tri = _contract(ab, _per_direction(h, direction), 1 if tr_in else direction, table=LT_UNI if d in (64, 128) and h in (64, 128) else None)  # [h, (B,) np, np]
             del ab  # the planes are dead once contracted: freed before y, so the peak is x + planes + tri, not + y (FoldJet 5I28 OpenDDE)
         if tri_only:
             return [tri]
-        return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out, folds, self_paced=self_paced)]
+        return [rowpad_k3(x, tri, xs, vec, wp, wg, go, bo, gi, bi, h, out, folds, self_paced=self_paced, tail=tail)]
 
 
 def _run_forward(leaves, mask, ds, direction, save, out=None):
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
-    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
+    tail = bool(direction & TAIL)
+    skip, regen, unpad, direction = bool(direction & SKIP), bool(direction & REGEN), bool(direction & UNPAD), direction & ~(SKIP | REGEN | UNPAD | TAIL)
     # the fused gate backward (h100_b200style_k3gate): t with the extra mean rows, K3OV_MUB
-    gatef = GATE_FUSED and save and regen and skip and K1_URING and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
+    gatef = GATE_FUSED and save and regen and skip and K1_URING and direction in (1, 2) and (x.shape[-1], leaves[6].shape[1]) in HIDDEN_NE_WIDTH
     tout = None
     if not save and ds is None and rowpad_serves(x, direction):
-        return _run_rowpad(leaves, mask, direction, out)
+        return _run_rowpad(leaves, mask, direction, out, tail=tail)
     # Batched samples (x [B, n, n, d], B > 1): tokens b-major (M = B n n). K1 stacks the samples along its slow token axis, the
     # contraction batches over channels x B, K3 is token-flat and reads the dropout-scale row s n + j of its sample.
-    bsz, n, d = x.shape[0], x.shape[1], x.shape[-1]
-    rows = bsz * n
+    # Row-padded planes (x [1, R, Lp, d], R < Lp, Lp a multiple of 128, training one direction): R pair rows of Lp tokens, so M = R Lp
+    # (``h100_b200style_rect``); the token mask and the dropout scale run over the Lp key tokens. A square x is the same code, R == Lp.
+    bsz, n, d = x.shape[0], x.shape[2], x.shape[-1]
+    rows = bsz * x.shape[1]
+    if unpad:   # x [1, L, L, d] unpadded: the kernels run on the row-padded geometry (R = L rounded up to even rows of Lp = mask.numel() tokens)
+        rows, n = unpad_rows(x.shape[1]), mask.numel()
     m = rows * n
+    rect = unpad or x.shape[1] != x.shape[2]
+    if rect and not (save and bsz == 1 and d == 256 and direction in (1, 2) and rows % 2 == 0 and n % 128 == 0 and rows <= n and not skip):
+        raise ValueError("row-padded TriMul planes: the one-sample D256 one-direction training forward with an even row count only")
     h = wp.shape[1]
     odd64 = ODD64_BALANCE and not save and bsz == 1 and d == h and n in ODD64_BAL_N.get(d, ())
     dyn_k1 = DYN_K1 and not save and bsz == 1 and h in (d, 2 * d) and n in DYN_K1_N.get(d, ())
+    fwd_bal = unpad and save and _FROZEN[0] and bsz == 1 and d == 256 and h == d   # the frozen unpadded training forward: its K1 has a partial last wave
+    odd64 = odd64 or (fwd_bal and K1F_BAL_RING)
+    dyn_k1 = dyn_k1 or (fwd_bal and K1F_DYN)
     dyn_ctr = None
     if dyn_k1:   # the claim counter of the K1 (zero: nothing claimed yet)
         dyn_ctr = torch.zeros(1, dtype=torch.int32, device=x.device)
@@ -751,11 +972,11 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         if (
             d in (256, 384, *INFER_WIDTHS)
             and mask.dtype == torch.bool
-            and mask.numel() == rows
+            and mask.numel() == bsz * n
             and mask.is_contiguous()
             and all(w.dtype == torch.bfloat16 and w.is_contiguous() for w in weights)
         ):
-            if K1_URING and (d, h) in HIDDEN_NE_WIDTH:
+            if K1_URING and ((d, h) in HIDDEN_NE_WIDTH or (direction == 0 and (d, h) in BIDIR_TUNED)):
                 from .h100_b200style_k1_uring import front  # the unified-ring schedule-0 K1 (bit-identical planes, ~12 % faster at D384 / h256)
 
                 ab = x.new_empty((2 * h, rows, n))
@@ -775,8 +996,14 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                     tri = _front_contract_halves(front, x, weights, mask, gi, bi, xs, h, rows, n, direction)
                 else:
                     ab = x.new_empty((2 * h, rows, n))
-                    front(x, weights, mask, gi, bi, ab, xs, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr)
-                    tri = _contract(ab, _per_direction(h, direction), direction)
+                    front(x, weights, mask, gi, bi, ab, xs, pad_geom=(rows, n) if unpad else None, balance_ring=odd64, dynamic=dyn_k1, dyn_ctr=dyn_ctr,
+                          clip_cols=rows if CLIP and unpad and _FROZEN[0] and rows < n else None)
+                    if rect:   # row-padded planes: the contraction on the real [R, R] blocks, the pad strip zero
+                        from ._h100_bmm_rect import contract as rect_contract
+
+                        tri = rect_contract(ab, h, direction, zero_pad=not (unpad and _FROZEN[0]))
+                    else:
+                        tri = _contract(ab, _per_direction(h, direction), direction)
         elif h == d and ds is None and _split_planes(h, rows, n, direction, save):
             # the generic K1 (D512: OpenDDE-v2) in two halves of the hidden channels, as the direct K1's ``_front_contract_halves``: the
             # planes are 2 h rows of [rows, n] bf16 (30 GiB at L3968, the structural-token refiner of FoldJet 5I28 OpenDDE-v2 n = 16, where
@@ -794,6 +1021,8 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 _contract(half, hc, direction, out=tri[c0 : c0 + hc])
                 del half, w1
         else:
+            if rect:
+                raise ValueError("row-padded TriMul planes need the direct K1 (bf16 weights, a bool token mask)")
             ab = x.new_empty((2 * h, rows, n))
             w1 = x.new_empty((4 * h, d))
             pack_into_cuda(w1, wl, wlg, wr, wrg)
@@ -804,19 +1033,24 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
         # + y): at D384 L3968 (FoldJet 5I28 OpenDDE n=16, the structural-token refiner) that is 45 GiB instead of 56 GiB
         planes = ab if save else None
         del ab
-        if not save and ds is None:
+        if (not save and ds is None) or (unpad and _FROZEN[0]):
             wpf, wgf, vec = _folded(wp, go, bo, wg, gi, bi)
         else:
             wpf, wgf = torch.empty_like(wp), torch.empty_like(wg)
             _aux().fold(wp, go, bo, wg, gi, bi, wpf, wgf, vec)
         y = T.take_output(x) if out is None else out  # out: a caller-owned [B, n, n, d] buffer (chunked batches)
         cfg = _output_config(d)
+        if unpad:   # row-padded training K3: BN 128 / 5 stages (BN 256 / 3: 81.4 -> 73.0 us at L208, 61.9 -> 55.1 at L160; same k order, bit-identical)
+            cfg = tuple(int(v) for v in _sw.ENV.get("FJ_TM_K3U_CFG", "128x5").split("x"))
         from . import h100_b200style_static as S
 
         bal3 = (0, 0)
         t64 = False
-        pipe = ds is None and (d, h) in S.PIPELINED  # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training
+        # hidden != pair: the software-pipelined K3 (k3pipe.cu), inference and training; a BIDIR_TUNED pair only when skipping masked rows
+        # (without skipping, k3d384_tmasave is faster there: 694 vs 1029 us at B4 N256)
+        pipe = ds is None and (d, h) in S.PIPELINED and (direction != 0 or plan is not None)
         assert plan is None or pipe
+        assert not unpad or (save and not pipe and d == 256)
         assert not regen or (pipe and save)
         if pipe:
             cfg = S.PIPELINED[(d, h)]
@@ -834,6 +1068,10 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
             if t64:
                 icfg = (icfg[0], 2 * icfg[1], *icfg[2:])
             kernel, smem = S.output_kernel(d, h, icfg, bal=bool(bal3[0]), t64=t64)
+        elif unpad:
+            from .h100_b200style_unpad import k3_save_kernel
+
+            kernel, smem = k3_save_kernel(d, h, cfg)
         else:
             if BALANCE_K3_SAVE and save and d in BALANCE_SAVE_WIDTHS and m % 128 == 0 and plan is None:
                 from . import h100_b200style_balance as _B
@@ -841,13 +1079,18 @@ def _run_forward(leaves, mask, ds, direction, save, out=None):
                 bal3 = _B.plan(m // 128, num_sms(x.device.index), -(-d // cfg[0]))
             kernel, smem = _output_kernel(d, h, cfg, save, bal=bool(bal3[0]))
         bn = cfg[0]
+        if unpad:   # x / y through 3-D maps [D][L j][L i]: TMA zero-fills the pad tokens on load and drops them on store
+            xdims, xstr = [d, x.shape[2], x.shape[1]], [d * 2, x.shape[2] * d * 2]
+            xa_map, xm_map, ym_map = I._map(x, [64, 128, 1], xdims, xstr), I._map(x, [64, 64, 1], xdims, xstr), I._map(y, [64, 64, 1], xdims, xstr)
+        else:
+            xa_map, xm_map, ym_map = I._map(x, [64, 64 if t64 else 128], [d, m], [d * 2]), I._map(x, [64, 64], [d, m], [d * 2]), I._map(y, [64, 64], [d, m], [d * 2])
         fields = [
             I._map(tri, [64, 64], [m, h], [m * 2]),
-            I._map(x, [64, 64 if t64 else 128], [d, m], [d * 2]),
+            xa_map,
             I._map(wpf, [64, bn], [h, d], [h * 2]),
             I._map(wgf, [64, bn], [d, d], [d * 2]),
-            I._map(x, [64, 64], [d, m], [d * 2]),
-            I._map(y, [64, 64], [d, m], [d * 2]),
+            xm_map,
+            ym_map,
             *(
                 [
                     I._map(pv, [64, 64], [d, m], [d * 2]),
@@ -932,15 +1175,20 @@ def inference_into(
     _run_forward(leaves, mask, ds, direction, False, out)
 
 
-def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask):
-    """[dx, one gradient per leaf after x]: fp32 where the master_mask bit is set, bf16 otherwise."""
+def _backward_fake(leaves, mask, ds, direction, saved, dy, master_mask, into, into_mask, add_mask, wgrad=True):
+    """[dx, one gradient per leaf after x]: fp32 where the master_mask bit is set, bf16 otherwise; an into_mask leaf: an empty
+    placeholder (its gradient went into its tensor of ``into``, added where add_mask has the bit); ``wgrad`` False: every one is empty."""
     return [
         torch.empty_like(leaves[0]),
-        *(torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16) for i, w in enumerate(leaves[1:])),
+        *(
+            leaves[0].new_empty(0, dtype=torch.float32) if into_mask & (1 << i) or not wgrad
+            else torch.empty_like(w, dtype=torch.float32 if master_mask & (1 << i) else torch.bfloat16)
+            for i, w in enumerate(leaves[1:])
+        ),
     ]
 
 
-@opaque(fake=_backward_fake, name="trimul_h100_schedule256_backward")
+@opaque(fake=_backward_fake, name="trimul_h100_schedule256_backward", mutates_args=("into",))
 def backward(
     leaves: list[torch.Tensor],
     mask: torch.Tensor,
@@ -949,16 +1197,27 @@ def backward(
     saved: list[torch.Tensor],
     dy: torch.Tensor,
     master_mask: int,
+    into: list[torch.Tensor],
+    into_mask: int,
+    add_mask: int,
+    wgrad: bool = True,
 ) -> list[torch.Tensor]:
-    """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``."""
+    """B200-style TriMul training backward on sm_90a: [dx, *leaf gradients]; see ``_backward_fake``. ``wgrad`` False (no parameter requires
+    grad: a design run descends the pair only): the two weight-gradient GEMMs (dW of the front, dW of the output projection), the xn they read
+    and the gradient glue do not run; every leaf gradient is an empty placeholder."""
     from .b200_train import _contract_bwd
     from . import h100_b200style_gemm as G
 
     x, wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = leaves
     ab, tri, xs, mu, rs, vec, pv, gv = saved[:8]
-    skip, regen, direction = bool(direction & SKIP), bool(direction & REGEN), direction & ~(SKIP | REGEN)
-    n, d, h = x.shape[1], x.shape[-1], wp.shape[1]
-    m, p = x.shape[0] * n * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
+    skip, regen, unpad, direction = bool(direction & SKIP), bool(direction & REGEN), bool(direction & UNPAD), direction & ~(SKIP | REGEN | UNPAD)
+    n, d, h = x.shape[2], x.shape[-1], wp.shape[1]
+    brows = x.shape[0] * x.shape[1]
+    if unpad:   # x / dy / dx are the unpadded [1, L, L, d]; the saved tensors are on the row-padded geometry (R rows of Lp tokens)
+        brows, n = unpad_rows(x.shape[1]), mask.numel()
+    rect = unpad or x.shape[1] != x.shape[2]   # row-padded planes [1, R, Lp, d] (``_run_forward``): tokens R Lp
+    skip_dead = unpad and _FROZEN[0] and PAD_SKIP and not wgrad   # frozen: the dead pad tokens (key >= R) are skipped by the row kernels
+    m, p = brows * n, 2 * h  # batched samples: B n n tokens, b-major; the weight-gradient GEMMs sum every sample
     with T.native_context(x.device):
         E = _aux()
         workspace = (
@@ -966,10 +1225,16 @@ def backward(
             if any(G._selection(d, h, n, role, m) is not None for role in ("dt", "dwp", "dw", "dxn"))
             else None
         )
-        dy2 = dy.contiguous().view(m, d)
+        dy2 = dy.contiguous().view(x.shape[1] * x.shape[2], d) if unpad else dy.contiguous().view(m, d)
         dpr = x.new_empty((m, d))
         dcat = x.new_empty((m, 2 * p + d))
-        s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
+        glue = skip_dead and FROZEN_GLUE   # frozen skip path: one memset for s1 / s2, the dt GEMM without the cuBLAS workspace memset
+        membwd = skip_dead and _sw.ENV.get("FJ_TM_MEMBWD", "1") != "0"   # h100_b200style_unpad_mlp (default on; FJ_TM_MEMBWD=0 restores the skip kernels): the frozen row kernels with more loads in flight (bit-identical, s1 / s2 written, not accumulated)
+        if glue:
+            s12 = (torch.empty if membwd else torch.zeros)((2, *mu.shape), dtype=mu.dtype, device=mu.device)
+            s1, s2 = s12[0], s12[1]
+        else:
+            s1, s2 = torch.empty_like(mu), torch.empty_like(mu)
         acc = x.new_empty((4 * d + 2 * h,), dtype=torch.float32)
         rows = (d, h) in BWD_ROWS
         assert rows or not skip
@@ -994,6 +1259,17 @@ def backward(
 
             RW.gate_bwd(E, dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, tok)
             del pv, gv
+        elif unpad:
+            from . import h100_b200style_unpad as UP
+
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1])
+            elif skip_dead:
+                UP.gate_bwd_skip(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, n, x.shape[1], zeroed=glue)
+            else:
+                UP.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n, x.shape[1], wgrad)
         else:
             E.gate_bwd(dy2, pv, gv, ds, vec, mu, rs, dpr, dcat[:, 2 * p :], s1, s2, acc[: 2 * d], n)
         dt = torch.empty_like(tri)
@@ -1006,6 +1282,16 @@ def backward(
             from .h100_b200style_mskip import SKIP_DTL
 
             DL.dt_lnout(E, wp, dpr, tri, mu, rs, s1, s2, go, dt, acc[4 * d :], *((plan, n) if SKIP_DTL else ()))
+        elif skip_dead:
+            from . import h100_b200style_unpad as UP
+
+            dor = _mm_nows(wp.t(), dpr.t()) if glue and G._selection(d, h, n, "dt", m) is None else G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt")
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.lnout_bwd(dor, tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
+            else:
+                UP.lnout_bwd_skip(dor, tri, mu, rs, s1, s2, go, dt, n, x.shape[1])
         else:
             (functools.partial(RW.lnout_bwd, E) if rows else E.lnout_bwd)(
                 G.mm(wp.t(), dpr.t(), workspace, d, h, n, "dt"),
@@ -1018,38 +1304,88 @@ def backward(
                 dt,
                 acc[4 * d :],
             )
-        mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+        if not wgrad:
+            mwp, mwp_ld = None, 0
+        elif fused and rows:   # grads_out reads the GEMM output as it is
+            mwp = KG.dwp_ext(dpr, tri, h, m)
+            mwp_ld = mwp.shape[1]
+        else:
+            mwp = KG.dwp_r1(dpr, tri, h, m, acc, d) if fused else G.mm(dpr.t(), tri.view(h, m).t(), workspace, d, h, n, "dwp", fp32=True)
+            mwp_ld = 0
         # glue (hidden != pair rows path): the dwp affine, the gradient unpacking and the dtype casts in grads_out; the K1 weight stream
         # and the dxn operand [w1; wg] packed together (no torch.cat)
-        dwp = None if rows else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
-        dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
-        wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else None
+        dwp = None if rows or not wgrad else go[None, :] * (mwp - acc[d : 2 * d, None]) + acc[:d, None] * bo[None, :]
+        if rect:
+            from ._h100_bmm_rect import contract_bwd as rect_contract_bwd
+
+            dpl = rect_contract_bwd(ab, dt, h, direction, zero_pad=not (unpad and _FROZEN[0]))
+        else:
+            dpl = _contract_bwd(ab, dt, _per_direction(h, direction), direction)
+        wcat = RW.pack_cat(wl, wlg, wr, wrg, wg) if rows else _frozen_wcat(wl, wlg, wr, wrg, wg) if unpad and _FROZEN[0] else None
         if wcat is not None:
             w1 = wcat[: 2 * p]
         else:
             w1 = x.new_empty((2 * p, d))
             pack_into_cuda(w1, wl, wlg, wr, wrg)
-        pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
+        if rect:   # [R, Lp] pair mask of the token mask over the Lp key tokens (rows are its first R)
+            tok = mask.view(-1).to(torch.bool)
+            pm = _pair_mask(tok, brows, shared=unpad and _FROZEN[0])
+        else:
+            pm = owned_bf16_mask(mask, n, x.device, x.shape[0])
         if d == 512:
             xn = saved[8]
             _front(xn.view_as(x), w1, pm, gi, bi, ab, xs, dpl, dcat, normalized=True)
             emitted = True
         else:
             xn = x.new_empty((m, d))
-            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan)
-        if not emitted:
+            clip = CLIP and unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n
+            emitted = _front(x, w1, pm, gi, bi, ab, xs, dpl, dcat, xn=xn, plan=plan, pad_geom=(brows, n) if unpad else None, clip=clip)
+        if not emitted and wgrad:  # xn is read by the dW GEMM only
+            assert not unpad
             E.ln_apply(x.view(m, d), xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, bi, xn)
-        dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True)
-        dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
+        dw = G.mm(dcat.t(), xn, workspace, d, h, n, "dw", fp32=True) if wgrad else None
+        dxnln = (
+            membwd and DXNLN and d == 256 and 2 * p + d == 1280 and unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n
+            and dcat.is_contiguous() and x.is_contiguous()
+        )   # h100_b200style_unpad_dxnln (FJ_TM_DXNLN, default off): the dxn GEMM with the LN_in backward in its epilogue
+        if dxnln:
+            from . import h100_b200style_unpad_dxnln as DXL
+
+            dx = T.take_input_grad(x)
+            DXL.dxn_lnin(dcat, _frozen_wcat_t(wl, wlg, wr, wrg, wg, wcat), x, dy2, xs, gi, dx, x.shape[1], n, brows)
+            return [dx, *(x.new_empty(0, dtype=torch.float32) for _ in leaves[1:])]
+        if unpad and _FROZEN[0] and PAD_SKIP and DXN_LIVE and not wgrad and wcat is not None and brows < n:
+            from ._h100_bmm_rect import _gemm as rect_gemm
+
+            dxn = x.new_empty((m, d))
+            rect_gemm(dcat.view(brows, n, -1)[:, :brows], wcat.expand(brows, -1, -1), dxn.view(brows, n, d)[:, :brows])
+        else:
+            dxn = G.mm(dcat, torch.cat((w1, wg)) if wcat is None else wcat, workspace, d, h, n, "dxn", m=m)
         dx = T.take_input_grad(x)
         if rows:
             RW.lnin_bwd(E, dxn, x.view(m, d), dy2, xs, gi, dx.view(m, d), acc[2 * d : 4 * d], tok, n)
+        elif unpad:
+            from . import h100_b200style_unpad as UP
+
+            if membwd:
+                from . import h100_b200style_unpad_mlp as MP
+
+                MP.lnin_bwd(dxn, x.view(-1, d), dy2, xs, gi, dx.view(-1, d), n, x.shape[1])
+            elif skip_dead:
+                xst = xs.t().contiguous()   # the mean row and the rstd row of the saved statistics in one copy kernel (was two)
+                UP.lnin_bwd_skip(dxn, x.view(-1, d), dy2, xst[0], xst[1], gi, dx.view(-1, d), n, x.shape[1])
+            else:
+                UP.lnin_bwd(
+                    dxn, x.view(-1, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(-1, d), acc[2 * d : 4 * d], n, x.shape[1], wgrad
+                )
         else:
             E.lnin_bwd(
                 dxn, x.view(m, d), dy2, xs[:, 0].contiguous(), xs[:, 1].contiguous(), gi, dx.view(m, d), acc[2 * d : 4 * d]
             )
+        if not wgrad:
+            return [dx, *(x.new_empty(0, dtype=torch.float32) for _ in leaves[1:])]
         if rows:
-            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d)]
+            return [dx, *RW.grads_out(dw, mwp, acc, go, bo, master_mask, h, d, into, into_mask, add_mask, mwp_ld)]
         packed = dw[: 2 * p].reshape(p // 32, 2, 32, d)
         dg = packed[:, 0].reshape(p, d)
         dv = packed[:, 1].reshape(p, d)
@@ -1065,16 +1401,16 @@ def backward(
             acc[4 * d : 4 * d + h],
             acc[4 * d + h :],
         ]
-        return [
-            dx,
-            *(
-                g.to(
-                    torch.float32 if master_mask & (1 << i) else torch.bfloat16,
-                    copy=True,
-                )
-                for i, g in enumerate(grads)
-            ),
-        ]
+        targets = iter(into)
+        out = [dx]
+        for i, g in enumerate(grads):
+            if into_mask & (1 << i):   # into its .grad (this glue path has no in-kernel form)
+                t = next(targets)
+                t.add_(g) if add_mask & (1 << i) else t.copy_(g)
+                out.append(x.new_empty(0, dtype=torch.float32))
+            else:
+                out.append(g.to(torch.float32 if master_mask & (1 << i) else torch.bfloat16, copy=True))
+        return out
 
 
 class _Training(torch.autograd.Function):
@@ -1082,20 +1418,40 @@ class _Training(torch.autograd.Function):
     def forward(ctx, direction, mask, ds, *leaves):
         ctx.direction = direction
         ctx.master_mask = sum(1 << i for i, w in enumerate(leaves[1:]) if w.dtype == torch.float32)
+        frozen = FROZEN_FORMS and bool(direction & UNPAD) and not any(w.requires_grad for w in leaves[1:])
+        if frozen:
+            from foldjet_engine.kernels import _capture
+
+            cast = _capture.param_forms(("trimul_unpad_cast",), leaves[1:7], lambda: cast_training_weights(leaves[1:7]))
+        else:
+            cast = cast_training_weights(leaves[1:7])
         kernel_leaves = [
             leaves[0],
-            *cast_training_weights(leaves[1:7]),
+            *cast,
             *leaves[7:],
         ]
-        y, *saved = forward(kernel_leaves, mask, ds, direction)
+        _FROZEN[0] = frozen
+        try:
+            y, *saved = forward(kernel_leaves, mask, ds, direction)
+        finally:
+            _FROZEN[0] = False
         ctx.save_for_backward(mask, ds, *kernel_leaves, *saved)
+        ctx.params = leaves[1:]
         return y
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
         vals = ctx.saved_tensors
-        grads = backward(
+        weights = ctx.params
+        ctx.params = None
+        from . import h100_single  # its FROZEN_BWD (``FJE_TRIMUL_FROZEN_BWD``) is the one switch of every TriMul frozen-weights backward
+
+        frozen = h100_single.FROZEN_BWD and not any(ctx.needs_input_grad[4:])  # a design run: only the pair descends, no weight gradient is made
+        into, into_mask, add_mask = ([], 0, 0) if frozen else grad_slots(weights, ctx.master_mask)
+        _FROZEN[0] = FROZEN_FORMS and frozen and bool(ctx.direction & UNPAD)
+        try:
+          grads = backward(
             list(vals[2:13]),
             vals[0],
             vals[1],
@@ -1103,13 +1459,22 @@ class _Training(torch.autograd.Function):
             list(vals[13:]),
             dy,
             ctx.master_mask,
-        )
+            into,
+            into_mask,
+            add_mask,
+            not frozen,
+          )
+        finally:
+            _FROZEN[0] = False
+        if frozen:
+            return (None, None, None, grads[0], *([None] * 10))
+        # the leaf gradients: written / added into the parameters' .grad by the gradient kernel where they take it (_grad_into)
         return (
             None,
             None,
             None,
             grads[0],
-            *grads[1:],
+            *(None if into_mask & (1 << i) else g for i, g in enumerate(grads[1:])),
         )
 
 
@@ -1130,12 +1495,23 @@ def contraction(leaves, mask, direction):
     return _run_rowpad(leaves, mask, direction, tri_only=True)[0]
 
 
-def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
+def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False, unpad=False):
     """Explicit H=D Hopper candidate; direction 0=bidi, 1=outgoing, 2=incoming. x [B, n, n, d]: B > 1 runs the samples in the same
     launches (tokens b-major; mask a token mask [B n] / pair mask [B n n] or empty, ds [B n, d]). skip_masked_rows: exact masked-row tile
-    skipping (``h100_b200style_mskip``; the CALLER guarantees ln_out bias == 0 and not trained), used where its contract holds."""
+    skipping (``h100_b200style_mskip``; the CALLER guarantees ln_out bias == 0 and not trained), used where its contract holds.
+    unpad: the row-padded training form on the UNPADDED pair x [1, L, L, 256] (``h100_b200style_unpad``): mask a bool token mask over the Lp
+    padded keys (Lp = the next multiple of 128, R = L rounded up to even rows, R <= Lp); y and dx come back [1, L, L, 256]."""
     x = leaves[0]
     bsz = x.shape[0] if x.ndim == 4 else 0
+    if unpad:
+        lp = mask.numel()
+        if not (
+            x.ndim == 4 and torch.is_grad_enabled() and bsz == 1 and x.shape[-1] == 256 and direction in (1, 2) and x.shape[1] == x.shape[2]
+            and ds is None and not skip_masked_rows and out is None and mask.dtype == torch.bool and lp % 128 == 0
+            and unpad_rows(x.shape[1]) <= lp and x.shape[1] <= lp and x.is_contiguous() and x.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(x.device) == (9, 0)
+        ):
+            raise ValueError("unpadded row-padded TriMul: one sample, one direction, D256 bf16 training, a bool token mask over Lp keys")
     rowpad = (
         x.ndim == 4
         and not torch.is_grad_enabled()
@@ -1143,13 +1519,26 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         and mask.numel() in (0, x.shape[0] * x.shape[1])
         and rowpad_serves(x, direction)
     )
+    # row-padded training planes [1, R, Lp, 256] (R < Lp, Lp a multiple of 128, R even): one sample, one direction, a bool token mask over the Lp keys
+    rect = (
+        x.ndim == 4
+        and torch.is_grad_enabled()
+        and bsz == 1
+        and x.shape[-1] == 256
+        and direction in (1, 2)
+        and x.shape[1] < x.shape[2]
+        and x.shape[1] % 2 == 0
+        and x.shape[2] % 128 == 0
+        and mask.dtype == torch.bool
+        and mask.numel() == x.shape[2]
+    )
     if (
         x.dtype != torch.bfloat16
         or x.ndim != 4
         or bsz < 1
-        or x.shape[1] != x.shape[2]
+        or (x.shape[1] != x.shape[2] and not rect)
         or (x.shape[-1] not in WIDTHS and not rowpad and x.shape[-1] not in INFER_WIDTHS)
-        or ((x.shape[1] % 64 or x.shape[1] < 64) and not rowpad)
+        or ((x.shape[2] % 64 or x.shape[2] < 64) and not rowpad and not unpad)
         or not x.is_contiguous()
         or direction not in (0, 1, 2)
         or torch.cuda.get_device_capability(x.device) != (9, 0)
@@ -1177,13 +1566,13 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         or (
             ds is not None
             and (
-                ds.device != x.device or ds.dtype != torch.bfloat16 or not ds.is_contiguous() or ds.shape != (bsz * x.shape[1], x.shape[-1])
+                ds.device != x.device or ds.dtype != torch.bfloat16 or not ds.is_contiguous() or ds.shape != (bsz * x.shape[2], x.shape[-1])
             )
         )
         or mask.device != x.device
         or not mask.is_contiguous()
         or mask.dtype not in (torch.bool, torch.bfloat16, torch.float32)
-        or mask.numel() not in (0, bsz * x.shape[1], bsz * x.shape[1] ** 2)
+        or (mask.numel() not in (0, bsz * x.shape[2], bsz * x.shape[1] * x.shape[2]) and not unpad)
     ):
         raise ValueError("invalid B200-style Hopper weights, norm affines, mask or dropout scale")
     if skip_masked_rows:
@@ -1192,6 +1581,8 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
         if skip_serves(x, mask, ds, direction, h):
             direction |= SKIP
     if not torch.is_grad_enabled():
+        if skip_masked_rows and (direction & ~SKIP) in (1, 2) and (x.shape[-1], h) == (384, 256):   # the RFD4 route (pair 384, hidden 256, one direction): tail-packed row-padded K1 / K3 at L % 64 in {16, 32} (bit-identical; FJE_TRIMUL_TAILPACK[_K1]=0 opts out)
+            direction |= TAIL
         # fp32 masters: the bf16 casts once per parameter version, not per call (FoldJet: thousands of copy launches per trunk)
         cast = _inference_casts(list(leaves[1:7]))
         kernel_leaves = [
@@ -1203,17 +1594,21 @@ def trimul(leaves, mask, ds, direction=0, out=None, skip_masked_rows=False):
             inference_into(kernel_leaves, mask, ds, direction, out)
             return out
         return inference(kernel_leaves, mask, ds, direction)
-    if ds is None and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH):
+    if ds is None and not (unpad and UNPAD_NODS) and not ((direction & ~SKIP) in (1, 2) and (x.shape[-1], h) in HIDDEN_NE_WIDTH) and not (
+        (direction & ~SKIP) == 0 and (x.shape[-1], h) in BIDIR_TUNED
+    ):
         # (hidden != pair: no dropout scale at all -- K3 and the gate backward skip their per-element ds loads when it is absent, the
         # same products as a unit scale; the long-scoreboard stall of the training K3 epilogue)
         from ._h100_pack import training_unit_scale
 
-        ds = training_unit_scale(x)
+        ds = x.new_ones((mask.numel(), x.shape[-1])) if unpad else x.new_ones((bsz * x.shape[2], x.shape[-1])) if rect else training_unit_scale(x)
     from .h100_b200style_static import PIPELINED
 
     # the k3pipe training forward: P / G regenerated in the backward (REGEN_PG), or not needed at all (GATE_FUSED under the skip contract)
-    if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED:
+    if (REGEN_PG or (GATE_FUSED and direction & SKIP)) and ds is None and (x.shape[-1], h) in PIPELINED and direction != 0:
         direction |= REGEN
+    if unpad:
+        direction |= UNPAD
     return _Training.apply(direction, mask, ds, *leaves)
 
 

@@ -14,6 +14,7 @@ tools of docs/b200/fp8.md; here: off = no route call, same bytes as before).
 - Whitelist: only models of ``fp8.TRIATTN_MODELS`` serve it (Boltz-2 /
   IntelliFold2 / no model: the default route, same bytes); route stats keys.
 """
+from foldjet_engine import _switches as _sw
 
 import copy
 
@@ -289,9 +290,9 @@ def test_shipped_gates() -> None:
     kinds; the 64-channel-head core is built but its gate is closed (module x1.04-1.12)."""
     import os
 
-    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS" not in os.environ:
+    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS" not in _sw.ENV:
         assert _SHIPPED_GATES[0] == 1024
-    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64" not in os.environ:
+    if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS64" not in _sw.ENV:
         assert _SHIPPED_GATES[1] >= 1 << 30
 
 

@@ -147,16 +147,16 @@ class GemmSwigluSm90:
     """``gemm_swiglu_sm90.cu``: one sm_90a GEMM, 128 x 256 tiles whose B rows are 128 of Wa then the same 128 of Wb, the
     SwiGLU in the epilogue. Takes W as ``[Wa; Wb]`` and packs it per tile once per weight tensor."""
 
-    def __init__(self, device_index: int, ragged: bool = False, native64: bool = False):
+    def __init__(self, device_index: int, ragged: bool = False, native64: bool = False, tight: bool = False):
         """``ragged``: the build for a row count that is a multiple of 64, not of 128 (``-DRAGGED_M=1``: a last tile of 64 rows loads zeros past M
-        and its store clips); the default build is the one the 128-multiples always used. ``native64``: ``gemm_swiglu_m64_sm90.cu``, 64-row tiles (``gemm_swiglu_m64``)."""
+        and its store clips); the default build is the one the 128-multiples always used. ``native64``: ``gemm_swiglu_m64_sm90.cu``, 64-row tiles (``gemm_swiglu_m64``). ``tight``: ``gemm_swiglu_tl_sm90.cu``, the ragged build for any row count (a tight-extent step's M is not a multiple of 64)."""
         from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
         ensure_cuda_home()
         k = Path(_dir).parent.parent
         self.ext = load_extension(
-            name="gemm_swiglu_m64_sm90" if native64 else "gemm_swiglu_sm90" + ("_ragged" if ragged else ""),
-            sources=[str(Path(_dir) / ("gemm_swiglu_m64_sm90.cu" if native64 else "gemm_swiglu_sm90.cu"))],
+            name="gemm_swiglu_m64_sm90" if native64 else "gemm_swiglu_tl_sm90" if tight else "gemm_swiglu_sm90" + ("_ragged" if ragged else ""),
+            sources=[str(Path(_dir) / ("gemm_swiglu_m64_sm90.cu" if native64 else "gemm_swiglu_tl_sm90.cu" if tight else "gemm_swiglu_sm90.cu"))],
             extra_cuda_cflags=[
                 *host_flags(),
                 "-O3",
@@ -166,15 +166,27 @@ class GemmSwigluSm90:
                 f"-I{k / 'transition' / 'cuda' / 'anthropic_v5'}",
                 f"-I{k / 'transition' / 'cuda' / 'wide' / 'kernels'}",
                 "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-                *(["-DRAGGED_M=1"] if ragged else []),
+                *(["-DRAGGED_M=1"] if ragged or tight else []),
             ],
             extra_cflags=["-std=c++17"],
             verbose=False,
         )
         self.nsm = num_sms(device_index)
+        self._device_index, self._ragged, self._native64, self._twin = device_index, ragged or native64 or tight, native64, None
+        self._tight = tight
         self.packed: dict = {}
 
     def __call__(self, x, w_ab, out):
+        if x.shape[0] % 64 and not self._tight:   # a tight extent: any row count (``gemm_swiglu_tl_sm90.cu``)
+            if self._twin is None or not self._twin._tight:
+                self._twin = GemmSwigluSm90(self._device_index, tight=True)
+            return self._twin(x, w_ab, out)
+        if x.shape[0] % 128 and not self._ragged:
+            # a row count that is a multiple of 64, not of 128, on the plain build (design's callers: the GEMM always took the last 64-row
+            # tile): the ragged build serves it (zero-filled loads, clipped stores); the 128-multiples keep the plain build and its build key
+            if self._twin is None:
+                self._twin = GemmSwigluSm90(self._device_index, ragged=True)
+            return self._twin(x, w_ab, out)
         key = (w_ab.data_ptr(), w_ab._version)
         hit = self.packed.get(key)
         wp = hit[0] if hit is not None else None

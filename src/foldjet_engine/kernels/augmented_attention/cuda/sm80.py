@@ -25,6 +25,7 @@ from pathlib import Path
 
 import torch
 
+from ..._compile import device_constant
 from ..._nvcc import ensure_cuda_home, host_flags
 from foldjet_engine.kernels._sm120 import sm80_load_extension as load_extension  # sm_120a: same sources (kernels/_sm120.py)
 
@@ -128,7 +129,7 @@ def native64(length: int, index: int) -> bool:
     return length % 128 == 64 and _is_sm120(index)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _is_sm120(index: int) -> bool:
     from foldjet_engine.kernels._sm120 import is_sm120_index
 
@@ -198,7 +199,7 @@ def _ampere_cached(index: int) -> bool:
     return torch.cuda.get_device_capability(index) in ((8, 0), (8, 6), (12, 0))  # 12.0: the RTX 5090; 8.6: the A5000 / A6000 (the same 99 KB build) (sm_120a build, kernels/_sm120.py)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _is_ampere(index: int) -> bool:
     """A per-device constant (cached; a constant to ``torch.compile``, which would otherwise trace through the ``lru_cache`` wrapper on every call)."""
     return _ampere_cached(index)

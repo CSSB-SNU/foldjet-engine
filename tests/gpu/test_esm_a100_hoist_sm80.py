@@ -5,6 +5,8 @@ The hoisted builds are ``_block``'s own statements, so every call equals the cal
 BITWISE; a new conditioning or pair tensor, an in-place weight change and another key mask must not be served the old tables."""
 
 import pytest
+
+from foldjet_engine import _switches as _sw
 import torch
 
 from foldjet_engine.modules import AtomDiTESMFold2Pair
@@ -37,7 +39,7 @@ def _inputs(a, n, real, dtype, seed=1):
 
 
 def _run(blk, s, c, z, mask, rope, hoist, monkeypatch):
-    monkeypatch.setenv("FOLDJET_ENGINE_ESM_A100_HOIST", hoist)
+    monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_ESM_A100_HOIST", hoist)
     with torch.no_grad():
         return blk(s, c, z, mask=mask, rope=rope).clone()
 

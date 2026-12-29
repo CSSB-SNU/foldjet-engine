@@ -11,6 +11,8 @@ from __future__ import annotations
 import typing
 
 import pytest
+
+from foldjet_engine import _switches as _sw
 import torch
 
 from foldjet_engine.kernels.integrations import augattn_sm80
@@ -33,7 +35,7 @@ def _token(dtype: str) -> typing.Any:
 
 
 def _run(m, kw, hoist: bool, monkeypatch: pytest.MonkeyPatch) -> torch.Tensor:
-    monkeypatch.setenv("FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1" if hoist else "0")
+    monkeypatch.setitem(_sw.ENV, "FOLDJET_ENGINE_TOKEN_BIAS_HOIST", "1" if hoist else "0")
     with torch.no_grad():
         return m(**kw).clone()
 

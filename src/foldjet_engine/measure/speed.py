@@ -65,6 +65,7 @@ The policies
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import contextlib
@@ -390,7 +391,7 @@ def run(cfg, out_path: str, *, device: str = "cuda") -> list[dict]:
                     except Exception as exc:  # recorded
                         # out of memory: the case does not fit on the card, it is skipped (not a failure of the backend)
                         rec.update(status="skipped" if isinstance(exc, torch.cuda.OutOfMemoryError) else "failed", reason=_reason(exc))
-                        if os.environ.get("SPEED_TRACEBACK"):
+                        if _sw.ENV.get("SPEED_TRACEBACK"):
                             traceback.print_exc()
                         if rec["status"] == "failed" and timing != "eager":
                             # A backend whose step cannot be captured (a host copy / sync inside) is timed eagerly instead: the record

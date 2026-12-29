@@ -16,12 +16,16 @@ class                                  models (``model=``)
 TriangleAttention                      miniworld, boltz2, protenix, protenix_v2, opendde, esmfold2, openfold3_preview2: the ending node's
                                        bias from the transposed pair (``protenix_v2`` is an alias of ``protenix``: Protenix-v2 runs
                                        Protenix's triangle attention and multiplication unchanged; TriangleMultiplication takes it too)
+TriangleAttentionAF2                   af2: TriangleAttention's bias orientation with the gate (``gating_b``) and out-projection
+                                       (``output_b``) biases AlphaFold 2 / AlphaFold-Multimer carry
 TriangleAttentionAF3                   af3, openfold3 (v0.5), intellifold2: the ending node's bias from the pair as it is (AF3's code)
 TriangleAttentionRF3                   rf3: gate / out-projection biases, AF3's bias orientation, fp32 softmax
 TriangleAttentionChai1                 chai1: AF3's bias orientation, the ending node's update in the transposed orientation, fp32 softmax
 TriangleAttentionChai1Confidence       chai1_confidence: a second, transposed out-projection (Chai-1's confidence head), fp32 softmax
 BidirectionalTriangleAttention         MiniWorld: starting + ending node in one block
-TriangleMultiplication                 every model but rf3 (RoseTTAFold3's fast mode: ``PairformerConfig(model="rf3", trimul_model="miniworld")``)
+TriangleMultiplication                 every model but af2 / rf3 (RoseTTAFold3's fast mode: ``PairformerConfig(model="rf3", trimul_model="miniworld")``)
+TriangleMultiplicationAF2              af2: the projection / gate / output-projection / output-gate biases of AlphaFold 2 (reference only:
+                                       no engine kernel carries them, see the class)
 TriangleMultiplicationRF3              rf3: the contraction divided by the real sequence length
 BidirectionalTriangleMultiplication    MiniWorld: outgoing + incoming in one block
 =====================================  ====================================================================================================
@@ -121,7 +125,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 6,
-        "cuda:h100_sm90": 10,
+        "cuda:h100_sm90": 11,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 75,
         "triton": 2,
@@ -137,6 +141,11 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
     untransposed_output: bool = False
     #: Chai-1 confidence head: a second out-projection (``to_out_t``) whose update lands transposed.
     dual_output: bool = False
+    #: INFERENCE at a length that is not a multiple of 16 on the H100 width-generic sm90 kernels (which pad to 128 anyway) instead of the
+    #: ``h100_dh`` core. Opt-in per class: sm90 measured 1.8x faster there (see ``h100_sm90_generic.supports``), but switching a class whose
+    #: requirement cells are already measured would change which kernel serves lengths no row names, so only a class with no measurements
+    #: owed takes it. Training takes any length on every class (the integration's pad is unconditional).
+    sm90_any_length: bool = False
 
     def __init__(
         self,
@@ -191,25 +200,36 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             self.set_master_weights()
         self.set_backend(backend)
 
-    def _forward_pytorch(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        """``pair`` ``[B, L, L, d_pair]``, ``mask`` ``[B, L]`` (bool). ALWAYS returns the residual output ``pair + drop(update(pair))``; the
-        raw update without the residual is :meth:`_update`."""
-        return self._residual(pair, mask, None)
+    #: The class takes ``forward(pair, mask, residual=False)`` (the update alone, no residual add; see :class:`TriangleAttentionAF2`).
+    update_only: ClassVar[bool] = False
+
+    def _update_refusal(self, residual: bool) -> str | None:
+        """The reason a backend refuses ``residual=False`` (it must never answer it with ``pair + update``), or ``None``."""
+        if residual or self.update_only:
+            return None
+        return f"{type(self).__name__} has no update-only form (residual=False)"
+
+    def _forward_pytorch(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> torch.Tensor:
+        """``pair`` ``[B, L, L, d_pair]``, ``mask`` ``[B, L]`` (bool). Returns the residual output ``pair + drop(update(pair))``; with
+        ``residual=False`` the update ``drop(update(pair))`` alone (the reference statements without the add: the control of the update-only
+        backends)."""
+        with master_autocast(pair, self):  # fp32 master matrices under a bf16 activation: the projections run bf16, as every other backend's do
+            return self._residual(pair, mask, None, residual)
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         return pair_inputs(
             self.ln_pair.normalized_shape[0], length=length, samples=samples, dtype=dtype, device=device, generator=generator
         )
 
-    def _residual(self, pair: torch.Tensor, mask: torch.Tensor | None, core) -> torch.Tensor:
+    def _residual(self, pair: torch.Tensor, mask: torch.Tensor | None, core, residual: bool = True) -> torch.Tensor:
         """``pair + drop(update(pair))`` with the attention core ``core`` (``None``: the reference's own statements; else a function of the
-        cuEquivariance signature, see :func:`_cueq_core`)."""
+        cuEquivariance signature, see :func:`_cueq_core`); ``residual=False``: ``drop(update(pair))``, a dead instance's zeros."""
         if self.dead and not (self.untransposed_output or self.dual_output or self.training or torch.is_grad_enabled()):
-            return pair
+            return pair if residual else torch.zeros_like(pair)
         out = self._update(pair, mask, core)
         if self.p_drop > 0.0 and self.training:
             out = out * dropout_scale(pair, self.p_drop, self._drop_dim)
-        return pair + out
+        return pair + out if residual else out
 
     def _update(self, pair: torch.Tensor, mask: torch.Tensor | None = None, core=None) -> torch.Tensor:
         raise NotImplementedError
@@ -229,10 +249,10 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             return "mask must be a bool [B, L] key mask"
         return None
 
-    def _supports_cueq(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> str | None:
+    def _supports_cueq(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> str | None:
         from foldjet_engine.modules import _cueq
 
-        why = _cueq.unavailable(pair.device) or self._core_refusal(pair, mask)
+        why = self._update_refusal(residual) or _cueq.unavailable(pair.device) or self._core_refusal(pair, mask)
         if why is not None:
             return why
         d, length = self._head_dim(), pair.shape[1]
@@ -255,9 +275,9 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             return f"L={length} <= {threshold}: cuEquivariance runs its PyTorch formula for sequences this short (head width {d})"
         return None
 
-    def _forward_cueq(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def _forward_cueq(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> torch.Tensor:
         with master_autocast(pair, self):  # fp32 master matrices under bf16 activations: the projections run bf16, as the reference's do
-            return self._residual(pair, mask, _cueq_core)
+            return self._residual(pair, mask, _cueq_core, residual)
 
     #: The variants whose update is the fused triangle-attention BLOCK of ``opt_core.attn.pair_fused`` (``tri_attn_block``: LN -> q | k |
     #: v | g | pair-bias prologue, the attention core, the gate x o @ W_o epilogue; the ending node reads z^T by address math). It is the
@@ -326,10 +346,10 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         kw.update(mask=m5, ln="fused", residual=False, scale=self._head_dim() ** -0.5, bias_frame="z" if self._bias_untransposed else "x")
         return PF, W, kw, None
 
-    def _supports_anthropic(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> str | None:
+    def _supports_anthropic(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> str | None:
         from foldjet_engine.modules import _anthropic
 
-        why = _anthropic.unavailable("opt_core.kernels.triattn", pair.device) or self._core_refusal(pair, mask)
+        why = self._update_refusal(residual) or _anthropic.unavailable("opt_core.kernels.triattn", pair.device) or self._core_refusal(pair, mask)
         if why is not None:
             return why
         if torch.is_grad_enabled():
@@ -345,13 +365,15 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         core_why = self._anthropic_select(pair)[1][1]
         return None if core_why is None else f"{block_why}; the attention-core provider: {core_why}"
 
-    def _forward_anthropic(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def _forward_anthropic(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> torch.Tensor:
         if self.dead and not (self.untransposed_output or self.dual_output):  # inference only (as the reference's dead instance)
-            return pair
+            return pair if residual else torch.zeros_like(pair)
         with master_autocast(pair, self):
             PF, W, kw, block_why = self._anthropic_block_call(pair, mask)
             if block_why is None:
                 try:
+                    if not residual:  # the block's own update (residual=False; the ending node's is a transposed view)
+                        return PF.tri_attn_block(pair, W, **kw).to(pair.dtype).contiguous()
                     if pair.dtype == torch.bfloat16:
                         # the kits' block statement: z += block(z), the residual folded in the epilogue (the ending node scattered back by
                         # address math). The module returns a new tensor, so the block updates a copy of the pair in place.
@@ -387,7 +409,7 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             )
 
         with master_autocast(pair, self):  # fp32 master matrices under bf16 activations: the projections run bf16, as the reference's do
-            return self._residual(pair, mask, core)
+            return self._residual(pair, mask, core, residual)
 
     # ------------------------------------------------------------------------------------------------------------- engine kernels
     def _make_drop_scale(self, pair: torch.Tensor, p: float) -> torch.Tensor:
@@ -398,10 +420,21 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         grad = torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in self.parameters()))
         return grad or (self.training and self.p_drop > 0.0)
 
-    def _cuda_route(self, pair: torch.Tensor, mask: torch.Tensor | None) -> tuple[str | None, str | None]:
+    def _cuda_route(self, pair: torch.Tensor, mask: torch.Tensor | None, residual: bool = True) -> tuple[str | None, str | None]:
         """``("sm90" | "dh", None)``: the H100 path that serves the call, else ``(None, reason)``. Shapes / dtypes / flags only."""
         if not pair.is_cuda:
             return None, "the kernels run on CUDA tensors only"
+        if pair.dtype == torch.float32 and residual:  # the fp32 residual stream: the H100 update-only kernels on a bf16 copy
+            why = _stream_refusal(self, pair)
+            if why is None and not self.use_self_attention:
+                why = "the fp32 residual stream is the self-attention form's (no bias-only form)"
+            if why is None:
+                route, why = self._cuda_route(torch.empty_like(pair, dtype=torch.bfloat16), mask, False)
+                if route == "sm90":
+                    return "stream", None
+            return None, f"dtype {pair.dtype}: {why}"
+        if not residual and (not self.use_self_attention or _devcap(pair.device) != (9, 0)):
+            return None, "the update-only form (residual=False) is the H100 sm_90a TriangleAttention kernels' (no other architecture, no bias-only form)"
         if not self.use_self_attention:
             # the bias-only form: BidirectionalTriangleAttention's H100 / A100 kernels, one direction (bidir_triattn_h100.forward_single)
             from foldjet_engine.kernels.integrations import bidir_triattn_h100
@@ -429,15 +462,16 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         if trains:
             # every variant trains on the sm90 route (bias flip, projection biases, Chai-1's output layouts in its glue; 64-channel
             # heads on the h100_dh core)
-            if triattn_h100_sm90.serves(self, pair, mask):
+            if triattn_h100_sm90.serves(self, pair, mask, not residual):
                 return "sm90", None
             return None, (
                 "training: the H100 kernels take d_pair = to_query in-features <= 512 (multiple of 8), heads of 16 / 32 / 64 "
-                f"channels, <= 16 heads, L % 16 == 0 (got d_pair {c}, head width {d}, {self.n_head} heads, L {pair.shape[1]})"
+                f"channels, <= 16 heads, any L (padded to 128 in the integration) (got d_pair {c}, head width {d}, "
+                f"{self.n_head} heads, L {pair.shape[1]})"
             )
-        if triattn_h100_sm90.serves(self, pair, mask):  # Chai-1's output layouts too (heads of 16 / 32, one block of rows)
+        if triattn_h100_sm90.serves(self, pair, mask, not residual):  # Chai-1's output layouts too (heads of 16 / 32, one block of rows)
             return "sm90", None
-        if d in (32, 64) and c % 8 == 0 and c <= 512 and self.to_query.weight.shape[1] == c:
+        if residual and d in (32, 64) and c % 8 == 0 and c <= 512 and self.to_query.weight.shape[1] == c:
             return "dh", None
         return None, f"d_pair {c}, head width {d}, L {pair.shape[1]}: outside the H100 kernels (heads 16 / 32 / 64, d_pair <= 512, L % 16)"
 
@@ -469,13 +503,17 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         why = triattn_b200.refusal(self, pair, mask)
         return (None, why) if why is not None else ("sm100", None)
 
-    def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> str | None:
-        return self._cuda_route(pair, mask)[1]
+    def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> str | None:
+        return self._update_refusal(residual) or self._cuda_route(pair, mask, residual)[1]
 
-    def _forward_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def _forward_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> torch.Tensor:
         if self.dead and not (self.untransposed_output or self.dual_output or self.training or torch.is_grad_enabled()):
-            return pair
-        route, _ = self._cuda_route(pair, mask)
+            return pair if residual else torch.zeros_like(pair)
+        route, _ = self._cuda_route(pair, mask, residual)
+        if route == "stream":
+            from foldjet_engine.kernels.integrations import triattn_h100_sm90
+
+            return pair + triattn_h100_sm90.forward(self, pair.to(torch.bfloat16), mask, True)
         if route == "bias_only":
             from foldjet_engine.kernels.integrations import bidir_triattn_h100
 
@@ -491,14 +529,16 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
         if route == "sm90":
             from foldjet_engine.kernels.integrations import triattn_h100_sm90
 
-            return triattn_h100_sm90.forward(self, pair, mask)
+            return triattn_h100_sm90.forward(self, pair, mask, not residual)
         from foldjet_engine.kernels.triangle_attention.cuda import h100_dh
 
         return h100_dh.forward(self, pair, mask)
 
-    def _supports_triton(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> str | None:
+    def _supports_triton(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> str | None:
         if not pair.is_cuda:
             return "the Triton kernels run on CUDA tensors only"
+        if (why := self._update_refusal(residual)) is not None:
+            return why
         if not self.use_self_attention:
             return self._bias_only_triton_refusal(pair, mask)
         why = self._core_refusal(pair, mask)
@@ -508,11 +548,11 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             return f"dtype {pair.dtype}: the Triton triangle-attention core is bf16 only"
         return None
 
-    def _forward_triton(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def _forward_triton(self, pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True) -> torch.Tensor:
         with master_autocast(pair, self):  # fp32 master matrices under bf16 activations: the projections run bf16, as the reference's do
             if self._rows_blocked(pair):
-                return self._attention_rows(pair, mask, _triton_core)
-            return self._residual(pair, mask, _triton_core if self.use_self_attention else self._bias_only_triton)
+                return self._attention_rows(pair, mask, _triton_core, residual)
+            return self._residual(pair, mask, _triton_core if self.use_self_attention else self._bias_only_triton, residual)
 
     #: An inference pair larger than this runs :meth:`_attention_rows` (the Triton core; FoldJet OpenDDE's refiner: d_pair 384 at 2976 /
     #: 3968 structural tokens, 6.3 / 11.3 GiB); requirement sizes up to L2048 (3 GiB at d_pair 384) keep the whole-pair composition.
@@ -532,8 +572,8 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
             and pair.numel() * pair.element_size() > self.ROWS_BLOCKED_BYTES
         )
 
-    def _attention_rows(self, pair: torch.Tensor, mask: torch.Tensor | None, core) -> torch.Tensor:
-        """``pair + update(pair)`` of :meth:`_attention` (with ``core``) in blocks of the attended frame's rows i: the rows are
+    def _attention_rows(self, pair: torch.Tensor, mask: torch.Tensor | None, core, residual: bool = True) -> torch.Tensor:
+        """``pair + update(pair)`` (``residual=False``: the update alone) of :meth:`_attention` (with ``core``) in blocks of the attended frame's rows i: the rows are
         independent given the bias b_jk, which is made first (block by block, [B, H, L, L], the masked keys filled once), then each block
         normalises its rows, projects q / k / v / g, runs the core against every key, gates, projects out and adds its residual into its
         rows of the output. No pair-sized temporary: the whole-pair composition holds the normalised pair, q, k, v, the gate, the core
@@ -565,7 +605,8 @@ class _TriangleAttentionBase(BackendModule, MasterWeights):
                 q, k = self.norm_query(q), self.norm_key(k)
             o = core(q, k, v, bias[:, None], None).transpose(2, 3).reshape(B, n, L, -1)
             del q, k, v
-            frame_out[:, i0 : i0 + n] = frame[:, i0 : i0 + n] + self.to_out(sigmoid_gate(self.to_gate(x), o))
+            upd = self.to_out(sigmoid_gate(self.to_gate(x), o))
+            frame_out[:, i0 : i0 + n] = frame[:, i0 : i0 + n] + upd if residual else upd
             del x, o
         return out
 
@@ -808,6 +849,80 @@ class TriangleAttention(_TriangleAttentionBase):
         return self._attention(pair, mask, core)
 
 
+class TriangleAttentionAF2(_TriangleAttentionBase):
+    """AlphaFold 2 / AlphaFold-Multimer's triangle attention (Jumper et al. 2021 Suppl. Alg. 13 / 14, ``modules.TriangleAttention`` +
+    ``modules.Attention``): :class:`TriangleAttention`'s update with a bias on the gate and on the out-projection::
+
+        x = LN(pair)            (ending node: LN(pair^T), its bias projected from the SAME transposed frame)
+        o = softmax_k(q_ij . k_ik / sqrt(d) + b_jk) v_ik                            per head
+        return pair + drop(W_o (sigmoid(W_g x + b_g) * o) + b_o)                    (ending node: transposed back)
+
+    Read off the release: ``triangle_attention_{starting,ending}_node`` is ``orientation`` ``per_row`` / ``per_column``, which swaps the
+    pair BEFORE the LayerNorm, so the ending node's ``feat_2d_weights`` bias comes from the transposed pair -- the engine's default
+    orientation (:attr:`transposed_bias` ``True``), not AlphaFold 3's. Query / key / value (``query_w`` / ``key_w`` / ``value_w``) and the
+    bias projection (``feat_2d_weights``) are bias-free; the gate carries ``attention/gating_b`` ``[n_head, d_head]`` (initialised to 1,
+    the engine's ``gating`` init) and the out-projection ``attention/output_b`` ``[d_pair]`` (initialised to 0). The released
+    AlphaFold-Multimer v3 parameters have both biases everywhere and they are not small (mean |gating_b| ~ 0.4-0.6, mean |output_b| ~
+    0.04-0.13), so they are real parameters, not a formality.
+
+    Widths of the release (``model/embeddings_and_evoformer``): the evoformer and the extra-MSA stack run ``pair_channel`` 128 with 4 heads
+    of 32 channels; the template pair stack runs 64 channels with 4 heads of 16. Both are inside the H100 kernels' range (heads of 16 / 32),
+    forward and backward.
+
+    ``forward(pair, mask, residual=False)`` returns the **update** ``drop(update(pair))`` instead of ``pair + drop(update(pair))``, on every
+    backend (a keyword of ``forward``: no constructor argument, no module state). An AlphaFold 2 trunk's pair is a residual stream:
+    writing ``pair + update`` back in bf16 resolves the update only to ``ulp(|pair|)``, so over 48 blocks a small update is quantised
+    against a large carrier (the design gradient d(pLDDT)/d(sequence) loses its direction); a caller that keeps the stream in fp32 and
+    adds ``update.float()`` there does not pay that. The update is in the activation dtype and rounded ONCE, from the out-projection's
+    fp32 accumulator with its bias on it -- to its own magnitude. ``cuda``: the H100 kernels' own no-residual epilogues (the tail
+    without the add; the out-projection without its C operand; the LayerNorm backward without the cotangent term), so the backward
+    gives ``dpair`` of the update alone -- the residual's cotangent is the caller's to add, the parameter gradients are the same
+    either way. A dead instance returns zeros. ``residual=True`` (the default, every requirements row) is bit-identical to the call
+    before the flag existed: it reaches the same kernels, down to the same template instantiations. Backends without the form
+    refuse it through ``unsupported`` -- none answers it with ``pair + update``.
+
+    Parameters as :class:`TriangleAttention` (always self-attention, no q / k norm).
+    """
+
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+    # 12 (cuda:h100_sm90): no parameter gradient is computed when no parameter requires grad (a design run descends the pair only)
+    backend_versions: ClassVar[dict[str, int]] = {**_TriangleAttentionBase.backend_versions, "cuda:h100_sm90": 12}
+    update_only = True
+
+    # AlphaFold 2's orientation: the ending node reads and biases the transposed pair (``transposed_bias`` True, the default).
+    _anthropic_block = True
+    # A design loop runs 215 tokens; the class is new, so its inference takes the faster sm90 kernels at every length.
+    sm90_any_length = True
+
+    def __init__(
+        self,
+        d_pair: int = 128,
+        n_head: int = 4,
+        *,
+        d_hidden: int | None = None,
+        starting: bool = True,
+        p_drop: float = 0.25,
+        master_weights: bool = False,
+        backend: str = "pytorch",
+    ) -> None:
+        super().__init__(
+            d_pair,
+            n_head,
+            d_hidden=d_hidden,
+            starting=starting,
+            use_self_attention=True,
+            use_qk_norm=False,
+            p_drop=p_drop,
+            gate_bias=True,
+            out_bias=True,
+            master_weights=master_weights,
+            backend=backend,
+        )
+
+    def _update(self, pair: torch.Tensor, mask: torch.Tensor | None = None, core=None) -> torch.Tensor:
+        return self._attention(pair, mask, core)
+
+
 class TriangleAttentionAF3(_TriangleAttentionBase):
     """:class:`TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is
     and reads it in the transposed frame (the transpose of :class:`TriangleAttention`'s bias). The starting node is the same as
@@ -1019,6 +1134,7 @@ class TriangleAttentionChai1Confidence(_TriangleAttentionFp32Softmax):
 #: ``TriangleAttention(model=name)`` -> the class it builds.
 TRIANGLE_ATTENTION_MODELS: dict[str, type[_TriangleAttentionBase]] = {
     **dict.fromkeys(("miniworld", "boltz2", "protenix", "protenix_v2", "opendde", "esmfold2", "openfold3_preview2"), TriangleAttention),
+    "af2": TriangleAttentionAF2,
     **dict.fromkeys(("af3", "openfold3", "intellifold2"), TriangleAttentionAF3),
     "rf3": TriangleAttentionRF3,
     "chai1": TriangleAttentionChai1,
@@ -1202,6 +1318,8 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     ``(None, reason)``. bf16 only (the H100 TriMul policy: no fp32 TriMul kernel). Shapes / dtypes / flags only."""
     if not pair.is_cuda:
         return None, "the kernels run on CUDA tensors only"
+    if pair.dtype == torch.float32:
+        return _stream_route_trimul(module, pair, mask, dropout_p, bidirectional)
     cap = _devcap(pair.device)
     if cap in ((8, 0), (8, 6), (12, 0)):  # A100, A5000 / A6000 and RTX 5090: the sm_80 sources (built for sm_86 / sm_120a)
         return _trimul_cuda_route_sm80(module, pair, mask)
@@ -1226,11 +1344,41 @@ def _trimul_cuda_route(module, pair, mask, dropout_p, *, bidirectional: bool) ->
     train_ok = trimul_h100.serves(module, pair) if bidirectional else trimul_h100.serves_single(module, pair)
     if train_ok:
         return "train", None
+    # A training length that is not a multiple of the kernels' flat-row tile runs at the next multiple, the padded tokens masked out
+    # and the padded rows / columns cut off (``trimul_h100.update_padded``: exact for the real block, the caller's dropout draw kept).
+    # It costs that length's area -- the tile tables cannot do better, see ``trimul_h100.training_pad``.
+    if trimul_h100.training_pad_serves(module, pair, bidirectional=bidirectional) is not None:
+        return "train_padded", None
     return None, (
         f"d_pair {pair.shape[-1]}, d_hidden {module.d_hidden}, L {pair.shape[1]}, grad {torch.is_grad_enabled()}, dropout "
         f"{live_drop}: outside the H100 TriMul contract (trimul_h100.serves_inference / serves"
         f"{'' if bidirectional else '_single'}: tile table, lengths, eps 1e-5, fp32 LN affine)"
     )
+
+
+def _stream_refusal(module, pair: torch.Tensor) -> str | None:
+    """The fp32 residual stream (``pair`` fp32 on the ``cuda`` backend: the update runs in bf16 on a rounded copy of the pair and is
+    added to the fp32 pair) is the H100's, inference only: no gradient, no live dropout."""
+    if torch.is_grad_enabled() or module.training:
+        return "the fp32 residual stream (fp32 pair, bf16 updates) is inference only (no grad, eval mode)"
+    if _devcap(pair.device) != (9, 0):
+        return "the fp32 residual stream is the H100 (sm_90a) kernels' (an fp32 pair has no kernel on this architecture)"
+    return None
+
+
+def _stream_route_trimul(module, pair, mask, dropout_p, bidirectional: bool) -> tuple[str | None, str | None]:
+    """``("stream", None)``: an fp32 ``pair`` served as ``pair + update(bf16(pair))`` by the update-only K1 / K3 (single direction,
+    D64 / D128), else ``(None, reason)``."""
+    why = _stream_refusal(module, pair)
+    if why is None and bidirectional:
+        why = "the fp32 residual stream is the single-direction TriMul's"
+    if why is None and (mask is not None and (mask.dtype != torch.bool or tuple(mask.shape) != tuple(pair.shape[:2]))):
+        why = "mask must be a bool [B, L] residue mask"
+    if why is None:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        why = trimul_h100.update_only_refusal(module, torch.empty_like(pair, dtype=torch.bfloat16))
+    return ("stream", None) if why is None else (None, f"dtype {pair.dtype}: {why}")
 
 
 def _trimul_cuda_route_sm80(module, pair, mask) -> tuple[str | None, str | None]:
@@ -1252,6 +1400,8 @@ def _trimul_cuda_forward(module, pair, mask, dropout_p, *, bidirectional: bool) 
     from foldjet_engine.kernels.integrations import trimul_h100
 
     route, _ = _trimul_cuda_route(module, pair, mask, dropout_p, bidirectional=bidirectional)
+    if route == "stream":  # fp32 pair: the update on a bf16 copy, added in fp32 (the residual is not rounded to bf16)
+        return pair + trimul_h100.update_only_inference(module, pair.to(torch.bfloat16), mask)
     if route in ("b200_infer", "b200_train"):
         from foldjet_engine.kernels.integrations import trimul_b200
 
@@ -1268,6 +1418,9 @@ def _trimul_cuda_forward(module, pair, mask, dropout_p, *, bidirectional: bool) 
     # the reference's row dropout draw ([B, 1, L, D], drop_row; one H100 Philox launch, the same bits); the kernels fold it with the
     # residual into their epilogue
     scale = trimul_h100.dropout_scale(pair, dropout_p) if dropout_p and dropout_p > 0.0 and module.training else None
+    if route == "train_padded":
+        lp = trimul_h100.training_pad(pair.shape[1], trimul_h100.training_granule(module, pair))
+        return trimul_h100.update_padded(module, pair, mask, scale, lp, bidirectional=bidirectional)
     return trimul_h100.update(module, pair, mask, scale, bidirectional=bidirectional)
 
 
@@ -1293,6 +1446,9 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
     #: RoseTTAFold3: the contraction is multiplied by ``1 / (number of unmasked residues)`` of its sample (``1 / L`` without a mask) before
     #: ``ln_out``.
     divide_by_length: bool = False
+    #: AlphaFold 2: every linear layer of the update carries a bias (``projection`` / ``gate`` / ``output_projection`` /
+    #: ``gating_linear``). The gates take the ``gating`` init (weights 0, bias 1), as AlphaFold 2's ``bias_init=1.`` does.
+    projection_biases: bool = False
 
     def __init__(
         self,
@@ -1314,16 +1470,18 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
 
         # The front projects d_pair -> d_hidden, ``to_out`` projects d_hidden -> d_pair (AF3 Alg. 12).
         self.d_hidden = d_hidden
+        b = self.projection_biases  # AlphaFold 2 carries a bias on every linear layer of the update
+        gate_init = "gating" if b else "zero"  # "gating": weights 0, bias 1 (AF2's ``bias_init=1.``); without a bias the same weights
         self.ln_pair = LayerNorm(d_pair)
-        self.to_left = Linear(d_pair, d_hidden, bias=False, init="default")
-        self.to_left_gate = Linear(d_pair, d_hidden, bias=False, init="zero")
-        self.to_right = Linear(d_pair, d_hidden, bias=False, init="default")
-        self.to_right_gate = Linear(d_pair, d_hidden, bias=False, init="zero")
+        self.to_left = Linear(d_pair, d_hidden, bias=b, init="default", bias_init="zero" if b else None)
+        self.to_left_gate = Linear(d_pair, d_hidden, bias=b, init=gate_init)
+        self.to_right = Linear(d_pair, d_hidden, bias=b, init="default", bias_init="zero" if b else None)
+        self.to_right_gate = Linear(d_pair, d_hidden, bias=b, init=gate_init)
 
         # LN_out normalises the CONTRACTION output, whose width is d_hidden, not d_pair.
         self.ln_out = LayerNorm(d_hidden)
-        self.to_gate = Linear(d_pair, d_pair, bias=False, init="zero")
-        self.to_out = Linear(d_hidden, d_pair, bias=False, init="zero")
+        self.to_gate = Linear(d_pair, d_pair, bias=b, init=gate_init)
+        self.to_out = Linear(d_hidden, d_pair, bias=b, init="zero")
         if master_weights:
             self.set_master_weights()
         self.set_backend(backend)
@@ -1338,8 +1496,20 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
         ``dropout_p`` overrides ``p_drop`` for this call (None: ``p_drop``); the dropout acts in training only."""
         if self.dead and not (self.training or torch.is_grad_enabled()):
             return pair
+        return self._update_pytorch(pair, mask, dropout_p) + pair
+
+    def _update_pytorch(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+    ) -> torch.Tensor:
+        """The block's UPDATE ``drop_row(trimul(pair))``, WITHOUT the residual add: the statements of :meth:`_forward_pytorch` up to
+        its last line, which is ``update + pair``.  :class:`TriangleMultiplicationAF2` exposes it as ``forward(..., residual=False)``
+        so a caller can keep the pair stream in fp32 and add there; the bias-free classes do not, and their forward is unchanged."""
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return torch.zeros_like(pair)
         dropout_p = self.p_drop if dropout_p is None else dropout_p
-        pair_in = pair  # the residual
         scale = dropout_scale(pair, dropout_p, 1) if dropout_p and dropout_p > 0.0 and self.training else None
         with master_autocast(pair, self):
             pair = self.ln_pair(pair)
@@ -1359,7 +1529,7 @@ class _TriangleMultiplicationBase(BackendModule, MasterWeights):
             out = sigmoid_gate(self.to_gate(pair), self.to_out(out))
             if scale is not None:
                 out = out * scale
-            return out + pair_in
+            return out
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         return pair_inputs(
@@ -1436,7 +1606,7 @@ class TriangleMultiplication(_TriangleMultiplicationBase):
         "anthropic:a100_sm80": 4,
         "cueq": 2,
         "cuda:a100_sm80": 8,
-        "cuda:h100_sm90": 11,
+        "cuda:h100_sm90": 12,  # (merged: both branches made an 11 -- main the conflict-free LayerNorm passes of single_output.cu and the incoming-in-outgoing inference form, design the 64-token training granule)
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
         "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)
@@ -1706,6 +1876,11 @@ class TriangleMultiplicationRF3(_TriangleMultiplicationBase):
                 outs.append(trimul_sm80.update(view, x, m, None if drop is None else drop[b : b + 1], bidirectional=False))
             elif route == "infer":
                 outs.append(trimul_h100.update_inference(view, x, m, bidirectional=False))
+            elif route == "train_padded":  # L not a multiple of the training granule: padded, masked and cut
+                lp = trimul_h100.training_pad(x.shape[1], trimul_h100.training_granule(view, x))
+                outs.append(
+                    trimul_h100.update_padded(view, x, m, None if drop is None else drop[b : b + 1], lp, bidirectional=False)
+                )
             else:
                 outs.append(trimul_h100.update(view, x, m, None if drop is None else drop[b : b + 1], bidirectional=False))
         return torch.cat(outs)
@@ -1819,9 +1994,151 @@ class _LeftScaled:
         return getattr(self._module, name)
 
 
+class TriangleMultiplicationAF2(_TriangleMultiplicationBase):
+    """AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update (Jumper et al. 2021 Suppl. Alg. 11 / 12;
+    ``modules.TriangleMultiplication._fused_triangle_multiplication``, the form ``fuse_projection_weights=True`` selects, which is every
+    AlphaFold-Multimer v3 block): :class:`TriangleMultiplication`'s statements with a bias on every linear layer::
+
+        x = LN_in(pair)                                                      # left_norm_input
+        a = sigmoid(x W_ag + b_ag) o (x W_a + b_a),  b = ... (masked by m_i & m_j)   # gate / projection
+        t = sum_k a_ik b_jk  (outgoing) | sum_k a_ki b_kj  (incoming)
+        return pair + drop_row(sigmoid(x W_og + b_og) o (LN_out(t) W_o + b_o))       # gating_linear / output_projection
+
+    AlphaFold 2 applies the pair mask to the projection before the gate product (``proj_act = mask * projection(x)``, then
+    ``proj_act *= sigmoid(gate)``); the reference masks after the product, which is the same number.
+
+    One numerical difference, not a parameter: the fused form's two LayerNorms are built by ``modules._layer_norm``, which sets
+    ``use_fast_variance=True`` (``E[x^2] - E[x]^2``), while every other AlphaFold 2 LayerNorm -- and the engine's -- takes the two-pass
+    variance. Both are computed in fp32 on a bf16 input (AlphaFold 2 upcasts inside the LayerNorm, as the engine's fp32-pinned affine
+    does), so the two differ only in the last fp32 bits of the statistics.
+
+    **Released layout.** ``projection/weights`` and ``gate/weights`` are ``[d_pair, 2 * d_hidden]`` = ``[left | right]`` and their biases
+    ``[2 * d_hidden]``; the engine keeps the halves as separate parameters (``to_left`` / ``to_right``, ``to_left_gate`` /
+    ``to_right_gate``), as every other variant and as FoldJet's own Boltz-2 -> AlphaFold-2-naming converter already does. The caller
+    splits; :meth:`load_af2_fused` does it (and the direction swap below) in one call.
+
+    **Direction.** AlphaFold 2's incoming equation is ``kjc,kic->ijc`` = ``sum_k left_kj right_ki``, i.e. the engine's
+    ``sum_k left_ki right_kj`` with the two halves EXCHANGED. ``load_af2_fused`` swaps them for ``outgoing=False``.
+
+    **Backends.** ``"cuda"``: the H100 K1 / K3 and B1 / B7 carry the four vectors themselves, in their ``BIAS`` instantiations -- the
+    packaged K1 / K3 ``_c1`` kernels for inference (``kernels/trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh``:
+    ``K1Params.bias_g`` / ``bias_p`` per plane channel, ``K3Params.bias_og`` / ``bias_o`` per output channel, added to the fp32 wgmma
+    accumulators before ``sigmoid(g) p m``), and for training the native K1, the save-K3, the fused B1 and the streamed B7, which also
+    reduce the four column sums the bias gradients are. A separate instantiation per kernel, so the bias-free TriMul is unchanged, byte
+    for byte. Two widths, bf16, sm_90a (``kernels/integrations/trimul_h100.af2_route``): d_pair = d_hidden = 128, the evoformer's and
+    the extra-MSA stack's, trained by ``h100_single``; and 64, the TEMPLATE PAIR STACK's, trained by the other single-direction D64
+    family ``h100_uni_d64_b200gate`` (the packaged K1, ``save_k3_d64``, and B1 / B2 / finish, each with a ``_c1`` member of its own --
+    B1 folds the two output constants into the per-output-channel constants it already stages, and B2 reduces the front's four with
+    one ``m64n8k16`` per weight block).
+    No fold reaches the vectors: they sit inside ``sigmoid(...)`` and inside the gated product, and the only exact weight-space fold uses
+    ``sum_c zhat_c = 0`` (``W' = W + b v^T``, ``v_c = 1 / (gamma_c sum_c beta_c / gamma_c)``), whose rank-one term is ~10x the weight it
+    corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's ``triangle_multiplicative_update`` and the shared
+    core's TriMul provider take bias-free weights, so they do not serve this class.
+
+    ``forward(pair, mask, dropout_p, residual=False)`` returns the **update** ``drop_row(trimul(pair))`` instead of
+    ``pair + drop_row(trimul(pair))``, on both backends. An AlphaFold 2 trunk's pair activations are a residual stream: writing
+    ``pair + update`` back in bf16 resolves the update only to ``ulp(|pair|)``, so over the 48 evoformer blocks a small update is
+    quantised against a large carrier and the design gradient ``d(pLDDT)/d(sequence)`` loses its direction (cosine against the JAX
+    reference 0.998 -> 0.837, where JAX against itself at the other matmul precision is 0.988). A caller that keeps the stream in
+    fp32 and adds the update there does not pay that; this flag is how it gets the update. The update is still rounded once, from
+    K3's own fp32 accumulator with the output bias on it, and the backward's ``dx`` is the update's own gradient -- the identity
+    term belongs to the caller's add, so B7 (D128) / B2 (D64) drop it. ``residual=True`` (the default, and every requirements row)
+    is bit-identical to the same call before the flag existed: it runs the same kernels, down to the same template instantiations.
+
+    Parameters as :class:`TriangleMultiplication`.
+    """
+
+    version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
+
+    projection_biases = True
+    backends = ("pytorch", "cuda")
+    # history: docs/version_history/modules.triangle.md
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 4}
+
+    def _forward_pytorch(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> torch.Tensor:
+        """``pair + drop_row(trimul(pair))``; with ``residual=False`` the update ``drop_row(trimul(pair))`` alone (the residual is
+        this module's own input ``pair``, so the caller adds it)."""
+        if residual:
+            return super()._forward_pytorch(pair, mask, dropout_p)
+        return self._update_pytorch(pair, mask, dropout_p)
+
+    def _supports_cuda(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> str | None:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        return trimul_h100.af2_route(self, pair, mask, dropout_p, residual)[1]
+
+    def _forward_cuda(
+        self,
+        pair: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        dropout_p: float | None = None,
+        residual: bool = True,
+    ) -> torch.Tensor:
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        if self.dead and not (self.training or torch.is_grad_enabled()):
+            return pair if residual else torch.zeros_like(pair)
+        return trimul_h100.af2_forward(self, pair, mask, dropout_p, residual)
+
+    @torch.no_grad()
+    def load_af2_fused(
+        self,
+        *,
+        projection_weights: torch.Tensor,
+        projection_bias: torch.Tensor,
+        gate_weights: torch.Tensor,
+        gate_bias: torch.Tensor,
+        norm_in: tuple[torch.Tensor, torch.Tensor],
+        norm_out: tuple[torch.Tensor, torch.Tensor],
+        output_projection: tuple[torch.Tensor, torch.Tensor],
+        gating_linear: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """Copy one AlphaFold 2 block's released parameters in, as haiku stores them.
+
+        ``projection_weights`` / ``gate_weights`` ``[d_pair, 2 * d_hidden]`` (haiku's ``...c,ch->...h`` layout, so the transpose of
+        ``nn.Linear``), their biases ``[2 * d_hidden]``; ``norm_in`` / ``norm_out`` ``(scale, offset)``; ``output_projection`` /
+        ``gating_linear`` ``(weights [d_in, d_out], bias [d_out])``. The ``[left | right]`` halves are exchanged for the incoming
+        direction (see the class docstring)."""
+        d = self.d_hidden
+
+        def halves(w, bias):
+            first, second = w[:, :d].T.contiguous(), w[:, d:].T.contiguous()
+            b1, b2 = bias[:d].contiguous(), bias[d:].contiguous()
+            return ((first, b1), (second, b2)) if self.outgoing else ((second, b2), (first, b1))
+
+        (wl, bl), (wr, br) = halves(projection_weights, projection_bias)
+        (wlg, blg), (wrg, brg) = halves(gate_weights, gate_bias)
+        for lin, (w, b) in (
+            (self.to_left, (wl, bl)),
+            (self.to_right, (wr, br)),
+            (self.to_left_gate, (wlg, blg)),
+            (self.to_right_gate, (wrg, brg)),
+            (self.to_out, (output_projection[0].T.contiguous(), output_projection[1])),
+            (self.to_gate, (gating_linear[0].T.contiguous(), gating_linear[1])),
+        ):
+            lin.weight.copy_(w.to(lin.weight.dtype))
+            lin.bias.copy_(b.to(lin.bias.dtype))
+        for norm, (scale, offset) in ((self.ln_pair, norm_in), (self.ln_out, norm_out)):
+            norm.weight.copy_(scale.to(norm.weight.dtype))
+            norm.bias.copy_(offset.to(norm.bias.dtype))
+
+
 #: ``TriangleMultiplication(model=name)`` -> the class it builds.
 TRIANGLE_MULTIPLICATION_MODELS: dict[str, type[_TriangleMultiplicationBase]] = {
     **dict.fromkeys(TRIANGLE_ATTENTION_MODELS, TriangleMultiplication),
+    "af2": TriangleMultiplicationAF2,
     "rf3": TriangleMultiplicationRF3,
 }
 
@@ -1846,7 +2163,7 @@ class BidirectionalTriangleMultiplication(BackendModule, MasterWeights):
     # history: docs/version_history/modules.triangle.md
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
-        "cuda:h100_sm90": 6,
+        "cuda:h100_sm90": 7,
         "cuda:5090_sm120": 6,
         "cuda:b200_sm100": 78,
         "cuda:a5000_sm86": 2,  # D512 training at up to 65536 tokens: the weight GEMM as one cuBLAS call, dcat @ W_dx as two row blocks (the 5090 forms are slower there)

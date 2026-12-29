@@ -19,6 +19,7 @@ Every kernel is built per (d_msa, d_hidden) / d_pair. The MiniWorld shape (64 / 
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import os
 from pathlib import Path
@@ -142,7 +143,7 @@ def _aux():
 
 
 #: experiments: warpgroups a CTA of ln_vg_kernel (None: the build's default, csrc/pwa_wide.cu PW_LWG)
-LN_VG_LWG: int | None = int(os.environ["MWE_PWA_LWG"]) if os.environ.get("MWE_PWA_LWG") else None
+LN_VG_LWG: int | None = int(_sw.ENV["MWE_PWA_LWG"]) if _sw.ENV.get("MWE_PWA_LWG") else None
 
 
 def _value(d_msa: int, d_hidden: int):

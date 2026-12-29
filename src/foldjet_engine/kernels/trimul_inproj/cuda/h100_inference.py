@@ -1,4 +1,5 @@
 """Native K1/K3 inference, packaged with its measured tile table and CUDA sources."""
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.trimul_inproj.cuda.h100_inference.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -23,7 +24,7 @@ from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as K
 #: packaged K3.
 #: The output is NOT bit-identical to the packaged K3 (different rounding of the folded affine); within the engine accuracy standard on
 #: every registry case (BidirectionalTriangleMultiplication backend_versions cuda:h100_sm90 6); see docs/h100/trimul.md.
-PORT_K3 = os.environ.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
+PORT_K3 = _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3", "1") != "0"
 #: below this length the fold launch (2 us) eats the K3 gain (D128 L128: 1.007 of the packaged route, L160: 0.977)
 PORT_K3_MIN_LENGTH = 160
 #: K1 tiles (BI, BJ, NSLOT, SKCH) with a save-statistics l2 instantiation in the (128, 256) unit (tmn_sm90_unit.cuh)
@@ -81,7 +82,9 @@ class _Kernels(K.Kernels):
             u = T.load_unit(str(path), "inference_%d_%d" % (cz, ch))
             u.entry = {
                 "flags": flags,
-                "kernels": {n: {} for n in K.serve_names("sm_90a", cz, ch, "b")},
+                # the served bias-free names, and AlphaFold 2's ``_c1`` members where this width carries them (including each
+                # biased K3's update-only ``_c1_u``, which ``k3(..., require_update=True)`` looks for by name)
+                "kernels": {n: {} for n in [*K.serve_names("sm_90a", cz, ch, "b"), *K.af2_names("sm_90a", cz, ch)]},
             }
             self._units[cz, ch] = u
         return self._units[cz, ch]
@@ -106,7 +109,7 @@ def inference(
     eps: float,
 ) -> torch.Tensor:
     """Run packaged K1, contractions, and K3 with a GPU/shape-specific schedule. mask: None, a bool token mask [N] (K1
-    forms m[i] & m[j] itself) or a pair mask [N, N]. x [B, N, N, cz] with B > 1 (N % 16 == 0): the samples run in the same launches,
+    forms m[i] & m[j] itself) or a pair mask [N, N]. x [B, N, N, cz] with B > 1 (N % 8 == 0): the samples run in the same launches,
     mask a token mask [B N] (``_run_inference``)."""
     config = _select_config(x, weights, mask, direction, eps)
     return _run_inference(x, weights, mask, direction, eps, config)
@@ -153,6 +156,19 @@ def unpack_trimul(config):
 
 
 def _select_config(x, weights, mask, direction, eps):
+    if len(weights) > 10:
+        # AlphaFold 2 (the four bias vectors): the _c1 instantiations exist for the table's own defaults only, and the pretuned cells rank
+        # the bias-free kernels, so the biased call takes the deterministic lookup -- no A/B, no candidate grid.
+        ent = K.lookup(
+            "sm_90a",
+            x.shape[-1],
+            weights[0].shape[0],
+            "b",
+            x.shape[1],
+            "incoming" if direction == 2 else "outgoing",
+            True,
+        )
+        return {**{f"k1_{i}": v for i, v in enumerate(ent["k1"])}, **{f"k3_{i}": v for i, v in enumerate(ent["k3"])}}
     grid = trimul_candidates(x.shape[-1], weights[0].shape[0], x.shape[1], direction)
     if x.shape[-1] == 128 and weights[0].shape[0] == 256 and x.shape[1] == 128 and direction == 0:
         # L128: 128-token CTAs cover 128 of the 132 SMs, versus 86 CTAs
@@ -177,19 +193,49 @@ def _select_config(x, weights, mask, direction, eps):
     return choose("trimul_inproj", "trimul_fwd_sm90_cuda", dims, x.dtype, grid, device=x.device, near=near, run=run)
 
 
-def _run_inference(x, weights, mask, direction, eps, config, dest=None):
-    # weights: left, left gate, right, right gate, output gate, output, four LN affine tensors.
-    wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = weights
+def _inference_update_fake(x, weights, mask, direction, eps):
+    """Return the input shape and dtype, including its batch axis."""
+    return torch.empty_like(x)
+
+
+@opaque(fake=_inference_update_fake, name="trimul_h100_infer_update")
+def inference_update(
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    mask: torch.Tensor | None,
+    direction: int,
+    eps: float,
+) -> torch.Tensor:
+    """``inference`` returning the block's UPDATE alone, without the residual add: K3's ``_u`` member (``TMN_K3CU`` at the AlphaFold 2
+    widths), so the update is rounded once to ITS own magnitude instead of to ``ulp(|z|)``.  A caller that keeps the pair stream in
+    fp32 and adds there (``TriangleMultiplicationAF2.forward(..., residual=False)``) does not pay the residual stream's quantisation.
+    Raises -- never falls back to the residual form -- if the unit carries no update-only member for the selected tile."""
+    config = _select_config(x, weights, mask, direction, eps)
+    if len(weights) == 10:
+        # the selected K3 tile may be a variant the unit carries without an update-only member (the autotuned grid ranks the residual
+        # kernels): the update-only member exists for the tile table's own K3 of this length, which the AF2 branch of ``_select_config`` also uses
+        ent = K.lookup("sm_90a", x.shape[-1], weights[0].shape[0], "b", x.shape[1], "incoming" if direction == 2 else "outgoing", True)
+        config = {**config, **{f"k3_{i}": v for i, v in enumerate(ent["k3"])}}
+    return _run_inference(x, weights, mask, direction, eps, config, residual=False)
+
+
+def _run_inference(x, weights, mask, direction, eps, config, dest=None, residual=True):
+    # weights: left, left gate, right, right gate, output gate, output, four LN affine tensors; AlphaFold 2 appends four fp32 bias
+    # vectors -- the front gate [2 ch] and projection [2 ch] in plane-channel order (left | right), then the output gate [cz] and the
+    # output projection [cz] (``TriangleMultiplicationAF2``; the _c1 K1 / K3 add them to the accumulators).
+    wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo = weights[:10]
+    k1_bias = tuple(weights[10:12]) or None
+    k3_bias = tuple(weights[12:14]) or None
     # Batched samples (x [B, N, N, cz], B > 1): tokens b-major, the B samples stacked along the slow token axis (rows = B N) of one K1 / K3
-    # launch each, planes [c, B N, N] so the contraction batches over c x B; the mask is a token mask [B N]. Needs N % 16 == 0 (no pad).
+    # launch each, planes [c, B N, N] so the contraction batches over c x B; the mask is a token mask [B N]. Needs N % 8 == 0 (16-byte plane rows, no pad).
     bsz = x.shape[0]
     n = x.shape[1]
     cz = x.shape[-1]
     ch = wl.shape[0]
     z = x[0] if bsz == 1 else x.view(bsz * n, n, cz)
-    npad = (n + 15) // 16 * 16
+    npad = (n + 15) // 16 * 16 if bsz == 1 else (n + 7) // 8 * 8  # B samples: planes [c, B N, N], N a multiple of 8 (16-byte rows)
     if bsz > 1 and (npad != n or (mask is not None and mask.ndim != 1)):
-        raise ValueError("batched H100 TriMul inference needs N % 16 == 0 and a token mask [B N]")
+        raise ValueError("batched H100 TriMul inference needs N % 8 == 0 and a token mask [B N]")
     rows = bsz * npad
     with torch.cuda.device(x.device):
         T._launch_module()._make_context_current(x.device.index)
@@ -237,6 +283,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
         cache = kk.plans(w)
         port_k3 = (
             PORT_K3
+            and k3_bias is None  # the port's folded K3 has no slot for AlphaFold 2's output biases
             and direction == 0
             and cz == 128
             and n >= PORT_K3_MIN_LENGTH
@@ -261,6 +308,7 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             token_mask=mask is not None and mask.ndim == 1,
             stats=xs,
             rows=None if bsz == 1 else rows,  # one sample: N rows, planes padded to Np
+            bias=k1_bias,
         )
         # [c, B N, N] -> [c B, N, N]: the samples join the channel planes in cuBLAS's batch dim (a view; B = 1 is the same shape as before)
         fold = lambda t: t.view(-1, npad, npad)
@@ -290,11 +338,15 @@ def _run_inference(x, weights, mask, direction, eps, config, dest=None):
             Np=npad,
             cz=cz,
             ch=ch,
-            residual=True,
+            residual=residual,
             cfg=cfg["k3"],
             lnm=1,
             eps=eps,
             cache=cache,
             rows=None if bsz == 1 else rows,
+            bias=k3_bias,
+            # residual=False here means "return the update", not "release the z chunks differently": refuse loudly rather than hand
+            # the caller z + update
+            require_update=not residual,
         )
         return out.unsqueeze(0) if bsz == 1 else out.view(x.shape)

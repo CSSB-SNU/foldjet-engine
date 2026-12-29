@@ -568,7 +568,7 @@ class TokenDiTProtenix(BackendModule):
     # pair per trunk_seed, the key mask expanded over B), 16 heads x 48, cond 384 or 768, pair 128 / 256 / 512 (inference also cond 512 and
     # pair 448: kernels/conditioned_transition/cuda/token_dit_wide.cu) (the fused blocks' row
     # kernels and weight packs are built per cond / pair width), transition n = 2, LayerNorm eps 1e-5,
-    # a key mask shared by the samples; inference L a multiple of 128, training any L (padded to 128).
+    # a key mask shared by the samples; inference L a multiple of 64, training any L (padded to 128).
     def _apply(self, fn, *args, **kwargs):
         self.__dict__.pop(_CALL_CACHE, None)  # a conversion can change the parameters' dtype / device (the call cache's constants)
         return super()._apply(fn, *args, **kwargs)
@@ -822,7 +822,7 @@ class TokenDiTBoltz2(VariantTokenCuda, TokenDiTProtenix):
     # history: docs/version_history/modules.token_dit.md
     backend_versions: ClassVar[dict[str, int]] = {
         **TokenDiTProtenix.backend_versions,
-        "cuda:h100_sm90": 10,  # fp32 inference as TokenDiTProtenix cuda:h100_sm90 8; the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels)
+        "cuda:h100_sm90": 11,  # 11 (merged): design 10 (bf16 and fp32 inference at L a multiple of 64, as TokenDiTProtenix 9) and main 10 (fp32 inference as TokenDiTProtenix 8) together; 9: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); 8: as TokenDiTProtenix cuda:h100_sm90 5 (the pair bias on the AttentionPairBias kernels); chained stack passes; cuBLAS up-gate expand at <= 256 rows
         "cuda:a100_sm80": 7,  # bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles; this block refuses extra_pair_bias on the sm_80 cards
         "cuda:5090_sm120": 7,  # fp32 inference unpadded at the odd multiples of 64 too
     }

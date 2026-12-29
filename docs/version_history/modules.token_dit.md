@@ -62,6 +62,10 @@ to TokenDiTProtenix and the classes deriving from it.
 - **8** (2026-12-15): fp32 inference on the native 64-row tiles (gemm_swiglu_m64_sm90 expand, gemm_tf32_m64_sm90 squeeze at the one-wave sizes, the 64-row attention core with K / V cluster multicast, the H100 side-stream fork; FOLDJET_ENGINE_TOKEN_NATIVE64): results change at TF32 rounding (h rounded RNA before the squeeze).
 - **9** (2026-12-15): fp32 inference: the squeeze (N 768, K 1536) at M 2880..4160 on the 128-row TF32 tile (gemm_tf32_sk_sm90: two warpgroups x 64 rows, 192 columns) reading the native expand's TF32-rounded h as it is (outputs change at fp32 accumulation order; every subclass with the native expand except Boltz-2).
 - **10** (2026-12-16): inference, same kernels' bits: fp32 (default options, 128-wide pair, four or more samples) issues the v^T GEMM on the chain from L 576, beside the pair pass instead of behind it (FOLDJET_ENGINE_TOKEN_H100_VT_MAIN); bf16: the 64-unit SwiGLU tiles read the token pack's 128-unit rows (`pack128`; was a re-tiled weight copy of 9.5 us at the lengths that pick them). TokenDiTMiniWorld inherits it.
+- **9** (2026-12-22; Boltz2 10, RoseTTAFold3 9, Chai-1 9; 8 = the ex2 + rcp sigmoid): bf16 and fp32 inference at L a multiple of 64 (was 128): the
+  gated cores (`attn_inf`, the TF32 `attn_tf32_inf`) and the SwiGLU GEMM run their 128-row tiles with a masked last tile of 64 rows (the
+  cores skip the stores past the sample and clamp the bias rows they read, the GEMM's loads zero-fill and its stores clip). L % 128 == 0
+  calls are bit-identical to 8.
 
 ### cuda:b200_sm100
 - **1** (2026-11-16): the B200 (sm_100a) fused inference / training blocks (kernels/integrations/token_dit*.py: their sm_100a paths, the

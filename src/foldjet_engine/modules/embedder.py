@@ -25,6 +25,7 @@ A :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_pytorch`
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 from typing import Any, ClassVar, Literal, cast
 
@@ -292,14 +293,14 @@ _GLUE_B200 = True
 _FEAT_B200 = True
 
 
-_FEAT_DWK = __import__("os").environ.get("SWA_FEATDWK", "1") == "1"  # swa_embed_dwf_sm100 for the features' weight gradient
+_FEAT_DWK = _sw.ENV.get("SWA_FEATDWK", "1") == "1"  # swa_embed_dwf_sm100 for the features' weight gradient
 #: Development switches (all on): the inference read-out's terminal norm on swa_embed_outnorm_sm100 (it also zeroes the
 #: scatter's accumulator), the master read-out weight's bf16 form cached, the read-out scatter on one thread a group of 8 atoms
 #: (swa_embed_scatter8_sm100), the RoPE launch beside the features on a side stream (training)
-_EVAL_OUTNORM = __import__("os").environ.get("SWA_EVAL_OUTNORM", "1") == "1"
-_EVAL_RW = __import__("os").environ.get("SWA_EVAL_RW", "1") == "1"
-_SCATTER8 = __import__("os").environ.get("SWA_SCATTER8", "1") == "1"
-_ROPE_SIDE = __import__("os").environ.get("SWA_ROPE_SIDE", "1") == "1"
+_EVAL_OUTNORM = _sw.ENV.get("SWA_EVAL_OUTNORM", "1") == "1"
+_EVAL_RW = _sw.ENV.get("SWA_EVAL_RW", "1") == "1"
+_SCATTER8 = _sw.ENV.get("SWA_SCATTER8", "1") == "1"
+_ROPE_SIDE = _sw.ENV.get("SWA_ROPE_SIDE", "1") == "1"
 
 
 class _nullctx:

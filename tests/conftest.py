@@ -10,6 +10,23 @@ import functools
 
 import pytest
 
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--switch",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="set a foldjet_engine development switch (foldjet_engine._switches) for the whole run; the switches have no environment variable",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    from foldjet_engine import _switches
+
+    _switches.apply_pairs(config.getoption("--switch"))
+
+
 #: marker -> the CUDA capability it needs
 CARDS = {"h100": (9, 0), "a100": (8, 0), "rtx5090": (12, 0)}
 
@@ -38,6 +55,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 item.add_marker(
                     pytest.mark.skip(reason=f"needs an {m.upper()} (sm_{CARDS[m][0]}{CARDS[m][1]}), this is sm_{cap[0]}{cap[1]}")
                 )
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """``@pytest.mark.gpu_mem(gb)``: skip (with the numbers) when less than ``gb`` GiB of device memory is free right now. The big-plane
+    tests need tens of GiB; on a GPU shared with other jobs they would die with an out-of-memory error that says nothing about the
+    kernel."""
+    marker = item.get_closest_marker("gpu_mem")
+    if marker is None:
+        return
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+    need = float(marker.args[0] if marker.args else marker.kwargs["gb"])
+    torch.cuda.empty_cache()  # what earlier tests of this process cached is this process's to give back; only others' memory counts
+    free, total = (x / 2**30 for x in torch.cuda.mem_get_info())
+    if free < need:
+        pytest.skip(f"needs {need:.0f} GiB of free device memory, {free:.1f} of {total:.1f} GiB are free (GPU shared with other jobs)")
 
 
 @pytest.fixture(autouse=True)

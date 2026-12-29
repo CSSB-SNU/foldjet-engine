@@ -52,6 +52,11 @@ constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
 #ifndef FCLS
 #define FCLS 1                    // samples per cluster: the bias tile is multicast to the FCLS CTAs that share it
 #endif
+#ifndef BIAS_FREE
+#define BIAS_FREE 0              // 1: the attention has NO bias term -- the bias tile is neither loaded nor read and S is seeded with
+#endif                           // (key mask - LSE) alone (AlphaFold 2's MSA column attention: kernels/msa_attention/cuda/h100.py).
+                                 // The caller still passes a bias tensor, for the shapes and a valid tensor map; not one of its bytes
+                                 // is read. The biased build (0) is untouched: every difference is inside `if constexpr (BIAS_FREE)`.
 #ifndef DHP
 #define DHP 48
 #endif
@@ -75,6 +80,7 @@ static_assert(!PSB || FCLS == 1, "a per-sample bias tile is not shared, so there
 #define PSB_DB 0                 // 1 (with PSB): also write each sample's dbias, [H, A, L(query), L(key)] bf16, times ln 2 (the gradient
 #endif                           // of the bias in log2 units), straight from the dS registers -- no fp32 buffer, no conversion pass
 static_assert(!PSB_DB || PSB, "a per-sample dbias needs a per-sample bias");
+static_assert(!BIAS_FREE || (!PSB && !PSB_DB && !DQ_BIAS && FCLS == 1), "a bias-free build has no bias and no bias gradient");
 #ifndef BWD_BF16
 #define BWD_BF16 0
 #endif
@@ -212,6 +218,7 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
           mbar_arrive_expect_tx(&full[s], BN * QW * 2);
           tma_load_2d(slot + SKV, &mv, &full[s], qcol, samp * L + n * BN);
         } else {
+          if (BIAS_FREE) { mbar_arrive(&full[s]); continue; }        // no bias tile: a plain arrive, no transaction bytes
           mbar_arrive_expect_tx(&full[s], SB);
           if (FCLS == 1) tma_load_2d(slot + 2 * SKV, &mbias, &full[s], n * BN, brow);
           else if (rank == (uint32_t)(n % FCLS))
@@ -280,21 +287,36 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
         if (HASM) { const float2 t = *reinterpret_cast<const float2*>(kmr + n * BN + j * 8 + cb); mk[2 * j] = t.x; mk[2 * j + 1] = t.y; }
         else { mk[2 * j] = 0.f; mk[2 * j + 1] = 0.f; }
       }
-      const uint32_t sbn = slot + 2 * SKV + wg * 8192;
+      if constexpr (BIAS_FREE) {                                    // no bias term: seed mask - LSE
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {                                 // seed: bias * log2 e + mask - LSE -> S is log2 P
-        uint32_t bm[2][4];
+        for (int h = 0; h < 2; ++h) {
 #pragma unroll
-        for (int half = 0; half < 2; ++half)
-          ldsm_x4(bm[half], sbn + sw128(16 * warp + 8 * h + (lane & 7), 8 * (4 * half + (lane >> 3)) * 2));
+          for (int j = 0; j < 8; ++j) {
+            sc[4 * j + 2 * h] = mk[2 * j] - lse[h];
+            sc[4 * j + 2 * h + 1] = mk[2 * j + 1] - lse[h];
+            if constexpr (APB_NATURAL) {
+              sc[4 * j + 2 * h] = (-lse[h] * LN2F) * IRSQDV;
+              sc[4 * j + 2 * h + 1] = (-lse[h] * LN2F) * IRSQDV;
+            }
+          }
+        }
+      } else {
+        const uint32_t sbn = slot + 2 * SKV + wg * 8192;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const float2 b = bf2f(bm[j >> 2][j & 3]);
-          sc[4 * j + 2 * h] = b.x + (mk[2 * j] - lse[h]);
-          sc[4 * j + 2 * h + 1] = b.y + (mk[2 * j + 1] - lse[h]);
-          if constexpr (APB_NATURAL) {
-            sc[4 * j + 2 * h] = (b.x - lse[h] * LN2F) * IRSQDV;
-            sc[4 * j + 2 * h + 1] = (b.y - lse[h] * LN2F) * IRSQDV;
+        for (int h = 0; h < 2; ++h) {                               // seed: bias * log2 e + mask - LSE -> S is log2 P
+          uint32_t bm[2][4];
+#pragma unroll
+          for (int half = 0; half < 2; ++half)
+            ldsm_x4(bm[half], sbn + sw128(16 * warp + 8 * h + (lane & 7), 8 * (4 * half + (lane >> 3)) * 2));
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float2 b = bf2f(bm[j >> 2][j & 3]);
+            sc[4 * j + 2 * h] = b.x + (mk[2 * j] - lse[h]);
+            sc[4 * j + 2 * h + 1] = b.y + (mk[2 * j + 1] - lse[h]);
+            if constexpr (APB_NATURAL) {
+              sc[4 * j + 2 * h] = (b.x - lse[h] * LN2F) * IRSQDV;
+              sc[4 * j + 2 * h + 1] = (b.y - lse[h] * LN2F) * IRSQDV;
+            }
           }
         }
       }

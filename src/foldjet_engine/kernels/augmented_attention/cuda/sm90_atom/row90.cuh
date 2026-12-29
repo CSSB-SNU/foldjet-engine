@@ -169,6 +169,51 @@ DEVI void st_nt(const float (*v)[4], T* p, size_t ld, int col, int g, int t) {
 DEVI void ld_tile(Tile& c, const T* p, size_t ld, int col0, int g, int t) { ld_nt<16>(c.f, p, ld, col0, g, t); }
 DEVI void st_tile(const Tile& c, T* p, size_t ld, int col0, int g, int t) { st_nt<16, false>(c.f, p, ld, col0, g, t); }
 DEVI void st_tile_op(const Tile& c, T* p, size_t ld, int col0, int g, int t) { st_nt<16, true>(c.f, p, ld, col0, g, t); }
+// ---- SF32: bf16 operands, fp32 residual stream. The stream tensors (the block input / output) are SX = float in memory in the bf16 tile
+// layout (a lane's 8 consecutive columns of a group of 32 = two float4); every other tensor stays T = bf16. The residual sum is never rounded.
+#ifndef SF32
+#define SF32 0
+#endif
+#if SF32
+static_assert(!TF32, "SF32 is a bf16-compute build");
+typedef float SX;
+template <int NT>
+DEVI void ld_nt_x(float (*v)[4], const float* p, size_t ld, int col, int g, int t) {
+  const float* r0 = p + (size_t)g * ld + col + VEC * t;
+  const float* r1 = r0 + 8 * ld;
+#pragma unroll
+  for (int gp = 0; gp < NT / TPG; ++gp) {
+    const float4 a0 = *reinterpret_cast<const float4*>(r0 + gp * GS), a1 = *reinterpret_cast<const float4*>(r0 + gp * GS + 4);
+    const float4 b0 = *reinterpret_cast<const float4*>(r1 + gp * GS), b1 = *reinterpret_cast<const float4*>(r1 + gp * GS + 4);
+    const float ra[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, rb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      v[gp * TPG + s][0] = ra[2 * s]; v[gp * TPG + s][1] = ra[2 * s + 1];
+      v[gp * TPG + s][2] = rb[2 * s]; v[gp * TPG + s][3] = rb[2 * s + 1];
+    }
+  }
+}
+template <int NT>
+DEVI void st_nt_x(const float (*v)[4], float* p, size_t ld, int col, int g, int t) {
+  float* r0 = p + (size_t)g * ld + col + VEC * t;
+  float* r1 = r0 + 8 * ld;
+#pragma unroll
+  for (int gp = 0; gp < NT / TPG; ++gp) {
+    *reinterpret_cast<float4*>(r0 + gp * GS) = make_float4(v[gp * TPG][0], v[gp * TPG][1], v[gp * TPG + 1][0], v[gp * TPG + 1][1]);
+    *reinterpret_cast<float4*>(r0 + gp * GS + 4) = make_float4(v[gp * TPG + 2][0], v[gp * TPG + 2][1], v[gp * TPG + 3][0], v[gp * TPG + 3][1]);
+    *reinterpret_cast<float4*>(r1 + gp * GS) = make_float4(v[gp * TPG][2], v[gp * TPG][3], v[gp * TPG + 1][2], v[gp * TPG + 1][3]);
+    *reinterpret_cast<float4*>(r1 + gp * GS + 4) = make_float4(v[gp * TPG + 2][2], v[gp * TPG + 2][3], v[gp * TPG + 3][2], v[gp * TPG + 3][3]);
+  }
+}
+DEVI void ld_tile_x(Tile& c, const SX* p, size_t ld, int col0, int g, int t) { ld_nt_x<16>(c.f, p, ld, col0, g, t); }
+DEVI void st_tile_x(const Tile& c, SX* p, size_t ld, int col0, int g, int t) { st_nt_x<16>(c.f, p, ld, col0, g, t); }
+DEVI float rs_x(float x) { return x; }   // the stream's sums are not rounded
+#else
+typedef T SX;
+DEVI void ld_tile_x(Tile& c, const SX* p, size_t ld, int col0, int g, int t) { ld_tile(c, p, ld, col0, g, t); }
+DEVI void st_tile_x(const Tile& c, SX* p, size_t ld, int col0, int g, int t) { st_tile(c, p, ld, col0, g, t); }
+DEVI float rs_x(float x) { return round_store(x); }
+#endif
 // a float2 of a per-column fp32 vector for tile nt
 DEVI float2 colv(const float* v, int nt, int t) { return *reinterpret_cast<const float2*>(v + pcol(nt, t)); }
 // ---- per-CTA column sums (bias gradients): a warp's 16 rows -> red[warp][128] (shared), the CTA's 8 warps -> part[set][128] ----------

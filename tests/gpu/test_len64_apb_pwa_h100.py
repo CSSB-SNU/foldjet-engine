@@ -103,10 +103,12 @@ def test_pwa_fwd3_cluster2_is_bit_identical_at_odd_64(length: int, depth: int) -
 
 @needs_h100
 @pytest.mark.parametrize("build,depth", [(lambda: AttentionPairBias(d_single=384, d_pair=128, n_head=16), None), (lambda: MSAPairWeightedAveraging(d_msa=64, d_pair=128, n_head=8, d_hidden=32, p_drop=0.0), 32)])
-def test_training_at_odd_64_is_refused(build, depth) -> None:
+def test_training_at_odd_64_is_served_by_padding(build, depth) -> None:
+    """Training at an odd multiple of 64 on the H100: main refused it (training buckets are 128 tokens); design pads it to the next multiple of
+    128 inside the module (the pad and the cut are autograd ops; its own tests check the gradients), so the merged tree serves it."""
     m = _built(build()).set_backend("cuda").train()
     inp = m.make_inputs(length=192, samples=1, depth=depth, dtype=torch.bfloat16, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1))
     inp = {k: (v.requires_grad_(v.is_floating_point()) if torch.is_tensor(v) else v) for k, v in inp.items()}
     with torch.autocast("cuda", dtype=torch.bfloat16):
         why = m.unsupported(**inp)
-    assert why is not None and "multiple of 128" in why, why
+    assert why is None, why

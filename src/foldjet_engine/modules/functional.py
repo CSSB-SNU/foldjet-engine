@@ -342,13 +342,22 @@ def pool_atoms(x, idx, gather_mask, atom_mask):
 
 
 # ------------------------------------------------------------------------------------------------------------------------- smooth LDDT
+def weighted_mean(loss: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``sum(w * loss) / max(sum(w), 1)`` of per-(augment, structure) losses [A, B] and weights [A, B]."""
+    weight = weight.to(loss.dtype).reshape(loss.shape)
+    return (loss * weight).sum() / weight.sum().clamp(min=1.0)
+
+
 LDDT_BINS = (0.5, 1.0, 2.0, 4.0)
 LDDT_NUC_CUTOFF, LDDT_OTHER_CUTOFF = 30.0, 15.0
 
 
-def smooth_lddt_loss(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+def smooth_lddt_loss(
+    x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None
+) -> torch.Tensor:
     """AlphaFold 3 Algorithm 27 written out densely (an [N, N] tensor per augment): x_pred [A, B, N, 3], gt [B, N, 3] (the same rigid
-    structure for every augment), is_nuc / mask [B, N] bool -> scalar ``mean_{a, b} (1 - smooth_lddt)``."""
+    structure for every augment), is_nuc / mask [B, N] bool -> scalar ``mean_{a, b} (1 - smooth_lddt)``; with ``weight`` [A, B] (the
+    per-(augment, structure) weights of a masked-in sample set): ``sum_ab w_ab (1 - smooth_lddt_ab) / max(sum w, 1)``."""
     exact = "donot_use_mm_for_euclid_dist"  # the matmul form cancels |a|^2 + |b|^2 - 2ab: errors ~1e-4 A at structure scale
     d_pred = torch.cdist(x_pred, x_pred, compute_mode=exact)  # [A, B, N, N]
     d_gt = torch.cdist(gt, gt, compute_mode=exact)  # [B, N, N]
@@ -358,7 +367,7 @@ def smooth_lddt_loss(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tenso
     n = gt.shape[-2]
     keep = (d_gt < cutoff) & mask.unsqueeze(-1) & mask.unsqueeze(-2) & ~torch.eye(n, dtype=torch.bool, device=gt.device)
     lddt = (score * keep).sum(dim=(-1, -2)) / keep.sum(dim=(-1, -2)).clamp(min=1)
-    return (1.0 - lddt).mean()
+    return (1.0 - lddt).mean() if weight is None else weighted_mean(1.0 - lddt, weight)
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- trimul

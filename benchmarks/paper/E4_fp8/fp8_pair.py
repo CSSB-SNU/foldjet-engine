@@ -18,6 +18,7 @@ Training is not measured: no FP8 backward exists, ``engine-fp8`` runs the defaul
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import copy
@@ -72,11 +73,11 @@ def _steps(base, inputs, autocast):
 def main(argv=None) -> int:
     args = _parse(argv)
     if args.gates == "none":
-        os.environ["FOLDJET_ENGINE_TRIMUL_FP8_MINL"] = "0"  # before the first import of the kernels
-        os.environ["FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS"] = "0"  # the B200 TriAttn gate (a no-op on every other card)
-        os.environ["FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL"] = "0"  # the RTX 5090 e4m3 TriAttn gate (a no-op on every other card)
-        os.environ["FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY"] = "1"  # and its PV-only core (unfused kinds; off when shipped)
-        os.environ.setdefault("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS", "0")  # the token DiT row gates
+        _sw.ENV["FOLDJET_ENGINE_TRIMUL_FP8_MINL"] = "0"  # before the first import of the kernels
+        _sw.ENV["FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS"] = "0"  # the B200 TriAttn gate (a no-op on every other card)
+        _sw.ENV["FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL"] = "0"  # the RTX 5090 e4m3 TriAttn gate (a no-op on every other card)
+        _sw.ENV["FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY"] = "1"  # and its PV-only core (unfused kinds; off when shipped)
+        _sw.ENV.setdefault("FOLDJET_ENGINE_TOKEN_DIT_FP8_MIN_ROWS", "0")  # the token DiT row gates
     import torch
     from paper_common import cfg as cfgmod
     from paper_common import provenance

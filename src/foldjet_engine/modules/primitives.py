@@ -84,7 +84,13 @@ def _trunc_normal_init(
     random_state: np.random.RandomState | None = None,
 ) -> None:
     """Initialize weights ``[fan_out, fan_in]`` with a truncated normal distribution, drawn by scipy from numpy's global random state
-    (``random_state``: another ``RandomState`` to draw from; :mod:`foldjet_engine.modules.init` passes a seeded one)."""
+    (``random_state``: another ``RandomState`` to draw from; :mod:`foldjet_engine.modules.init` passes a seeded one).
+
+    A meta tensor holds no values to write, so nothing is drawn for one: building a stack under ``torch.device("meta")`` -- to take a
+    released model's own parameters, or to load a state dict over it -- costs no draws. scipy's truncated normal is slow (~0.1 s for a
+    768 x 768 weight), so this is the difference between seconds and nothing."""
+    if weights.device.type == "meta":
+        return
     from scipy.stats import truncnorm
 
     std = trunc_normal_std(weights, scale=scale, a=a, b=b, fan=fan)

@@ -9,6 +9,7 @@ an eager redo of a saturating call). FP8 arm: ``fp8.check()`` after every forwar
 and the route counters per case. Resumable: one .pt (coords, plddt, ptm, iptm) + .json per finished case."""
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import argparse
 import json
@@ -32,11 +33,11 @@ args = ap.parse_args()
 for key in [k for k in os.environ if k.startswith("FOLDJET_ENGINE_") and "FP8" in k]:
     os.environ.pop(key)
 if args.arm == "fp8":
-    os.environ["FOLDJET_ENGINE_FP8"] = "safe"
-    os.environ["FOLDJET_ENGINE_FP8_MODEL"] = args.model
+    _sw.ENV["FOLDJET_ENGINE_FP8"] = "safe"
+    _sw.ENV["FOLDJET_ENGINE_FP8_MODEL"] = args.model
 for kv in args.env:
     k, v = kv.split("=", 1)
-    os.environ[k] = v
+    _sw.ENV[k] = v
 
 import torch  # noqa: E402
 

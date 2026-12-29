@@ -18,6 +18,7 @@ Same interface as ``opm_fp8`` (the H100 module of the slot): ``POLICY``, ``GUARD
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import math
 import os
@@ -30,9 +31,9 @@ from foldjet_engine.fp8 import env as _fp8_env
 
 E4M3_MAX = 448.0
 POLICY = _fp8_env("FOLDJET_ENGINE_OPM_FP8") or None
-GUARD = os.environ.get("FOLDJET_ENGINE_OPM_FP8_GUARD", "sync")
-HEADROOM = float(os.environ.get("FOLDJET_ENGINE_OPM_FP8_HEADROOM", "16"))
-MIN_S: int | None = int(os.environ["FOLDJET_ENGINE_OPM_FP8_SM120_MINS"]) if "FOLDJET_ENGINE_OPM_FP8_SM120_MINS" in os.environ else None
+GUARD = _sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_GUARD", "sync")
+HEADROOM = float(_sw.ENV.get("FOLDJET_ENGINE_OPM_FP8_HEADROOM", "16"))
+MIN_S: int | None = int(_sw.ENV["FOLDJET_ENGINE_OPM_FP8_SM120_MINS"]) if "FOLDJET_ENGINE_OPM_FP8_SM120_MINS" in _sw.ENV else None
 GUARD_STATS = {"calls": 0, "retries": 0, "fallbacks": 0, "capture_fallbacks": 0, "calibrations": 0, "declined": 0}
 _CACHES: dict = {}  # per module (key: data_ptr of to_left.weight, dropped with it): {"policy", "s" [2], "q" [2], "sab": (s0, s1)}
 _LAZY: dict = {}

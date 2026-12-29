@@ -1,8 +1,11 @@
 # Triangle attention on H100 (sm90)
 
-Scope: the triangular gated self-attention classes of `modules/triangle.py` — `TriangleAttention`, `TriangleAttentionAF3`,
+Scope: the triangular gated self-attention classes of `modules/triangle.py` — `TriangleAttention`, `TriangleAttentionAF2`,
+`TriangleAttentionAF3`,
 `TriangleAttentionRF3`, `TriangleAttentionChai1`, `TriangleAttentionChai1Confidence` (backends `pytorch`, `cuda`, `triton`, `cueq`,
-`anthropic`) and `BidirectionalTriangleAttention` (`pytorch`, `cuda`). The requirement rows (`requirements/requirements_module.csv`)
+`anthropic`) and `BidirectionalTriangleAttention` (`pytorch`, `cuda`). `TriangleAttentionAF2` is `TriangleAttention`'s update with
+RoseTTAFold3's two projection biases, which the kernels already carry, so it needs no kernel of its own; its rows are
+(d_pair, heads) = (128, 4) and (64, 4) at L 128 / 215 / 256-768. The requirement rows (`requirements/requirements_module.csv`)
 ask for L 128-768 (multiples of 128), starting and ending node, `p_drop=0.25`, dtype `master` (bf16 activations, fp32 master
 parameters), modes `eval` and `train`, at (d_pair, heads[, d_hidden]) = (64, 2), (64, 4), (64, 4, 128), (128, 4), (256, 8),
 (384, 12) for `TriangleAttention`; (64, 4), (128, 4), (256, 8), (512, 8) for AF3; (64, 4, 256), (128, 4) for RF3; (64, 4, 128),
@@ -366,7 +369,11 @@ more samples, or whose working set exceeds `CHUNK_MEMORY_FRACTION = 0.85` of the
 under torch.compile and CUDA-graph capture). Training chunks are one autograd node (`_Chunked`): chunks keep their saved tensors
 when they fit, else the backward reruns each chunk's forward; parameter gradients are summed in fp32 in chunk order and rounded once.
 One inference sample above the cap runs in blocks of pair rows (`_generic_rows`). L that is not a multiple of 128 is padded to the
-next one (pad keys masked, pad rows cut), so L = 144 costs an L = 256 call. The launches are `opaque` custom ops
+next one (pad keys masked, pad rows cut), so L = 144 costs an L = 256 call. Because that padding is unconditional, the **training**
+path takes any `L >= 1` (2026-12-14): the real block's output, input gradient and every parameter gradient are bit-identical to the
+same call padded to 128 by the caller (the padded rows carry a zero cotangent, so no gradient sees them), and the kernels never see
+another shape. Inference keeps `L % 16 == 0` on this route -- `h100_dh` already serves the other lengths with its own 64-token pad,
+and widening the rule there would move those calls onto a different kernel for no gain. The launches are `opaque` custom ops
 (`triattn_h100_infer`, `triattn_h100_fwd`, `triattn_h100_bwd`): one op forward and one backward per autograd node.
 
 ## Triton core
@@ -405,8 +412,8 @@ runs the kernel's default config (warned once). The CUDA kernels take no table: 
 ## Limits / unsupported calls
 
 `cuda` (`_cuda_route`): CUDA tensor on capability (9, 0) (capability (8, 0) goes to `_cuda_route_sm80`, the A100 path); bf16 pair (no fp32 kernel); self-attention, no q / k RMSNorm; square
-pair, bool `[B, L]` mask. sm90 route: d_pair = to_query in-features, multiple of 8, <= 512; head width 16 / 32; <= 16 heads; L % 16
-== 0 (training: head width 16 / 32 / 64). Training (grad or live dropout) runs on the sm90 route for every class and variant (fused for
+pair, bool `[B, L]` mask. sm90 route: d_pair = to_query in-features, multiple of 8, <= 512; head width 16 / 32; <= 16 heads;
+inference L % 16 == 0, training any L (head width 16 / 32 / 64). Training (grad or live dropout) runs on the sm90 route for every class and variant (fused for
 the standard module at d128 x 4 heads, else width-generic). dh route (inference only): head width 32 / 64, d_pair % 8 == 0 and <=
 512. Everything else returns a reason (`BackendUnsupported`). `triton`: bf16 pair only; the bias-only form
 (`use_self_attention=False`) is refused by every library / engine backend of the single-direction classes. Heads of 96 / 128 channels have no engine kernel.
@@ -663,3 +670,105 @@ Changes (outputs change within rounding; `backend_versions["cuda:h100_sm90"]`: A
 - Tests: `tests/gpu/test_triattn_h100_d64_train.py`.
 Measured (graph replay, interleaved, same-cubin control base2 within 1 %; sustained / cool; step = forward + backward, live dropout): RF3 64x4x64 L384 / 512 / 768 / 1024: 2.70 -> 2.59, 5.47 -> 5.14, 15.9 -> 14.2, 35.2 -> 31.2 ms (sustained; cool -4 / -4.5 / -8 / -9 %); Chai-1 256x4x64 L384 / 512 / 768 / 1024: 3.08 -> 2.94, 6.17 -> 5.71, 17.5 -> 15.9, 38.5 -> 34.6 ms; Triton (same process) 3.28 / 6.30 / 16.4 / 34.7 ms (RF3), 4.47 / 8.35 / 21.3 / 43.6 ms (Chai-1): the loss to Triton is gone. Forward core alone (L256 / 512 / 1024): 0.82 / 0.74 / 0.63 of the mma.sync core. Tried, no gain: TA_POLY 4 / 8 on the bf16 32-channel forward core (1.33 / 1.29x slower, L1024 H4). Gradient error vs fp64 (RF3 L256, Chai-1 ending L256, AF3 512x8 L128): per tensor rms 2e-3 .. 8e-3, equal to the mma.sync path within 1e-4; two runs bitwise equal. L1536 training OOMs with three graphs resident (not measured alone).
 
+## Training at 64-multiples off the 128 granule: masked-tail kernels (design bucket 64, 2026-12-23)
+
+Design hallucination (Mosaic, BoltzDesign1, BindCraft, ef2inv) differentiates through the trunk at the design bucket of 64 tokens
+(L = 192 / 320 / 448 / 576), while real training stays at 128-token buckets. The fused d_pair = d_hidden = 128, 4-head training path
+(`integrations/triattn_h100_sm90.py`, `cuda:h100_sm90` 14, AF3 15) no longer pads such a pair to the next multiple of 128: `cuda/h100_up64.py`
+runs front / core / tail / backward on the pair as it is (`h100_sources/triattn_{front,t64,bwd}_up_sm90.cu`; the original sources are untouched).
+Tiles stay 128 wide; the last tile of a pair row holds 64 live rows, the rest reads the next row (TMA zero fill past the tensor) and is never
+stored; the core's out-of-range keys are masked by the bias, stored with rows of `Lp` columns (`-inf` past L; `sbias` is `[B, H, L, Lp]`); the
+dead 64-key half of the tail key tile is exponentiated as before (p = 0). Switch: `FJE_UP64=0` (or `h100_up64.ENABLED = False` before a capture) = the
+padded route. Not bit-identical to the padded route (the query-side backward is the stream-K kernel, its fp32 sums have another order);
+accuracy vs float64 equals it (`tests/gpu/test_triattn_h100_up64.py`).
+
+AlphaFold 2 flavour (`TriangleAttentionAF2`, gate bias + out-projection bias, update-only form; BindCraft / BindCraft2 / ColabDesign): the same kernels, no new
+kernel source. `triattn_h100_sm90._train_kind` returns `FUSED` for a module with biases or the update-only form at d_pair = d_hidden = 128, 4 heads,
+standard bias orientation, at such a length (before: `GENERIC`, padded to 128). `h100_up64.train_forward` adds the gate bias to the front's g in place (fp32,
+one rounding; the saved g carries it, so the gate backward reads it unchanged), passes the out bias to the tail (`bo`: fp32, before the dropout
+scale, one rounding; the tail already had it for inference) and, for the update-only form, a zero pair as the tail's residual operand;
+`train_backward` seeds dpair with zeros instead of dy (update-only), and makes d gate bias = column sums of dg and d out bias = column sums of
+dy o drop by two torch reductions. The multiples of 128 and every module without these biases keep their routes.
+
+Module training step (fwd + bwd, p_drop 0.25, master weights, CUDA graph, same process alternating, 7 reps, cold + 2nd dropped; L2 not flushed):
+
+| L | padded (ms) | masked tail (ms) | speedup |
+|---|---|---|---|
+| 192 | 0.535 | 0.312 | 1.71x |
+| 320 | 1.286 | 0.778 | 1.65x |
+| 448 | 2.414 | 1.621 | 1.49x |
+| 576 | 4.128 | 2.876 | 1.44x |
+
+Per kernel at L = 192 (starting node, ms): core forward 0.060 -> 0.036, key-side backward 0.059 -> 0.039, query-side backward 0.090 -> 0.059,
+head backward 0.052 -> 0.034, weight gradients 0.045 -> 0.031, gate backward 0.042 -> 0.031, front 0.032 -> 0.024, plus 0.052 of pad / cut copies gone (the tail kernel is
+counted under another name in the two graphs and is left out here). The native 64-key-step forward / key-side backward of the len64 work was 1.006-1.020x these
+(module level): not kept.
+
+### Query-side backward at the design bucket (Mosaic step, L = 192; 2026-12-23)
+
+Census of the Mosaic step (175 tokens, bucket 192, 91 ms, graph replay): TriangleAttention 37 % (136 calls: query-side backward `triattn_bwd_q8_sm90` 8.9 %, forward core
+7.6 %, key-side backward 6.0 %, head backward 5.2 %, gate backward 3.8 %, front 3.4 %, tail 2.5 %). One call (starting node, B = 1, 260 us): q8 58 us, forward 45, kv 40, head 35, gate 27,
+front 24, tail 17, plumbing 11 (torch reduction of the dbias slabs 5, zero fills 4, add 2), two weight packs 4.
+
+ncu (`--set full`, per kernel; 1 CTA / SM, 384 threads, occupancy 18.75 % theoretical / 14 % achieved, setmaxnreg 232 consumer): `triattn_bwd_q8_sm90` grid 96 of 132 SMs (0.73 waves: 12 (b, h, tile)
+units x 8 slabs of 3 groups of 8 rows), tensor pipe 14.5 % of active cycles (2.4 % gmma issue), XU 19.8 %, ALU 23.7 %, FMA 15.4 %, issue slots 34.5 %, 0.47 eligible warps / scheduler;
+stalls: long-scoreboard 36 % of the samples (mbarrier waits on the Q / dO group load, the stage ring and the dbias hand-off between the two warpgroups), wait 18 %, selected 15 %. `triattn_bwd_kv_sm90`
+132 CTAs but 576 equal tasks = 4.36 waves (87 %), issue slots 46 %, 0.68 eligible warps. The row-wise kernels (front, tail, gate, head backward) walk 288 128-row tiles = 2.18 waves of 132 SMs (3 rounds: 73 %),
+DRAM 36-47 %. Nothing is shared between the two core backward kernels but the recomputed P / dP (the key side needs dK / dV over the queries, the query side dQ over the keys and dbias over the rows;
+one pass would need a third reduction axis on chip: dbias slabs of one row pair = 96 partials per element instead of 24-32) -- not built.
+
+Kept (module step L = 192 / 320: 1.12 / 1.07x; Mosaic step 1.052x, BoltzDesign1 step 1.049x, same-process alternating):
+* groups of 6 pair rows (three rows a warpgroup, `TB_RW=3`) instead of 8, with the Q / dO row buffers doubled (smem 224 KiB) so the next group's rows load while the current group runs: the
+  critical path is waves x groups x rows = 1 x 3 x 6 = 18 rows instead of 24 on 132 SMs (11 slabs x 12 units); `q8_plan` (h100_up64.py) picks rows and slabs by a microsecond cost model fitted to 60 measured (rows, slabs) points (waves x groups x rows x per-row cost + slab-sum cost; at most 3 % off the measured best on the swept shapes);
+* dbias slabs written by their first group (TMA store: no zero fill of the slabs and of dbias) and summed by one kernel in slab order; the torch reduction + add are gone;
+* the backward takes the forward's bf16 weight packs (w4, wo16 as saved tensors): one `tri_pack_k` launch less.
+Measured per call at L = 192: q8 58.0 -> 41.3 us, plumbing 10.6 -> 3.1 us (slab sum), pack 4.1 -> 2.2 us; module step 266.3 -> 233.9 us (1.138x same process).
+The dx of the changed routes is bitwise the old one's on the tested inputs; the dbias fp32 slab sums differ only in rounding.
+Not kept / measured: running the multiples of 128 on these kernels (experiment switch, removed: L384 1.053x, L256 0.998x, L512 0.986x); the key-side kernel of the up family is 13 % slower than the 128-multiple one there.
+
+`AttentionPairBias` trains at L % 128 != 0 through a differentiable pad / cut (engine `cuda:h100_sm90` 8) instead of being refused.
+
+### Query-side backward at multiples of 128 (L = 128 .. 512; 2026-12-23, o8cycle)
+
+ncu (`--set full`) of `triattn_bwd_q_sm90` at L = 384, B = 1 (1 CTA / SM, 384 threads, 168 registers + 72 B spill): 305 us under ncu, 142 TFLOP/s (the key side `triattn_bwd_kv_sm90` does 4 matmuls in 217 us = 266 TFLOP/s under ncu), tensor
+pipe 19 % (key side 36 %), DRAM 60 % (376 MB read + 239 MB written; key side 157 + 63 MB), L2 hit rate 59 % (key side 75 %), long-scoreboard stalls 2.9 per issued instruction (key side 0.4): the consumers wait on the stage-full
+mbarrier (K / V / bias), not on the tensor pipe. Ablation (same-process graph A/B, `TB_ABL`): without the dbias reduce-adds the kernel runs 287 -> 197-204 us (L = 384), 90 -> 76 us (L = 256), 586 -> 541 us (q8, L = 512); half of the reduces cost
+only +14 us of the 83, the other half +67: the P slabs (11 x 2.4 MB at L = 384, B = 1) are the working set that the streaming K / V / Q / dO reads push out of L2. The slab count is not the lever (6 / 8 / 11 / 16 slabs: 1.0 within noise
+at the kernel's own choice), the row-split kernel is no faster than the 128-query one at L = 256 / 384 (0.99 / 1.00x), q8 at L = 512 already used.
+
+Kept: L2 eviction hints (loads evict_first, reduces / stores evict_last, `createpolicy.fractional`) while the slabs total <= 27 MB (`pick_l2h`), plus the o7triattn plumbing ported to this route (slabs written by their first group, one sum kernel,
+backward reuses the forward's weight packs). Module step (TriangleAttention fwd + bwd, frozen weights, CUDA graph, same process, old = `FJE_FRESH_DBIAS=0 FJE_SHARE_PACK=0 FJE_TRIATTN_L2H=0`; median of 7 blocks of 20 graph replays; fresh slabs alone: 1.087 / 1.030 / 1.017 / 1.003x at L = 128 / 256 / 384 / 512, B = 1):
+
+| L | B=1 | B=2 | B=4 |
+|---|---|---|---|
+| 128 | 1.129x | 1.074x | 1.039x |
+| 256 | 1.067x | 1.044x | 1.020x |
+| 384 | 1.069x | 1.077x | 1.008x |
+| 512 | 1.016x | 1.018x | 1.010x |
+| 768 | 1.010x | 1.006x | 1.005x |
+
+Hints forced on where the slabs do not fit (L = 512 B = 2: 0.90x, L = 768 B = 2: 0.86x) are why the rule exists. Design steps (alternating CUDA-graph A/B, two build orders because the second-built graph of a pair runs 1-3 % slower in this harness):
+Mosaic 255 tokens (bucket 256) 1.012x / 1.044x, BoltzDesign1 1.014x / 1.047x; Mosaic at the 175-token bucket 192 (up64 route, unchanged) 1.000x; ef2inv: no call reaches this kernel (0 launches seen). The key-side kernel and the up64 family are untouched.
+Not kept / measured: running the multiples of 128 on the up64 kernels (L256 1.052x module level but 0.98-0.99x at L384 / L512: its key-side kernel is 13 % slower); the L2 hints on the slab-sum reads (bit 4, `__ldcs`): within noise.
+
+## Opt-in routes (f3tri, 2026-12-23; default OFF, no judged route changes)
+
+- `FJE_TRIATTN_AF2_FUSED_128=1`: AF2 flavour (gate bias, out bias, update-only) at multiples of 128 on the up64 kernels. Module fwd+bwd (CUDA graph, same-process A/B): L256 724 -> 543 us, L384 1622 -> 1215 us (1.33x); frozen 1.12-1.14x. Accuracy vs fp64 no worse than the generic route (L256 y 3.2e-3 vs 3.8e-3 rms). If made default, 26 judged cuda train cases change route: TriangleAttentionAF2 d128 (7 lengths x 2 starting = 14) and TriangleAttentionRF3 d128 4 heads (12).
+- `FJE_TRIATTN_FINE=1`: Boltz / AF2 flavour at L % 16 == 0 and L % 64 != 0 on granule-16 kernels instead of padding to 128 (or 64). Boltz non-frozen: L144 503 -> 245, L160 506 -> 254, L224 548 -> 415 us; frozen L160 431 -> 203 us. Judged lengths (multiples of 64 / 128) never take this route.
+
+### Real design steps, opt-in routes (f3b, 2026-12-23; H100 node02, shared node, one process per arm, alternating arms, 3 reps, step median of the replayed captured step)
+
+FoldJet side: `connector.fine_bucket()` (16 instead of 64 when `FJE_TRIATTN_FINE=1`; `FOLDJET_DESIGN_TIGHT_EXTENT=0` switches it off) is read by the BoltzDesign1 Pairformer install, the native Boltz-2 (Mosaic) featuriser and the AF2 family (`length_bucket`, BindCraft2 / ColabDesign).
+
+| step | extent base -> fine | flag 0 ms | flag 1 ms |
+|---|---|---|---|
+| Mosaic 133 | 192 -> 160 | 94.8 / 94.8 / 96.4 | 93.7 / 91.7 / 91.6 (FINE) ; 86.4 / 88.5 / 86.4 (FINE + `FJE_TRIMUL_ROWPAD_D128=1`) |
+| Mosaic 197 | 256 -> 208 | 134.6 / 134.6 / 136.7 | 135.8 / 135.8 / 135.7 (FINE) ; 132.0 / 129.8 / 129.7 (FINE + rowpad) |
+| Mosaic 261 | 320 -> 272 | 230.2 / 237.7 / 230.1 | 229.0 / 231.2 / 231.0 (FINE) |
+| ColabDesign 197 | 256 -> 208 | 201.4 / 201.3 / 201.3 ; 201.2 / 201.1 / 210.7 | 177.8 / 178.0 / 177.9 ; 187.3 / 187.4 / 177.9 (FINE) ; 199.6 / 191.1 / 191.0 (`AF2_FUSED_128`, extent 256) |
+| ColabDesign 261 | 320 -> 272 | 283.7 / 283.7 / 291.4 | 279.1 / 269.7 / 278.9 (FINE) |
+| BindCraft2 213 | 256 -> 224 | 265.2 / 279.0 / 265.1 | 260.3 / 260.4 / 260.3 (FINE) |
+| BindCraft2 256 | 256 | 264.3 / 278.2 / 278.2 | 265.0 / 264.9 / 265.0 (`AF2_FUSED_128`) |
+| BindCraft2 384 | 384 | 513.7 / 500.9 / 514.5 | 489.0 / 488.8 / 488.7 (`AF2_FUSED_128`) |
+
+The Boltz-2 step gains from `FINE` only together with the row-padded d128 TriMul route (the TriMul training path pads to 128 either way); BoltzDesign1 (`boltzdesign.py` install) has the same hook but was not timed.

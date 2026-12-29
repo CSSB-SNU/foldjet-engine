@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// tmn_kernels.cuh (MiniWorld change: K1 token-mask mode, K1Params.pad1 = 1) — triangle-multiplication prologue (K1) and epilogue (K3) kernels, one family parameterised over
+// tmn_kernels.cuh (MiniWorld change: K1 token-mask mode, K1Params.pad1 = 1; FoldJet change: the BIAS instantiations of K1 / K3, which add
+// AlphaFold 2's four per-channel constants to the fp32 accumulators -- a template parameter, so every bias-free build is unchanged)
+// — triangle-multiplication prologue (K1) and epilogue (K3) kernels, one family parameterised over
 //   C_Z (pair channels) x C_H (hidden channels) in {64,128,256,384}^2, z dtype (bf16 | fp32-resident z under bf16 compute), tile shape,
 //   weight-ring depth, LayerNorm summation mode, mask on/off, dormant save-intermediates.
 // Derived from trimul_tx 1.2 (trimul_tx.cu: c_z = c_hidden = 256, bf16); the structure is kept and every width-specific constant became a
@@ -59,6 +61,10 @@ struct K1Params {
   // MiniWorld batched samples: rows of the slow token axis, B N for B samples stacked b-major ([B N][N] tokens, planes [2 C_H][B N][N],
   // Np == N); 0 = N (one sample).  Sits in the struct's alignment padding (sizeof stays 512), so callers that never set it read 0.
   int rows;
+  // AlphaFold 2 (BIAS instantiations only; nullptr in every other build): the projection and gate constants of the front, [2 C_H] fp32 in
+  // plane-channel order ([0, C_H) the left plane, [C_H, 2 C_H) the right), added to the wgmma accumulators before sigmoid(g) p m.  They sit
+  // in the struct's alignment padding (sizeof stays 512), so callers that never set them read 0.
+  const float* bias_g; const float* bias_p;
 };
 
 struct K3Params {
@@ -73,6 +79,9 @@ struct K3Params {
   unsigned long long* prof;   // dev instrumentation (TMN_DEV_PROF builds): per-phase cycle sums, else unused (may be null)
   int N, Np, tiles_j, num_tiles, residual, pad0;
   float eps; int pad1;
+  // AlphaFold 2 (BIAS instantiations only; nullptr otherwise): the output projection and output gate constants, [C_Z] fp32 each, added to
+  // the wgmma accumulators before sigmoid(g) p.  In the struct's alignment padding (sizeof stays 768): unset callers read 0.
+  const float* bias_og; const float* bias_o;
 };
 
 // ============================================================================================================ configs (tuning data)
@@ -447,7 +456,9 @@ namespace sm90 {
 // LNM: 1 = the shared statement, own summation order (default class); 2 = the reference library's summation order (bitwise class; bf16 z only);
 //      4 = trimul_tx 1.2's arithmetic (comparison only).
 // SAVE: the dormant save-intermediates path (LN_in statistics per pair row); when false no instruction of it exists.
-template <class G, bool HAS_MASK, int LNM, bool SAVE, bool EMITX = false>
+// BIAS: AlphaFold 2's projection / gate constants (p.bias_p, p.bias_g) added to the fp32 accumulators before the gate.  A separate
+// instantiation, so the bias-free kernel keeps its instruction stream byte for byte.
+template <class G, bool HAS_MASK, int LNM, bool SAVE, bool EMITX = false, bool BIAS = false>
 TMN_DEVI void k1_body(const K1Params& p) {
   constexpr int CZ = G::CZ, KS = G::KS, NSLOT = G::NSLOT, SPB = G::SPB, NBLK = G::NBLK, SKCH = G::SKCH, SLOT_BYTES = G::SLOT_BYTES, BI = G::BI, BJ = G::BJ;
   static_assert(!(G::ZF32 && LNM == 2), "the reference-order LayerNorm is defined on bf16 inputs");
@@ -457,6 +468,10 @@ TMN_DEVI void k1_body(const K1Params& p) {
   uint8_t* sStage = sW + G::SMEM_W;
   float* sGamma = reinterpret_cast<float*>(sStage + G::SMEM_STAGE);
   float* sBeta = sGamma + CZ;
+  // BIAS: the two [2 C_H] constants staged once per CTA PAST the configuration's shared memory (the host adds the bytes for the
+  // biased launch and for nothing else), so the epilogue reads them from shared on every weight block instead of from global
+  float* sBiasG = reinterpret_cast<float*>(smem + G::SMEM);
+  float* sBiasP = sBiasG + 2 * G::CH;
   uint64_t* bars = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sGamma) + G::SMEM_GB);
   uint64_t* barA_full = bars + 0;
   uint64_t* barA_empty = bars + 1;
@@ -474,6 +489,9 @@ TMN_DEVI void k1_body(const K1Params& p) {
   if (tid == 0 && dyn_smem_size() < (uint32_t)G::SMEM) __trap();
   const int n_iter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;     // tiles blockIdx.x + it * gridDim.x
   for (int i = tid; i < CZ; i += G::NTHR) { sGamma[i] = p.gamma[i]; sBeta[i] = p.beta[i]; }
+  if constexpr (BIAS) {
+    for (int i = tid; i < 2 * G::CH; i += G::NTHR) { sBiasG[i] = p.bias_g[i]; sBiasP[i] = p.bias_p[i]; }
+  }
   if (tid == 0) {
     mbar_init(barA_full, 1); mbar_init(barA_empty, 4 * G::NCWG);           // one arrival per consumer warp
     for (int s = 0; s < NSLOT; ++s) { mbar_init(barW_full + s, 1); mbar_init(barW_empty + s, 4 * G::NCWG); }
@@ -635,10 +653,23 @@ TMN_DEVI void k1_body(const K1Params& p) {
         }
       }
       uint32_t pk[4][2];
+      // BIAS: this lane's plane channels of block b are 32 b + 8 q + 2 (lane & 3) + {0, 1} (the wgmma n layout; the gate rows are the
+      // block's first 32 columns, the projection rows the last 32, the same channel).
+      const int cb0 = BIAS ? 32 * b + 2 * (lane & 3) : 0;
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        float vA0 = math::gate(ac[4 * q + 0], ac[4 * (q + 4) + 0], mA), vA1 = math::gate(ac[4 * q + 1], ac[4 * (q + 4) + 1], mA);   // sigmoid(g) p m, fp32
-        float vB0 = math::gate(ac[4 * q + 2], ac[4 * (q + 4) + 2], mB), vB1 = math::gate(ac[4 * q + 3], ac[4 * (q + 4) + 3], mB);
+        float vA0, vA1, vB0, vB1;
+        if constexpr (BIAS) {
+          const float bg0 = sBiasG[cb0 + 8 * q], bg1 = sBiasG[cb0 + 8 * q + 1];
+          const float bp0 = sBiasP[cb0 + 8 * q], bp1 = sBiasP[cb0 + 8 * q + 1];
+          vA0 = math::gate(ac[4 * q + 0] + bg0, ac[4 * (q + 4) + 0] + bp0, mA);
+          vA1 = math::gate(ac[4 * q + 1] + bg1, ac[4 * (q + 4) + 1] + bp1, mA);
+          vB0 = math::gate(ac[4 * q + 2] + bg0, ac[4 * (q + 4) + 2] + bp0, mB);
+          vB1 = math::gate(ac[4 * q + 3] + bg1, ac[4 * (q + 4) + 3] + bp1, mB);
+        } else {
+        vA0 = math::gate(ac[4 * q + 0], ac[4 * (q + 4) + 0], mA); vA1 = math::gate(ac[4 * q + 1], ac[4 * (q + 4) + 1], mA);   // sigmoid(g) p m, fp32
+        vB0 = math::gate(ac[4 * q + 2], ac[4 * (q + 4) + 2], mB); vB1 = math::gate(ac[4 * q + 3], ac[4 * (q + 4) + 3], mB);
+        }
         if (!vA) { vA0 = 0.f; vA1 = 0.f; }
         if (!vB) { vB0 = 0.f; vB1 = 0.f; }
         pk[q][0] = pack_bf16(vA0, vA1); pk[q][1] = pack_bf16(vB0, vB1);
@@ -715,7 +746,8 @@ TMN_DEVI void k1_body(const K1Params& p) {
 // has taken its residual from it, so the producer refills it with the next tile's z while later blocks still run; (fp32 z) the chunks are released
 // as soon as the gate operand is built, residual and output go through registers (fp32, 8-byte vectors, 32-B contiguous per quad).
 // LNM: 1 = the shared statement, own order; 2 = reference-library order with TREE 1 for LN_out (N % 4 == 0); 3 = with TREE 2 (N % 4 != 0); 4 = trimul_tx 1.2's arithmetic.
-template <class G, int LNM, bool UPD = false>
+// BIAS: AlphaFold 2's output-projection / output-gate constants (p.bias_o, p.bias_og) on the fp32 accumulators; a separate instantiation.
+template <class G, int LNM, bool UPD = false, bool BIAS = false>
 TMN_DEVI void k3_body(const K3Params& p) {
   constexpr int CZ = G::CZ, CH = G::CH, KSG = G::KSG, KSP = G::KSP, NKG = G::NKG, NKP = G::NKP, NB = G::NB, NBW = G::NBW, BN = G::BN, NSLOT = G::NSLOT;
   constexpr int NKCZ = G::NKCZ, BI = G::BI, BJ = G::BJ, OB = G::OB, SLOT_BYTES = G::SLOT_BYTES, CHB = G::CHUNK_BYTES, ESZ = G::ESZ;
@@ -940,10 +972,18 @@ TMN_DEVI void k3_body(const K3Params& p) {
     // o = bf16(sigmoid(g) * p) in the accumulator layout -> this warp's staging slice, half h of the pair
     auto stage = [&](float (&accP)[16], float (&accG)[16], int h, int b0) {
       fence_regs(accP); fence_regs(accG);
+      const int cbo = BIAS ? BN * (b0 + h) + q2 : 0;     // BIAS: this lane's output channels of the staged block are cbo + 8 j + {0, 1}
       if (!STG32) {
         uint32_t fr[2][4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {                    // n8 group j: columns 8 j + q2 (+1); rows gq -> fr[j>>1][2(j&1)], gq+8 -> fr[j>>1][2(j&1)+1]
+          if constexpr (BIAS) {
+            const float bo0 = __ldg(p.bias_o + cbo + 8 * j), bo1 = __ldg(p.bias_o + cbo + 8 * j + 1);
+            const float bg0 = __ldg(p.bias_og + cbo + 8 * j), bg1 = __ldg(p.bias_og + cbo + 8 * j + 1);
+            fr[j >> 1][2 * (j & 1)] = pack_bf16(math::gate(accG[4 * j + 0] + bg0, accP[4 * j + 0] + bo0), math::gate(accG[4 * j + 1] + bg1, accP[4 * j + 1] + bo1));
+            fr[j >> 1][2 * (j & 1) + 1] = pack_bf16(math::gate(accG[4 * j + 2] + bg0, accP[4 * j + 2] + bo0), math::gate(accG[4 * j + 3] + bg1, accP[4 * j + 3] + bo1));
+            continue;
+          }
           fr[j >> 1][2 * (j & 1)] = pack_bf16(math::gate(accG[4 * j + 0], accP[4 * j + 0]), math::gate(accG[4 * j + 1], accP[4 * j + 1]));
           fr[j >> 1][2 * (j & 1) + 1] = pack_bf16(math::gate(accG[4 * j + 2], accP[4 * j + 2]), math::gate(accG[4 * j + 3], accP[4 * j + 3]));
         }
@@ -962,8 +1002,12 @@ TMN_DEVI void k3_body(const K3Params& p) {
       } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float oA0 = math::round_bf16(math::gate(accG[4 * j + 0], accP[4 * j + 0])), oA1 = math::round_bf16(math::gate(accG[4 * j + 1], accP[4 * j + 1]));
-          const float oB0 = math::round_bf16(math::gate(accG[4 * j + 2], accP[4 * j + 2])), oB1 = math::round_bf16(math::gate(accG[4 * j + 3], accP[4 * j + 3]));
+          const float eo0 = BIAS ? __ldg(p.bias_o + cbo + 8 * j) : 0.f, eo1 = BIAS ? __ldg(p.bias_o + cbo + 8 * j + 1) : 0.f;
+          const float eg0 = BIAS ? __ldg(p.bias_og + cbo + 8 * j) : 0.f, eg1 = BIAS ? __ldg(p.bias_og + cbo + 8 * j + 1) : 0.f;
+          const float oA0 = math::round_bf16(BIAS ? math::gate(accG[4 * j + 0] + eg0, accP[4 * j + 0] + eo0) : math::gate(accG[4 * j + 0], accP[4 * j + 0]));
+          const float oA1 = math::round_bf16(BIAS ? math::gate(accG[4 * j + 1] + eg1, accP[4 * j + 1] + eo1) : math::gate(accG[4 * j + 1], accP[4 * j + 1]));
+          const float oB0 = math::round_bf16(BIAS ? math::gate(accG[4 * j + 2] + eg0, accP[4 * j + 2] + eo0) : math::gate(accG[4 * j + 2], accP[4 * j + 2]));
+          const float oB1 = math::round_bf16(BIAS ? math::gate(accG[4 * j + 3] + eg1, accP[4 * j + 3] + eo1) : math::gate(accG[4 * j + 3], accP[4 * j + 3]));
           const uint32_t gi = (uint32_t)(8 * h + 2 * j + (q2 >> 2)), cb = (uint32_t)((q2 & 3) * 4);
           sts64f(stg_u + (uint32_t)gq * 256u + ((gi ^ ((uint32_t)gq & 7u)) * 16u) + cb, oA0, oA1);
           sts64f(stg_u + (uint32_t)(gq + 8) * 256u + ((gi ^ ((uint32_t)(gq + 8) & 7u)) * 16u) + cb, oB0, oB1);

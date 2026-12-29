@@ -1,0 +1,11 @@
+module,model,stream,lengths,depths,dims,options,dtypes,modes,eval_samples,train_samples,source
+Transition,,token_pair,192|320|448,,d_hidden=64;n=2,,master,eval|train,1,1,f5meas row 281
+Transition,,token_pair,192|320|448,,d_hidden=256;n=2,,master,eval|train,1,1,f5meas row 285
+AttentionPairBias,,token_single,192|320|448,,d_single=384;d_pair=128;n_head=16,,master,eval|train,1,1,f5meas row 294
+MSAPairWeightedAveraging,,msa_token,192|320|448,1024,d_msa=64;d_pair=128;n_head=8;d_hidden=8,p_drop=0.25,master,eval|train,1,1,f5meas row 303
+MSAPairWeightedAveraging,,msa_token,192|320|448,1024,d_msa=64;d_pair=256;n_head=8;d_hidden=32,p_drop=0.25,master,eval|train,1,1,f5meas row 305
+OuterProductMean,,msa_token,192|320|448,1024,d_msa=128;d_pair=256;d_hidden=32,normalize_before_proj=False,master,eval|train,1,1,f5meas row 317
+TriangleAttention,,token_pair,192|320|448,,d_pair=64;n_head=4;d_hidden=128,starting=False|True;p_drop=0.25,master,train,1,1,f5meas row 320
+TriangleAttention,,token_pair,192|320|448,,d_pair=128;n_head=4,starting=False|True;p_drop=0.25,master,train,1,1,f5meas row 321
+TriangleMultiplication,,token_pair,192|320|448,,d_pair=128,outgoing=False|True;p_drop=0.25,master,train,1,1,f5meas row 333
+TriangleMultiplication,,token_pair,192|320|448,,d_pair=256,outgoing=False|True;p_drop=0.25,master,train,1,1,f5meas row 334

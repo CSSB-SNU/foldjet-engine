@@ -1,0 +1,116 @@
+diff --git a/src/foldjet_engine/kernels/integrations/trimul_h100.py b/src/foldjet_engine/kernels/integrations/trimul_h100.py
+index d0eda9d51..4b16382b7 100644
+--- a/src/foldjet_engine/kernels/integrations/trimul_h100.py
++++ b/src/foldjet_engine/kernels/integrations/trimul_h100.py
+@@ -1019,21 +1019,31 @@ ROWPAD_D128_ROWS = 8
+ #: no pad copy, no cut copy): then the plane also serves a length whose rows reach Lp (``ROWPAD_D128_UNPAD_MAX_FILL``). False: the padded-plane form below (two copies).
+ ROWPAD_D128_UNPAD = _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128_UNPAD", "1") != "0"
+ ROWPAD_D128_UNPAD_MAX_FILL = 1.0
++#: The real (live) token count of the caller's complex while a scope is open (``rowpad_d128_scope(live=...)``), else None: the plane then tiles only the first
++#: the live rows (rounded up to 2) of the pair (R < L), so the 64-token tile count (K1 / B1 / B7: R Lp / 64 on 132 SMs) is not rounded up to the pad rows; the L - R dead rows
++#: (masked pad rows of the caller's extent) pass through the residual.
++ROWPAD_D128_LIVE: int | None = None
++#: The plane's row granule when the live-rows plane is on (cuBLAS runs its align-2 plane contractions; an odd row count would run align-1).
++ROWPAD_D128_LIVE_ROWS = 2
+ 
+ 
+ @contextlib.contextmanager
+-def rowpad_d128_scope(on: bool = True):
++def rowpad_d128_scope(on: bool = True, live: int | None = None):
+     """Run the block with the D128 row-padded training form ``on`` (``FJE_TRIMUL_ROWPAD_D128``, scoped; the default stays OFF: judged routes). The flag is read at
+     TRACE time (``rowpad_d128_serves``), so a graph captured inside the block keeps the route -- the scope a caller whose pair extent is tight inside the 64 bucket
+-    (the Boltz-family design connector) opens around its captures."""
+-    global ROWPAD_D128
+-    old = ROWPAD_D128
++    (the Boltz-family design connector) opens around its captures.
++
++    ``live``: the caller's real token count: the plane's rows are then the live rows rounded up to 2 (never above the pair's rows) instead of the pair's own rows, off with
++    ``FJE_TRIMUL_ROWPAD_D128_LIVE=0``."""
++    global ROWPAD_D128, ROWPAD_D128_LIVE
++    old, old_live = ROWPAD_D128, ROWPAD_D128_LIVE
+     ROWPAD_D128 = bool(on)
++    ROWPAD_D128_LIVE = live if (on and live and _sw.ENV.get("FJE_TRIMUL_ROWPAD_D128_LIVE", "1") != "0") else None
+     try:
+         with _sw.override(FJE_TRIMUL_ROWPAD_D128="1" if on else "0"):
+             yield
+     finally:
+-        ROWPAD_D128 = old
++        ROWPAD_D128, ROWPAD_D128_LIVE = old, old_live
+ #: True (``FJE_TRIMUL_ROWPAD_AF2=0`` switches it off, set before a graph is captured): AlphaFold 2's biased training call (``af2_update_padded``) of a length that is not a multiple of 64 (a caller's
+ #: tight extent) runs on the same copy-free row-padded plane (``af2_update_rowpadded``: R x Lp tokens, no pad / cut copies; bit-identical to the square padding) instead of the square padding.
+ ROWPAD_AF2 = _sw.ENV.get("FJE_TRIMUL_ROWPAD_AF2", "1") != "0"
+@@ -1086,6 +1096,8 @@ def update_rowpadded_d128(module, pair, mask, lp: int) -> torch.Tensor:
+ 
+     length = pair.shape[1]
+     rows = -(-length // ROWPAD_D128_ROWS) * ROWPAD_D128_ROWS  # whole 8-row groups: the plane contractions need aligned dimensions (an odd R runs cuBLAS's align-1 kernels)
++    if ROWPAD_D128_UNPAD and ROWPAD_D128_LIVE is not None and 16 <= ROWPAD_D128_LIVE <= length:   # the live-rows plane (clip): only the rows that hold real tokens are tiled
++        rows = min(length, -(-ROWPAD_D128_LIVE // ROWPAD_D128_LIVE_ROWS) * ROWPAD_D128_LIVE_ROWS)
+     if ROWPAD_D128_UNPAD:
+         from foldjet_engine.kernels.trimul_inproj.cuda.h100_single import single_trimul_unpad
+ 
+diff --git a/src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py b/src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py
+index 2b0ea5535..5af5565ae 100644
+--- a/src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py
++++ b/src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py
+@@ -126,7 +126,11 @@ class Plan:
+             self.rows = rows = plane[0]
+             self.n = n = plane[1]
+             self.rect = True
+-            bad = x.shape != (1, x.shape[1], x.shape[1], 128) or x.shape[1] > rows or rows > n
++            # clip (the live-rows plane, R < L): the plane tiles only the first R rows of the pair, so a tile count off the 64-token wave grid is not rounded up to the
++            # pad rows; the L - R dead rows are not written by any kernel (``forward_unpad`` / ``backward_frozen_unpad`` fill them) and the key strip is zero filled
++            self.clip = x.shape[1] > rows
++            self.nofill = nofill and not self.clip   # the strip columns R..L-1 of a clipped plane are STORED: they must be finite
++            bad = x.shape != (1, x.shape[1], x.shape[1], 128) or x.shape[1] > n or rows > n or (self.clip and (rows < 16 or rows % 2 or self.bias is not None))
+         else:
+             self.rect = x.shape[1] != n
+             self.rows = rows = x.shape[0] * x.shape[1]
+@@ -255,8 +259,13 @@ class Plan:
+             dbias_og = dbias_o = None
+         else:
+             dg, dwg, dt, dgo, dbo, dwp, dbias_og, dbias_o = self.back.backward()
+-        dl = torch.empty_like(dt)
+-        dr = torch.empty_like(dt)
++        if getattr(self, "clip", False):  # one buffer, one fill: the strip columns R..L-1 reach B7's stored dx, so they must be finite (not stale allocator memory)
++            dlr = dt.new_empty((2, *dt.shape))
++            dlr[:, :, :, self.rows : self.x.shape[1]].zero_()
++            dl, dr = dlr[0], dlr[1]
++        else:
++            dl = torch.empty_like(dt)
++            dr = torch.empty_like(dt)
+         f = self._fold  # batched samples: every sample in the same two cuBLAS calls
+         if self.rect:
+             self._rect_contract_bwd(dt, dl, dr)
+@@ -475,6 +484,8 @@ def forward_unpad(
+         T._launch_module()._make_context_current(x.device.index)
+         plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, plane=tuple(mask.shape), nofill=nofill)
+         y = plan.forward()
++        if plan.clip:   # the dead rows R..L-1 are not tiled: the residual passes them on (finite; they are masked pad rows)
++            y[:, plan.rows :].copy_(x[:, plan.rows :])
+         return [y, plan.ab, plan.tri, plan.xn.reshape(1, *plan.xn.shape), plan.w1]
+ 
+ 
+@@ -495,7 +506,10 @@ def backward_unpad(
+         T._launch_module()._make_context_current(x.device.index)
+         saved = [saved[0], saved[1], saved[2][0], saved[3]]
+         plan = Plan(*leaves, mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, master=master, plane=tuple(mask.shape))
+-        return list(plan.backward())
++        out = list(plan.backward())
++        if plan.clip:
++            out[0][:, plan.rows :].copy_(plan.dy[:, plan.rows :])
++        return out
+ 
+ 
+ @opaque(fake=_backward_frozen_fake, name="trimul_h100_single_stream_train_bwd_frozen_unpad")
+@@ -514,7 +528,10 @@ def backward_frozen_unpad(
+         T._launch_module()._make_context_current(x.device.index)
+         saved = [saved[0], saved[1], saved[2][0], saved[3]]
+         plan = Plan(*leaves[:11], mask, ds, dy.contiguous(), saved=saved, outgoing=outgoing, frozen=True, plane=tuple(mask.shape))
+-        return [plan.backward()[0]]
++        dx = plan.backward()[0]
++        if plan.clip:   # the dead rows: the residual passes the cotangent on
++            dx[:, plan.rows :].copy_(plan.dy[:, plan.rows :])
++        return [dx]
+ 
+ 
+ class _TrainingUnpad(torch.autograd.Function):

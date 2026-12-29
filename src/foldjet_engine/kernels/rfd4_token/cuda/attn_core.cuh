@@ -197,12 +197,13 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 }
 
 // grid (N / 64, H, B), 128 threads: 64 keys (16 per warp) against all N queries (64-query blocks, 2-stage cp.async ring).
-// dK (fp32 [M, D]) and dV (bf16 into dP[:, 2D:3D]) complete per CTA; dQ as NB fp32 partials dqp[kt] [M, D]; dbias [B, H, N, N] bf16.
+// dK (fp32 [M, D]) and dV (bf16 into dP[:, 2D:3D]) complete per CTA; dQ as NB fp32 partials dqp[kt] [M, D]; dbias [B, H, N, N] DT
+// (fp32, or bf16 = the bf16 dS tile, also for an fp32 bias).
 // QS > 1: the queries are split over QS CTAs per key tile (blocks i = qs, qs + QS, ...); dK / dV leave as QS fp32 partials.
-template <int NB, int QS, class BT>
+template <int NB, int QS, class BT, class DT = BT>
 __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, const bf16* __restrict__ P, const bf16* __restrict__ dO,
                                                   const BT* __restrict__ bias, const float* __restrict__ lse, const float* __restrict__ Dd,
-                                                  BT* __restrict__ dbias, float* __restrict__ dqp, float* __restrict__ dkf, float* __restrict__ dvf,
+                                                  DT* __restrict__ dbias, float* __restrict__ dqp, float* __restrict__ dkf, float* __restrict__ dvf,
                                                   int H, float sl2, float scale) {
   constexpr int N = NB * 64, NI = NB / QS;
   static_assert(NB % QS == 0, "query split");
@@ -310,7 +311,7 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
       for (int k = 0; k < 4; k++) {
         const int q = qc + (k & 1), key = kr + (k >> 1) * 8;
         *reinterpret_cast<bf16*>(sm + (sS - sK) + swz(q, key)) = __float2bfloat16(dp[nt][k]);
-        if constexpr (B32) dbias[(bh * N + i * 64 + q) * N + kt * 64 + key] = dp[nt][k];   // (one key per lane: the warp coalesces)
+        if constexpr (sizeof(DT) == 4) dbias[(bh * N + i * 64 + q) * N + kt * 64 + key] = dp[nt][k];   // (one key per lane: the warp coalesces)
       }
     }
     __syncthreads();
@@ -340,7 +341,7 @@ __global__ void __launch_bounds__(128) k_attn_bwd(const bf16* __restrict__ QK, c
       }
     }
     // dbias tile store (coalesced 16-B chunks); the fp32 form was written from the registers above
-    if constexpr (!B32) {
+    if constexpr (sizeof(DT) == 2) {
 #pragma unroll
       for (int c = 0; c < 4; c++) {
         const int id = threadIdx.x + 128 * c, r = id >> 3, ch = id & 7;

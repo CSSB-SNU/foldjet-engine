@@ -376,13 +376,27 @@ def _half(wcat):
     return w
 
 
-def supports(d_pair: int, d_hidden: int, n_head: int, length: int, train: bool = False) -> bool:
+def supports(d_pair: int, d_hidden: int, n_head: int, length: int, train: bool = False, any_length: bool = False) -> bool:
     """Shapes the generic path takes: d_pair a multiple of 8 up to 512, heads of 16 or 32 channels (training: also 64) and at most 16
-    heads, L a multiple of 16 (padded to a multiple of 128 by the caller)."""
+    heads.
+
+    Length: the caller (``integrations/triattn_h100_sm90._forward_one`` / ``_chunk_inputs``) zero-pads the pair to a multiple of 128,
+    masks the padded keys and cuts the padded rows and columns off the result, so the kernels only ever see a multiple of 128 and the
+    arithmetic of the real block is exact at ANY L -- the padded rows take no part in the real rows' softmax (masked keys) and carry a
+    zero output gradient, so no parameter gradient sees them. TRAINING therefore takes any ``L >= 1``: it had no route at all below a
+    multiple of 16, while the alternative (the caller padding to 16 first) runs the same L128 bucket for the same money.
+    INFERENCE keeps ``L % 16 == 0`` unless the class asks otherwise (``any_length``, from
+    ``_TriangleAttentionBase.sm90_any_length``). Another length is already served by ``h100_dh`` (its own 64-token pad), and widening
+    the rule for every class would move those calls onto a different kernel -- a result change at lengths no requirement row names,
+    which no one is owed a measurement for. sm90 IS the faster kernel there (H100, d_pair 128 x 4 heads of 32, L 215, both pad to
+    256: 0.218 ms against dh's 0.398 ms warm forward), so a class with no measurements yet opts in and the measured ones keep their
+    route. 16-channel heads have no ``dh`` core at all, so without the opt-in their inference at L % 16 != 0 is unserved."""
     if d_pair % 8 or not 8 <= d_pair <= MAX_C or n_head < 1 or n_head > MAX_HEADS or d_hidden % n_head:
         return False
     widths = TRAIN_HEAD_DIMS if train else HEAD_DIMS
-    return d_hidden // n_head in widths and length >= 16 and length % 16 == 0
+    if d_hidden // n_head not in widths:
+        return False
+    return length >= 1 if (train or any_length) else (length >= 16 and length % 16 == 0)
 
 
 def _hp(n_head: int) -> int:
@@ -484,6 +498,7 @@ def _forward(
     out_bias=None,
     out_mode=STANDARD,
     wt_p=None,
+    update=False,
 ):
     B, L, _, C = pair.shape
     H = n_head
@@ -678,6 +693,7 @@ def _forward(
     bo = None if out_bias is None else out_bias.to(torch.bfloat16).contiguous()
     lt = _lt()
     u2 = u.view(M, H * dq)
+    assert not update or out_mode == STANDARD, "the update-only form is the standard layout's"
     if out_mode != STANDARD:
         # Chai-1's layouts (training): the update in the pair's own row order -- untransposed: u Wo^T as it is; dual: the projection
         # that lands untransposed, then the other one's rows transposed onto it (cublasLt's strided batch over i, the residual operand
@@ -693,13 +709,19 @@ def _forward(
                 t = lt.lt_mm(u2, second, t, L, True, None, None)
             out = torch.addcmul(x.view(B, L, L, C), t.view(B, L, L, C), _drop_view(drop, B, L, C, trans))
     elif drop is None:
-        out = lt.lt_mm(u2, wo_use, x, L, trans, out, bo)  # x + u Wo^T [+ bo]: the residual in the GEMM epilogue (D != C, no staging copy)
+        # x + u Wo^T [+ bo]: the residual in the GEMM epilogue (D != C, no staging copy); the update alone: no C operand (beta 0), the
+        # bias on the fp32 accumulator and one rounding to the update's own magnitude (the ending node's rows land transposed all the same)
+        out = lt.lt_mm(u2, wo_use, None if update else x, L, trans, out, bo)
     else:
         if bo is None:
             t = torch.matmul(u2, wo_p.t())
         else:
             t = lt.lt_mm(u2, wo_p, None, 0, False, None, bo)  # u Wo^T + bo, one rounding
-        out = g.residual(x, t, drop, L, trans)
+        if update:  # drop o update, rounded once; the ending node's update laid in the pair's own (transposed) order
+            t = (t.view(B, L, L, C) * drop.view(B, 1, L, C)).to(pair.dtype)
+            out = (t.transpose(1, 2) if trans else t).contiguous().view(M, C)
+        else:
+            out = g.residual(x, t, drop, L, trans)
     out = out.view(B, L, L, C)
     return out, (y, mean, rstd, qkvg, sbias, o, lse, u)
 
@@ -724,12 +746,14 @@ def inference(
     out_bias=None,
     out_mode=STANDARD,
     wt_p=None,
+    update=False,
 ):
     """pair + TriangleAttention(pair), no grad; wcat, wo_p = pack_weights(...); L a multiple of 128; `out`: a contiguous tensor like pair
     to write into (the standard output only). ``out_mode`` UNTRANSPOSED / DUAL: Chai-1's layouts as in training (``wt_p`` = pack_out of
-    the second out-projection), a fresh output."""
+    the second out-projection), a fresh output.  ``update``: the
+    update alone (no residual add), the standard layout only."""
     return _forward(
-        pair, lnw, lnb, wcat, wo_p, mask, eps, None, n_head, head_dim, False, trans, out, flip, gate_bias, out_bias, out_mode, wt_p
+        pair, lnw, lnb, wcat, wo_p, mask, eps, None, n_head, head_dim, False, trans, out, flip, gate_bias, out_bias, out_mode, wt_p, update
     )[0]
 
 
@@ -759,16 +783,18 @@ def train_forward(
     out_bias=None,
     wo_t=None,
     out_mode=STANDARD,
+    update=False,
 ):
     """-> (out [B, L, L, C], (y, mean, rstd, qkvg, sbias, o, lse, u)): the tensors the backward reads (o, u as [B, N, S, H, dc]).  Every
     returned tensor is a fresh allocation (none aliases an argument), so it can be an output of a custom op.
 
     The module variants: ``flip`` (the ending node's bias from the pair as it is, AF3 / RF3 / Chai-1), ``gate_bias`` / ``out_bias``
-    (RF3), ``out_mode`` UNTRANSPOSED (Chai-1's ending node) / DUAL (Chai-1's confidence head, second out-projection ``wo_t``)."""
+    (RF3), ``out_mode`` UNTRANSPOSED (Chai-1's ending node) / DUAL (Chai-1's confidence head, second out-projection ``wo_t``).  ``update``: the update alone
+    (no residual add; ``train_backward`` takes the same flag)."""
     wcat, wo_p = pack_weights(wq, wk, wv, wg, wb, wo)
     wt_p = None if wo_t is None else pack_out(wo_t, n_head, core_width(head_dim))
     return _forward(
-        pair, lnw, lnb, wcat, wo_p, mask, eps, drop, n_head, head_dim, True, trans, None, flip, gate_bias, out_bias, out_mode, wt_p
+        pair, lnw, lnb, wcat, wo_p, mask, eps, drop, n_head, head_dim, True, trans, None, flip, gate_bias, out_bias, out_mode, wt_p, update
     )
 
 
@@ -794,9 +820,13 @@ def train_backward(
     out_bias=None,
     wo_t=None,
     out_mode=STANDARD,
+    update=False,
+    wgrad=True,
 ):
     """Gradients (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gate_bias, out_bias, wo_t) of `train_forward`, each in its input's dtype (None
-    for an absent one)."""
+    for an absent one).  ``update``: the gradient of the update alone -- the pair's gradient without the residual's cotangent
+    (the caller adds that), the parameter gradients as they are.  ``wgrad=False``: no parameter gradient is asked (a design run descends the
+    input only): every weight GEMM and column sum is skipped and the parameter gradients are None."""
     y, mean, rstd, qkvg, sbias, o, lse, u = saved
     B, L, _, C = pair.shape
     H, hd = n_head, head_dim
@@ -814,7 +844,7 @@ def train_backward(
     if out_mode == STANDARD:
         ddrop = g.gate_bwd_in(dy, drop if drop is not None else dy.new_empty(0), L, trans)
         du = torch.matmul(ddrop, wo_p)
-        dwo = _mm_f32(ddrop.t(), u)
+        dwo = _mm_f32(ddrop.t(), u) if wgrad else None
     else:
         # the update's gradient in the pair's own layout, then each out-projection's in u's row order
         dt = dy if drop is None else (dy.view(B, L, L, C) * _drop_view(drop, B, L, C, trans)).view(M, C)
@@ -825,9 +855,9 @@ def train_backward(
             ddrop, dtt = (_t(dt, B, L), dt) if trans else (dt, _t(dt, B, L))  # (for Wo, for Wo_t)
             wt_p = pack_out(wo_t, H, dc)
             du = torch.addmm(torch.matmul(ddrop, wo_p), dtt, wt_p)
-            dwt = _mm_f32(dtt.t(), u)
-        dwo = _mm_f32(ddrop.t(), u)
-    dbo = None if out_bias is None else torch.sum(ddrop, 0, dtype=torch.float32)
+            dwt = _mm_f32(dtt.t(), u) if wgrad else None
+        dwo = _mm_f32(ddrop.t(), u) if wgrad else None
+    dbo = None if (out_bias is None or not wgrad) else torch.sum(ddrop, 0, dtype=torch.float32)
     dall = torch.empty(M, wcat.shape[0], device=x.device, dtype=torch.bfloat16)
     # Delta per 32-channel group; a 64-channel head is two groups
     do, delta = g.gate_bwd_out(du, qkvg, o, dall, 3 * HD, HD // D, L)
@@ -858,7 +888,9 @@ def train_backward(
     # fp32 into the LN backward (their LN-parameter gradients sat at the tolerance with the bf16 rounding)
     plain = out_mode == STANDARD and not flip and gate_bias is None and out_bias is None and not dh
     dyln = torch.matmul(dall, wcat) if plain else _mm_f32(dall, wcat)
-    dx, part = g.ln_bwd(dyln, x, dy, lw, mean, rstd, L, trans)
+    dx, part = g.ln_bwd(dyln, x, dy, lw, mean, rstd, L, trans, update)
+    if not wgrad:
+        return (dx.view(B, L, L, C), None, None, None, None, None, None, None, None, None, None, None)
     dg_db = part.sum(0)
     dw = _mm_f32(dall.t(), y)  # [4 HD + Hp, C]
 

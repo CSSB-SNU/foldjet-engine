@@ -20,7 +20,7 @@ import torch
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 
 from ... import _capture
-from ..._compile import opaque
+from ..._compile import device_constant, opaque
 from ..._nvcc import build_failed, ensure_cuda_home, host_flags, load_extension
 from ..._sm120_builds import is_sm86, small_smem, per_arch, served
 from . import dual_sm86, f32_sm86, fused_bwd_sm80, fused_fwd_sm80
@@ -99,7 +99,7 @@ def _ln_bwd(ext, dxn, x, stats, gamma, dy, gdt):
     return ext.ln_bwd(dxn, x, stats, gamma, dy, gdt)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads() -> bool:
     """The extension builds / loads (cached); a failed build / load raises ``_nvcc.KernelBuildError``.  Constant for dynamo: the JIT build is never traced."""
     try:
@@ -110,7 +110,7 @@ def _loads() -> bool:
     return True
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def _loads_xw() -> bool:
     """``transition_xw_sm80`` builds / loads (a failure raises ``_nvcc.KernelBuildError``, never a fallback)."""
     try:

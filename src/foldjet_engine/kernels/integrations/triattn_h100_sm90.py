@@ -12,8 +12,10 @@ run eagerly inside the ops (also under a CUDA-graph capture), and the autograd f
 # history: docs/version_history/kernels.integrations.triattn_h100_sm90.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import itertools
+import os
 from typing import Any
 
 import torch
@@ -28,6 +30,14 @@ FLIP, UNTRANSPOSED, DUAL = 1, 2, 4
 #: Training of AF3's ending node (FLIP, no projection biases, d128 x 4 heads) on the fused kernels (front / tail / backward read the
 #: pair transposed; the bias is flipped between the front and the core, dbias flipped back): False = the width-generic path (control).
 FLIP_FUSED_TRAIN = True
+#: not a module property: the call asks for the update alone (``residual=False``, no residual add); OR-ed into the ops' ``variant``
+UPDATE = 8
+#: not a module property either: no parameter of the call requires grad (a design run descends the input only), so the backward skips every weight
+#: gradient (the weight GEMMs and column sums, the LayerNorm partial sums); the parameter gradients come back empty
+NOWG = 16
+#: False (``FJE_TRIATTN_FUSED_NOWG=0``, or set before a graph is captured: the A/B switch): the fused d_pair-128 path makes the parameter
+#: gradients even where no parameter wants one (``NOWG`` without effect on the fused path, as before its backend_versions 12)
+FUSED_NOWG = _sw.ENV.get("FJE_TRIATTN_FUSED_NOWG", "1") != "0"
 
 
 def _fused_shape(module, pair) -> bool:
@@ -48,15 +58,16 @@ def _trains(module, pair) -> bool:
     return torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in module.parameters()))
 
 
-def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
-    """FUSED, GENERIC or None (not served): the mathematical and resource contract, before touching the CUDA builder."""
+def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> int | None:
+    """FUSED, GENERIC or None (not served): the mathematical and resource contract, before touching the CUDA builder.  ``update``: the
+    call returns the update alone (no residual add): every path but Chai-1's output layouts has that form."""
     # The caller (the module's "cuda" backend, modules/triangle.py) chose this path; `_h100_cuda = False` still opts a module out.
     if not getattr(module, "_h100_cuda", True):
         return None
     if not module.use_self_attention or module.use_qk_norm:
         return None
     if _trains(module, pair):  # grad or live dropout: the training kernels
-        return _train_kind(module, pair, mask)
+        return _train_kind(module, pair, mask, update)
     if not pair.is_cuda or pair.dtype != torch.bfloat16:
         return None
     if pair.ndim != 4 or pair.shape[1] != pair.shape[2]:
@@ -72,9 +83,11 @@ def _kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
         h100_sm90_generic as gen,
     )
 
-    if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1]):
+    if not gen.supports(d_pair, d_hidden, module.n_head, pair.shape[1], any_length=getattr(module, "sm90_any_length", False)):
         return None
     if _variant(module) & (UNTRANSPOSED | DUAL):
+        if update:
+            return None  # the update-only form is the standard layout's
         # Chai-1's output layouts: the width-generic kernels (the fused fronts / tails write the standard layout), one block of rows
         # (the row-blocked path writes the standard layout too; past it the h100_dh core serves them)
         if getattr(module, "dual_output", False) and module.to_out_t.bias is not None:
@@ -100,7 +113,7 @@ def _out_mode(variant: int) -> int:
     return gen.DUAL if variant & DUAL else gen.UNTRANSPOSED if variant & UNTRANSPOSED else gen.STANDARD
 
 
-def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | None:
+def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> int | None:
     """Training (grad or live dropout): FUSED for the standard module at d_pair = d_hidden = 128 x 4 heads (no projection biases, the
     standard bias orientation and output); every other served shape / variant on the width-generic kernels (heads of 16 / 32 channels on
     the wgmma core, 64 on the h100_dh core; the variants' bias flip, projection biases and output layouts in the glue)."""
@@ -115,6 +128,8 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | 
     d_hidden, d_pair = module.to_query.weight.shape
     if pair.shape[-1] != d_pair:
         return None
+    if update and _variant(module) & (UNTRANSPOSED | DUAL):
+        return None  # the update-only form is the standard layout's
     if getattr(module, "dual_output", False) and module.to_out_t.bias is not None:
         return None  # no class has a biased second out-projection
     from foldjet_engine.kernels.triangle_attention.cuda import (
@@ -125,13 +140,24 @@ def _train_kind(module, pair: torch.Tensor, mask: torch.Tensor | None) -> int | 
         return None
     # FLIP (AF3's ending node) with no other variant: the fused kernels + flip
     plain = _variant(module) & ~(FLIP if FLIP_FUSED_TRAIN else 0) == 0 and all(b is None for b in _biases(module))
-    if plain and module.n_head == 4 and d_pair == 128 and d_hidden == 128:
+    if (
+        (not plain or update)
+        and _variant(module) == 0
+        and module.n_head == 4
+        and d_pair == 128
+        and d_hidden == 128
+        and _up().af2_route(pair.shape[1])
+    ):  # AlphaFold 2's gate / out-projection biases and the update-only form, at a length off the 128 granule: the masked-tail kernels
+        return FUSED
+    if (
+        plain and not update and module.n_head == 4 and d_pair == 128 and d_hidden == 128
+    ):  # (the fused backward seeds dpair with dy: the residual)
         return FUSED
     return GENERIC
 
 
-def serves(module, pair: torch.Tensor, mask: torch.Tensor | None = None) -> bool:
-    return _kind(module, pair, mask) is not None
+def serves(module, pair: torch.Tensor, mask: torch.Tensor | None = None, update: bool = False) -> bool:
+    return _kind(module, pair, mask, update) is not None
 
 
 # ---------------------------------------------------------------- weight packs (``kernels._capture.param_forms``: cached while the
@@ -198,21 +224,25 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
     mask = args[9]
     gate_bias, out_bias = (t if t.numel() else None for t in args[11:13]) if len(args) > 11 else (None, None)
     mask = mask if mask.numel() else None
-    if kind == FUSED and pair.shape[-1] == 128 and _t64().odd64(pair.shape[1]) and _rows_blocks(kind, pair, n_head) == 1:
-        # a length that is a multiple of 64 but not of 128 (``_native``): the tail-tile kernels, no padded pair
+    update = bool(variant & UPDATE)  # the update alone: the kernels' own no-residual forms
+    if not update and kind == FUSED and pair.shape[-1] == 128 and _t64().odd64(pair.shape[1]) and _rows_blocks(kind, pair, n_head) == 1:
+        # a length that is a multiple of 64 but not of 128 (``_native``): the tail-tile kernels, no padded pair (no update-alone form:
+        # ``_native`` refuses ``update``, which pads)
         wq4, wb16, wo16 = _packed(kind, tuple(weights))
         return _t64().inference(pair, lnw.float(), lnb.float(), wq4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias)
     blocks = _rows_blocks(kind, pair, n_head)
     if blocks > 1:
         wcat, wo_p = _packed(GENERIC, tuple(weights))
-        return _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks)
+        return _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks, update)
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90 import inference
 
         # the wide pack (d_pair 256) folds the LayerNorm in: its parameters are part of the pack's key
         wide = pair.shape[-1] != 128
         w4, wb16, wo16, *fold = _packed(kind, (*weights, lnw, lnb) if wide else tuple(weights))
-        return inference(pair, lnw.float(), lnb.float(), w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, *fold)
+        return inference(
+            pair, lnw.float(), lnb.float(), w4, wb16, wo16, mask, eps, trans, out, flip, gate_bias, out_bias, *fold, update=update
+        )
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
     )
@@ -226,7 +256,7 @@ def _infer_body(kind, args, eps, n_head, head_dim, trans, out=None, flip=False, 
         return gen.inference(
             pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, None, flip, gate_bias, out_bias, _out_mode(variant), wt_p
         )
-    return gen.inference(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias)
+    return gen.inference(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, update=update)
 
 
 def _rows_blocks(kind: int, pair: torch.Tensor, n_head: int) -> int:
@@ -253,7 +283,7 @@ ROWS_BLOCK_BYTES = 2 << 30
 
 @torch.autocast("cuda", enabled=False)  # the fp16 core takes the fp16 projections as made: an enclosing bf16 autocast turned the
 # q | k | v | g GEMM bf16 and the core raised (FoldJet's 5I28 run, OpenDDE at 2048 tokens: the first call split into row blocks)
-def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks):
+def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans, out, flip, gate_bias, out_bias, blocks, update=False):
     """Inference of one sample at a time in ``blocks`` blocks of its pair rows, on the width-generic kernels (``_rows_blocks``).
 
     Rows of triangle attention are independent but share the bias, so the bias comes first: LayerNorm and the bias projection block by
@@ -285,7 +315,7 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
         gb = F.pad(gate_bias.view(H, hd), (0, D - hd))
     core = core_mod.core_h16().triattn_fwd_h16 if h16 else core_mod._core().triattn_fwd
     lt = gen._lt()
-    inplace = trans and 128 < C <= 512 and C % 8 == 0 and pair.dtype == torch.bfloat16
+    inplace = trans and not update and 128 < C <= 512 and C % 8 == 0 and pair.dtype == torch.bfloat16  # (the in-place rows write the residual form; the update alone takes the copy path)
     bounds = [L * i // blocks for i in range(blocks + 1)]
     blocks_of = list(itertools.pairwise(bounds))
     for b in range(B):
@@ -303,7 +333,9 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             # into the head-major scaled / masked bias; no y, no [L^2, Hp] round trip, no bias kernel
             sbias = torch.empty(1, H, L, L, device=pair.device, dtype=torch.float16)
             for i0, i1 in blocks_of:
-                g.ln_bias_blocks(pair[b, i0:i1].reshape(-1, C), lw, lb, wb, front_mask.to(torch.bool).contiguous(), sbias, i0, eps, L, H, scale)
+                g.ln_bias_blocks(
+                    pair[b, i0:i1].reshape(-1, C), lw, lb, wb, front_mask.to(torch.bool).contiguous(), sbias, i0, eps, L, H, scale
+                )
         else:
             bias = torch.empty(L * L, wb.shape[0], device=pair.device, dtype=ww.dtype)
             for i0, i1 in blocks_of:
@@ -335,15 +367,26 @@ def _generic_rows(pair, lnw, lnb, wcat, wo_p, n_head, head_dim, mask, eps, trans
             if inplace:
                 _rows().lt_ext().lt_mm_rows(u.view(R * L, HD), wo_p, xf, L, out[b].view(L * L, C), bo, i0)
             elif trans:
-                res = lt.lt_mm(u.view(R * L, HD), wo_p, x, L, False, None, bo)
+                res = lt.lt_mm(u.view(R * L, HD), wo_p, None if update else x, L, False, None, bo)
                 out[b, :, i0:i1] = res.view(R, L, C).transpose(0, 1)
             else:
-                lt.lt_mm(u.view(R * L, HD), wo_p, x, L, False, out[b, i0:i1], bo)
+                lt.lt_mm(u.view(R * L, HD), wo_p, None if update else x, L, False, out[b, i0:i1], bo)
     return out
 
 
 # training ops: args = [pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, drop, gb, bo, wt]; mask, drop and the variants' gate bias, out
 # bias and second out-projection (gb [H hd], bo [C], wt [C, H hd]) are empty when absent.  ``variant``: the bits of ``_variant``.
+def _tail_route(length: int, variant: int, args) -> bool:
+    """The fused training op runs on the masked-tail kernels (``h100_up64``): a multiple of 64 that is not of 128, or -- opt-in
+    (``FJE_TRIATTN_AF2_FUSED_128=1``, default off: judged AlphaFold 2 / RF3 cases keep the width-generic route) -- the AlphaFold 2 form (gate /
+    out-projection biases, update-only) at a multiple of 128 -- and not AlphaFold 3's bias orientation (``FLIP``), which only the d128
+    kernels read.  ``args``: the op arguments (the biases at 11, 12)."""
+    up = _up()
+    if variant & FLIP:  # the masked-tail kernels do not read AlphaFold 3's bias orientation: the d128 kernels keep the flip
+        return False
+    return up.served(length) or (up.AF2_FUSED_128 and length % 128 == 0 and up.ENABLED and up.af2_form(variant & UPDATE, args[11], args[12]))
+
+
 def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
     pair = args[0]
     B, L, _, C = pair.shape
@@ -354,9 +397,10 @@ def _fwd_fake(kind, args, eps, n_head, head_dim, trans, variant):
         return [
             torch.empty_like(pair),
             *(torch.empty(M, 128, **kw) for _ in range(4)),
-            torch.empty(B, 4, L, L, **kw),
+            torch.empty(B, 4, L, _up().padded_cols(L) if _tail_route(L, variant, args) else L, **kw),
             torch.empty(B, L, L, 4, 32, **kw),
-            torch.empty(B, L, 4, L, **f32),
+            torch.empty(B, L, 4, -(-L // 64) * 64 if _tail_route(L, variant, args) else L, **f32),   # (the granule-16 kernels pad the rows of lse to 64)
+            *([torch.empty(512, 128, **kw), torch.empty(128, 128, **kw)] if (_up().SHARE_PACK if _tail_route(L, variant, args) else _share()) else []),
         ]
     from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import core_width
 
@@ -394,7 +438,13 @@ def _fwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans, bool(variant & FLIP))
+        if _tail_route(pair.shape[1], variant, args):  # a multiple of 64, not of 128 (or, opt-in, the AF2 form at a multiple of 128): the masked-tail kernels, nothing padded
+            fused = _up()
+        if fused is _up():  # the masked-tail kernels take the AlphaFold 2 biases and the update-only form
+            kw = {"gate_bias": _opt(gb), "out_bias": _opt(bo), "update": bool(variant & UPDATE)}
+        else:  # the d128 kernels take AlphaFold 3's bias orientation (the ending node); the masked-tail ones are not routed a flip
+            kw = {"flip": bool(variant & FLIP)}
+        out, saved = fused.train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, True, trans, **kw)
         return [out, *saved]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
@@ -421,13 +471,17 @@ def _fwd_op(
         _opt(bo),
         _opt(wt),
         _out_mode(variant),
+        bool(variant & UPDATE),
     )
     return [out, *saved]
 
 
 def _bwd_fake(kind, args, saved, eps, n_head, head_dim, trans, variant):
     # pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt
-    return [torch.empty_like(t) for t in (*args[1:10], *args[11:14])]
+    outs = (*args[1:10], *args[11:14])
+    if variant & NOWG and (kind == GENERIC or FUSED_NOWG):
+        return [torch.empty_like(outs[0]), *(t.new_empty(0) for t in outs[1:])]
+    return [torch.empty_like(t) for t in outs]
 
 
 @opaque(fake=_bwd_fake, name="triattn_h100_bwd")
@@ -446,8 +500,18 @@ def _bwd_op(
     if kind == FUSED:
         from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as fused
 
-        grads = fused.train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, bool(variant & FLIP))
-        return [*grads, *(t.new_empty(0) for t in (gb, bo, wt))]
+        if _tail_route(pair.shape[1], variant, [None] * 11 + [gb, bo]):
+            fused = _up()
+        if fused is _up():
+            kw = {"gate_bias": _opt(gb), "out_bias": _opt(bo), "update": bool(variant & UPDATE)}
+        else:
+            kw = {"flip": bool(variant & FLIP)}
+        grads = fused.train_backward(
+            dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, tuple(saved), trans, wgrad=not (variant & NOWG and FUSED_NOWG), **kw
+        )
+        if len(grads) == 9:
+            grads = (*grads, *(t.new_empty(0) for t in (gb, bo)))
+        return [*grads, wt.new_empty(0)]
     from foldjet_engine.kernels.triangle_attention.cuda import (
         h100_sm90_generic as gen,
     )
@@ -474,6 +538,8 @@ def _bwd_op(
         _opt(bo),
         _opt(wt),
         _out_mode(variant),
+        bool(variant & UPDATE),
+        wgrad=not (variant & NOWG),
     )
     return [
         g if g is not None else t.new_empty(0) for g, t in zip(grads, (pair, lnw, lnb, wq, wk, wv, wg, wb, wo, gb, bo, wt), strict=True)
@@ -507,6 +573,12 @@ class _TriAttnFn(torch.autograd.Function):
         return (None, None, None, None, None, None, *grads, None, None)
 
 
+def _share() -> bool:
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90
+
+    return h100_sm90.SHARE_PACK
+
+
 def _t64():
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64
 
@@ -519,11 +591,11 @@ def _rows():
     return h100_rows
 
 
-def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop) -> bool:
+def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop, update: bool = False) -> bool:
     """The call runs on the tail-tile kernels at its own length (a multiple of 64, not of 128; no padded copy): inference of the fused
     d_pair-128 path and of the width-generic path on the fp16 core (heads of 32 / 16 channels).  Never training (or a dropout draw):
     training runs at multiples of 128, any other length is padded to the next one."""
-    if needs_grad or drop is not None:
+    if needs_grad or drop is not None or update:
         return False
     if not _t64().odd64(pair.shape[1]) or _rows_blocks(kind, pair, module.n_head) != 1:
         return False
@@ -534,8 +606,26 @@ def _native(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop) -> bo
     return core_mod.INFERENCE_FP16 and module.to_query.weight.shape[0] // module.n_head in (32, 16)
 
 
+def _native_any(module, kind: int, pair: torch.Tensor, needs_grad: bool, drop, update: bool = False) -> bool:
+    """The call runs at its own length (a multiple of 64, not of 128; no padded pair): inference on the tail-tile kernels (``_native``,
+    h100_t64) or training / dropout on the masked-tail kernels (``_native_train``, h100_up64)."""
+    return _native(module, kind, pair, needs_grad, drop, update) or ((needs_grad or drop is not None) and _native_train(kind, pair))
+
+
 def _padded(length: int) -> int:
     return -(-length // 128) * 128
+
+
+def _up():
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_up64
+
+    return h100_up64
+
+
+def _native_train(kind, pair: torch.Tensor) -> bool:
+    """A training call at a length that is a multiple of 64 and not of 128 on the fused d_pair-128 path: the masked-tail kernels
+    (``h100_up64``), the pair is not padded."""
+    return kind == FUSED and pair.shape[-1] == 128 and _up().served(pair.shape[1])
 
 
 # ---------------------------------------------------------------- batched samples and chunking
@@ -672,10 +762,10 @@ def _total_memory(index: int) -> int:
     return torch.cuda.get_device_properties(index).total_memory
 
 
-def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """pair + drop o TriangleAttention(pair) for B samples: one launch per kernel, or launches of ``plan``'s chunk run one after
+def forward(module, pair: torch.Tensor, mask: torch.Tensor | None, update: bool = False) -> torch.Tensor:
+    """pair + drop o TriangleAttention(pair) for B samples (``update``: drop o TriangleAttention(pair), no residual add): one launch per kernel, or launches of ``plan``'s chunk run one after
     another when the call has more samples than one launch takes or would not fit in memory."""
-    kind = _kind(module, pair, mask)
+    kind = _kind(module, pair, mask, update)
     assert kind is not None  # the caller (serves) checked it
     B, L, _, C = pair.shape
     drop = None
@@ -690,7 +780,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
         else:
             drop = module._make_drop_scale(pair, module.p_drop).reshape(B, L, C).to(torch.bfloat16)
     needs_grad = torch.is_grad_enabled() and (pair.requires_grad or any(p.requires_grad for p in module.parameters()))
-    native = _native(module, kind, pair, needs_grad, drop)
+    native = _native_any(module, kind, pair, needs_grad, drop, update)
     index = pair.device.index if pair.device.index is not None else torch.cuda.current_device()
     head_dim = module.to_query.weight.shape[0] // module.n_head
     chunk, checkpoint = plan(
@@ -706,7 +796,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
     )
     params = _params(module)
     if chunk >= B:
-        return _forward_one(module, kind, params, pair, mask, drop, needs_grad)
+        return _forward_one(module, kind, params, pair, mask, drop, needs_grad, update)
     sizes = _split(B, chunk)
     if not needs_grad:
         # inference chunks write their rows of one output (eager, L a multiple of 128 and no dropout: the tail / out-projection
@@ -735,6 +825,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
                     not module.starting,
                     out[sl],
                     (not module.starting) and not module.transposed_bias,
+                    UPDATE if update else 0,
                 )
             else:
                 out[sl] = _forward_one(
@@ -745,6 +836,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
                     m,
                     None if drop is None else drop[sl],
                     False,
+                    update,
                 )
             start += n
         return out
@@ -754,7 +846,7 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
         module.n_head,
         head_dim,
         not module.starting,
-        _variant(module),
+        _variant(module) | (UPDATE if update else 0),
         tuple(sizes),
         checkpoint,
         pair,
@@ -764,13 +856,13 @@ def forward(module, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tens
     )
 
 
-def _chunk_inputs(pair, mask, drop, start, n):
+def _chunk_inputs(pair, mask, drop, start, n, kind=None):
     """The chunk's pair, mask and dropout scale, padded to a multiple of 128 (the pad keys masked) as `_forward_one` pads."""
     x = pair[start : start + n]
     m = mask[start : start + n] if mask.numel() else mask
     d = drop[start : start + n] if drop.numel() else drop
     L = x.shape[1]
-    Lp = _padded(L)
+    Lp = L if _native_train(kind, x) else _padded(L)
     if Lp != L:
         x = F.pad(x, (0, 0, 0, Lp - L, 0, Lp - L))
         keep = torch.zeros(n, Lp, dtype=torch.bool, device=x.device)
@@ -797,7 +889,7 @@ class _Chunked(torch.autograd.Function):
         saved: list[torch.Tensor] = []
         start = 0
         for n in sizes:
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n, kind)
             o, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             out[start : start + n] = o[:, :L, :L]
             del o
@@ -817,13 +909,13 @@ class _Chunked(torch.autograd.Function):
         kind, eps, n_head, head_dim, trans, variant, sizes, checkpoint = ctx.cfg
         p32 = [p.float() for p in params]
         L = pair.shape[1]
-        Lp = _padded(L)
+        Lp = L if _native_train(kind, pair) else _padded(L)
         per = len(saved) // len(sizes)
         dx = torch.empty(pair.shape, dtype=pair.dtype, device=pair.device)
         acc = [torch.zeros(p.shape, dtype=torch.float32, device=p.device) for p in params]
         start = 0
         for c, n in enumerate(sizes):
-            x, m, d = _chunk_inputs(pair, mask, drop, start, n)
+            x, m, d = _chunk_inputs(pair, mask, drop, start, n, kind)
             if checkpoint:
                 _, *s = _fwd_op(kind, [x, *p32[:8], m, d, *p32[8:]], eps, n_head, head_dim, trans, variant)
             else:
@@ -883,12 +975,13 @@ def _forward_one(
     mask: torch.Tensor | None,
     drop: torch.Tensor | None,
     needs_grad: bool,
+    update: bool = False,
 ) -> torch.Tensor:
     """One launch of every kernel for the samples of ``pair``.  A length that is not a multiple of 128 is zero-padded (the padded
     keys are masked, the padded rows and columns are dropped from the result).  Without grad or dropout: the forward kernels on cached
     bf16 weight packs; otherwise the autograd function (the parameters go in as they are and get gradients in their dtype)."""
     B, L = pair.shape[:2]
-    Lp = L if _native(module, kind, pair, needs_grad, drop) else _padded(L)
+    Lp = L if _native_any(module, kind, pair, needs_grad, drop, update) else _padded(L)
     # the ending node reads and writes its pair through the transposed row map (4-D tensor maps / a row index), without copies
     trans = not module.starting
     # AF3's ending-node bias: transposed between the front and the core (inference; see ``_kind``)
@@ -914,18 +1007,19 @@ def _forward_one(
             head_dim,
             trans,
             flip,
-            _variant(module) & (UNTRANSPOSED | DUAL),
+            (_variant(module) & (UNTRANSPOSED | DUAL)) | (UPDATE if update else 0),
         )
     else:
+        tparams = _train_params(module, pair)
         out = _TriAttnFn.apply(
             kind,
             eps,
             module.n_head,
             head_dim,
             trans,
-            _variant(module),
+            _variant(module) | (UPDATE if update else 0) | (0 if any(t.requires_grad for t in tparams) else NOWG),
             pair,
-            *_train_params(module, pair),
+            *tparams,
             mask_t,
             drop_t,
         )

@@ -18,6 +18,7 @@ import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 from foldjet_engine.kernels import _nvcc
+from foldjet_engine.kernels._compile import device_constant
 
 ENV = "FOLDJET_ENGINE_BUILD_ARCH"
 #: RTX 5090: the opt-in dynamic shared memory per block (101376 B = 99 KB) and the SM count
@@ -33,7 +34,7 @@ def _capability(index: int) -> tuple[int, int]:
     return major, minor
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def is_sm120_index(index: int) -> bool:
     """Compute capability 12.0 (a per-device constant: cached, and a constant to ``torch.compile``)."""
     return _capability(index) == (12, 0)
@@ -47,7 +48,7 @@ def is_sm120(device: torch.device | None = None) -> bool:
     return is_sm120_index(torch.cuda.current_device() if index is None else index)
 
 
-@torch.compiler.assume_constant_result
+@device_constant
 def is_small_smem_index(index: int) -> bool:
     """Compute capability 12.0 (RTX 5090) or 8.6 (RTX A5000 / A6000): 99 KB of shared memory a block, the sources' ``MWE_SM120`` budget (a per-device constant)."""
     return _capability(index) in ((12, 0), (8, 6))

@@ -1,6 +1,7 @@
 """Native 64-token D512 training fronts (``k1sssave_t64.cu``): the tile is 64 tokens by design, a cluster of two CTAs (two tiles) shares one multicast
 weight stream, and the two consumer warpgroups of a CTA take alternate weight blocks of the tile (one's epilogue overlaps the other's mainloop).
 Valid at every multiple of 64 tokens; there is no tail handling (the tile count m / 64 is even whenever L is a multiple of 8)."""
+from foldjet_engine import _switches as _sw
 
 import os
 
@@ -19,7 +20,7 @@ def _kernel(d, h, backward, cfg):
     tokens, stages, bn, wait, cache, cluster = cfg[:6]
     smem = tokens * d * 2 + stages * bn * 128 + 2 * 16384 + 512
     name = f"mw_b200style_k1sssave{'wb' if backward else ''}_t64_n{bn}s{stages}w{wait}c{cache}cl{int(cluster)}"
-    extra = os.environ.get("FJ_T64_FLAGS", "")  # development switches (-DT64_NOMC, -DT64_NOEPI)
+    extra = _sw.ENV.get("FJ_T64_FLAGS", "")  # development switches (-DT64_NOMC, -DT64_NOEPI)
     name += ("_" + "".join(c for c in extra if c.isalnum())) if extra else ""
     flags = [
         "-std=c++17",
@@ -44,7 +45,7 @@ def _kernel(d, h, backward, cfg):
         f"-DKERNEL_NAME={name}",
     ]
     flags += extra.split()
-    if os.environ.get("PP_DEV_PTXASV"):
+    if _sw.ENV.get("PP_DEV_PTXASV"):
         flags += ["-Xptxas", "-v"]
     path = T.compile(T.SOURCES / "b200style/k1sssave_t64.cu", flags)
     kernel = T.load_unit(str(path), "b200style_k1sssave_t64").kernel(name)

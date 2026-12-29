@@ -30,6 +30,7 @@ bf16 on sm_90a (inference pads S to a multiple of 128 only), normalize_before_pr
 # history: docs/version_history/kernels.integrations.opm_train.md
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import functools
 import os
@@ -406,7 +407,7 @@ DEPTH128_INFER = True
 #: 1: 5 ring + 2 weight stages, 2: 4 + 4, 3 / 4: the same two as a 2-CTA cluster sharing the B and W tiles by TMA multicast), 5 = colabfold-cuda's kernel (csrc/opm_fused_cf.cuh), -1 = per shape from the measured tables below. Routes 0-4 are
 #: bit-identical; route 5 sums the same products in fp32 in another order. A module global so one
 #: process can compare the routes.
-FUSED_ROUTE = int(os.environ.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
+FUSED_ROUTE = int(_sw.ENV.get("FOLDJET_ENGINE_OPM_ROUTE", "-1"))
 #: Lengths where the native 64 kernel (route 3) is not slower than the 128 kernel (H100, S 1024, interleaved medians of 7: 64 0.72, 192 0.91, 320 0.95,
 #: 384 0.996, 512 0.99, 640 0.97 of the 128 kernel's time). At the other lengths it is 0.5-3 % slower (ncu at 384 / 576: tensor pipe 81 % on both, so the gap is
 #: per-tile overhead, not the projection) and the 128 kernel stays the default.

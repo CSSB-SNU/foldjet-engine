@@ -11,7 +11,8 @@ that launch the family's kernels, by the derive rule of ``requirements/README.md
 run under ``_nvcc.planning()``: every ``load_extension`` / ``load_inline_extension`` / ``cubin`` records what it would build
 (name, content key, the arguments that rebuild it) and returns a stand-in, so a planned artifact has the key the runtime
 computes. Nothing is recorded from a run of the models. ``--check`` cross-checks the plan against the code (every call site of
-a build helper reached, every ``.cu`` / ``.cpp`` file compiled by some artifact) and ``requirements/requirements_kernel.csv``.
+a build helper reached, every ``.cu`` / ``.cpp`` file compiled by some artifact) and ``requirements/requirements_kernel.csv``. A recipe with no
+requirements_kernel.csv row is listed, with the reason, in :data:`FIXED_LISTS` (the one place of that policy); ``--check`` reports any other.
 
 **Arch.** ``--arch`` (default ``sm90a``: H100) picks the recipes' variants (and the target's SM count, which a few builds are
 specialized for). No device is queried: the arch an artifact is built for is the one its flags request.
@@ -88,6 +89,7 @@ RECIPES: dict[str, str] = {
     "cast": "foldjet_engine.kernels._cast_cuda:prebuild",
     "layernorm": "foldjet_engine.kernels.layernorm.cuda:prebuild",
     "sampler_ops": "foldjet_engine.kernels.sampler_ops.cuda:prebuild",
+    "boltz_step_rows": "foldjet_engine.kernels.boltz_step_rows.cuda:prebuild",
     "outer_product_mean": "foldjet_engine.kernels.outer_product_mean.cuda:prebuild",
     "dit_variants": "foldjet_engine.kernels.dit_variants.cuda:prebuild",
     "transition": "foldjet_engine.kernels.transition.cuda:prebuild",
@@ -103,7 +105,36 @@ RECIPES: dict[str, str] = {
     "pair_embed_geom": "foldjet_engine.kernels.pair_embed_geom.cuda:prebuild",
     "token_pair_init": "foldjet_engine.kernels.token_pair_init.cuda:prebuild",
     "parallel_residual": "foldjet_engine.kernels.parallel_residual.cuda:prebuild",
+    "ipa": "foldjet_engine.kernels.ipa.cuda:prebuild",
+    "msa_attention": "foldjet_engine.kernels.msa_attention.cuda:prebuild",
+    "esm_if1_step": "foldjet_engine.kernels.esm_if1_step:prebuild",
+    "esm3_trunk": "foldjet_engine.kernels.esm3_trunk:prebuild",
+    "rfd4": "foldjet_engine.kernels.rfd4_prebuild:prebuild",
+    "stream_add": "foldjet_engine.kernels.stream_add.cuda:prebuild",
+    "pair_prologue": "foldjet_engine.kernels.pair_prologue.cuda:prebuild",
+    "reduced_pair_attention": "foldjet_engine.kernels.reduced_pair_attention.cuda:prebuild",
+    "backbone_update": "foldjet_engine.kernels.backbone_update.cuda:prebuild",
+    "pair_geometry": "foldjet_engine.kernels.pair_geometry.cuda:prebuild",
+    "pair_input": "foldjet_engine.kernels.pair_input.cuda:prebuild",
+    "apnovo_step": "foldjet_engine.kernels.apnovo_step:prebuild",
+    "apnovo_train": "foldjet_engine.kernels.apnovo_step.train_ops:prebuild",
+    "design_glue": "foldjet_engine.kernels.design_glue:prebuild",
     "pair_block": "foldjet_engine.kernels.pair_block.cuda:prebuild",
+}
+
+
+#: Recipes that have no requirements_kernel.csv row BY DESIGN, with the reason: a hand-written list (``prebuild(target)``) of shape-independent builds
+#: of modules that are not judged (or whose rows belong to another family). THE one place of this policy: ``--check`` neither reports them as
+#: "recipe without a requirements row" nor accepts a family that has a row and is listed here.
+FIXED_LISTS: dict[str, str] = {
+    "integrations": "its kernels are listed under outer_product_mean / pair_weighted_averaging",
+    "boltz_step_rows": "the four step-row modules (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead) have no requirements row",
+    "ipa": "InvariantPointAttention has requirements_module.csv rows but the family no requirements_kernel.csv row (the recipe reads them through requirement_dims)",
+    "rfd4": "the ten rfd4_* families are built by the function-style connectors and the RFD4 modules, which have no requirements row",
+    "esm_if1_step": "a backend of ESMIF1DecoderStep, which is not a judged module",
+    "apnovo_step": "a backend of APNovoDenoiser, whose input is a DenoiserInput, not a tensor kwargs dict",
+    "apnovo_train": "the training ops of APNovoDenoiser (autograd Functions of the block), no requirements row, as apnovo_step",
+    "design_glue": "elementwise glue of the design connectors (ESM-C rotary, ...): autograd Functions, not judged modules",
 }
 
 
@@ -575,8 +606,9 @@ def _requirements(specs: list[_nvcc.Spec]) -> int:
         for p in s.files:
             fam = Path(p).resolve().relative_to(KERNELS).parts[0]
             per_family[fam] = per_family.get(fam, 0) + 1
-    #: requirements families whose files live under another kernels/ directory (the training glue of PWA / OPM: kernels/integrations/csrc)
-    lives_in = {"pair_weighted_averaging": "integrations", "outer_product_mean": "integrations"}
+    #: requirements families whose files live under another kernels/ directory (the training glue of PWA / OPM:
+    #: kernels/integrations/csrc; the AlphaFold 2 MSA attentions' core: kernels/augmented_attention/cuda)
+    lives_in = {"pair_weighted_averaging": "integrations", "outer_product_mean": "integrations", "msa_attention": "augmented_attention"}
     findings.extend(
         f"family {fam}: has *_sm90 rows but no planned artifact compiles a file of kernels/{fam}/"
         for fam in sorted({r["family"] for r in rows if r["name"].endswith("_sm90")})
@@ -590,10 +622,10 @@ def _requirements(specs: list[_nvcc.Spec]) -> int:
         log(f"  no compiled kernel matches: {f}")
     planned = {s.call.get("_family") for s in specs}
     required = {r["family"] for r in rows}
-    # sampler-style families with one shape-independent build, and integrations (its kernels are listed under outer_product_mean /
-    # pair_weighted_averaging), have no rows of their own by design
-    for fam in sorted(f for f in planned if f and f not in required and f != "integrations"):
-        log(f"  recipe without a requirements row: {fam}")
+    for fam in sorted(f for f in planned if f and f not in required and f not in FIXED_LISTS):
+        log(f"  recipe without a requirements row (and not in FIXED_LISTS): {fam}")
+    for fam in sorted(f for f in FIXED_LISTS if f in required or f not in RECIPES):
+        log(f"  FIXED_LISTS entry that is not a recipe without a row: {fam}")
     for fam in sorted(f for f in required if f not in planned and f in cuda):
         log(f"  requirements family whose kernels are compiled only by other recipes: {fam}")
     return len(findings)

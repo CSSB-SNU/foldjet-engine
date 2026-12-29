@@ -8,7 +8,9 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 |---|---|---|
 | [`AdaptiveLayerNorm`](#adaptivelayernorm) | `pytorch`, `triton` | Adaptive LayerNorm. |
 | [`AdaptiveRMSNorm`](#adaptivermsnorm) | `pytorch`, `triton` | ESMFold2's atom AdaLN: an affine-free RMSNorm of the activation, SiLU (not a LayerNorm) of the conditioning, and the identity-centred scale with no bias on either projection. |
+| [`AddLayerNorm`](#addlayernorm) | `pytorch`, `cuda` | A scaled residual add and the LayerNorm that follows it. |
 | [`AlignEuler`](#aligneuler) | `pytorch`, `anthropic`, `cuda`, `triton` | The post-denoiser part of one sampler step: the Euler update from `noisy` Kabsch-aligned onto the denoiser's `denoised` (weights `mask`). |
+| [`APNovoDenoiser`](#apnovodenoiser) | `pytorch`, `cuda` | `Denoiser` of upstream: `forward(DenoiserInput) -> DenoiserOutput`. |
 | [`AtomDiT`](#atomdit) | — | `AtomDiT(model=..., *args, **kwargs)`: builds `ATOM_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
 | [`AtomDiTBoltz2`](#atomditboltz2) | `pytorch`, `anthropic`, `cuda`, `triton` | Boltz-2's atom transformer block: ONE AdaLN for the queries and the keys / values (`DiffusionTransformerLayer`: `b = adaln(a, s)`, `k_in = to_keys(b)`; no `attention.ada_ln_kv`), the up-gate transition `silu(W_a h) (W_b h) (W_u h)` (`transition.up`) and the clipped window (`get_indexing_matrix`: keys `[32 w - 48, 32 w + 80)` of zero-padded halves; `key_window="pad"`, the default). |
 | [`AtomDiTChai1`](#atomditchai1) | `pytorch`, `cuda`, `triton` | Chai-1's atom transformer block (its TorchScript `diffusion_module.pt`): ONE identity AdaLN `(1 + W_s c) LN(a) + W_b c` for the queries and the keys / values (`single_layer_norm`; no `attention.ada_ln_kv`) and another for the transition (`transition.ada_ln_in`), both LayerNorms of the atoms at `adaln_eps` (the release: 0.1, the default), no gating query and no output projection (`attention.to_out` is the identity), the parallel schedule, the clipped window (`get_qkv_indices_for_blocks`: the wrapped keys are masked; `key_window="pad"`, the default) and `forward(..., uid=uid)` [B, N]: a real query sees only the keys of its own conformer (`get_blocked_atom_pair_dists` ANDs the same-`ref_space_uid` mask into the block mask in place). No `"anthropic"` backend: Chai-1's release keeps its stock atom attention (no kernel). |
@@ -28,14 +30,21 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`BidirectionalTriangleMultiplication`](#bidirectionaltrianglemultiplication) | `pytorch`, `cuda`, `triton` | Triangular multiplicative update computing outgoing + incoming in one block; returns `pair + drop_row(update)`. |
 | [`ConditionedTransition`](#conditionedtransition) | `pytorch`, `triton` | AdaLN + SwiGLU transition + sigmoid conditioning gate. Given the RAW activation `x` and conditioning `cond`. |
 | [`Dropout`](#dropout) | — | Dropout layer that can drop entire rows or columns. |
+| [`ESMIF1`](#esmif1) | `pytorch` | The released inverse-folding model: `forward(coords, padding_mask, confidence, tokens)` returns teacher-forced logits `[B, L, vocab]`. |
+| [`ESMIF1DecoderStep`](#esmif1decoderstep) | `pytorch`, `cuda` | The decoding step of `ESMIF1Decoder` (`forward(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit)` -> logits `[B, R, vocabulary]`) as a backend module. |
 | [`FlatQKNormAugmentedAttention`](#flatqknormaugmentedattention) | `pytorch`, `triton` | RoseTTAFold3's DiT attention: `AugmentedAttentionPairBias` with an affine LayerNorm of the flat q / k, over all heads at once (`norm_query` / `norm_key`, each `LayerNorm(n_head * d)`, computed in fp32) in place of the per-head RMSNorm, and a bias-free query projection (RF3 `AttentionPairBiasDiffusion.to_q`: `MultiDimLinear(..., bias=False)`). |
+| [`GeometricAttentionCore`](#geometricattentioncore) | `pytorch`, `cuda` | The attention core of ESM3's geometric attention (`esm.layers.geom_attn`): per head `h` the score of query `i` and key `j` of one design is `rotation_weight[h] * (qr_i . kr_j) / sqrt(3)  -  distance_weight[h] * \|qd_i - kd_j\| / sqrt(3)` (a masked key: the fp32 minimum), the output the softmax over `j` applied to the 3-vectors `value_j`. fp32, no parameters; the projections, the rotation into the frames and the output projection stay with the caller. |
 | [`IdentityAdaptiveLayerNorm`](#identityadaptivelayernorm) | `pytorch` | Chai-1's AdaLN: the identity-centred scale of the RAW conditioning, no LayerNorm of it and no biases. |
 | [`InputFeatureEmbedder`](#inputfeatureembedder) | `pytorch`, `anthropic`, `cuda`, `triton` | Atom features -> per-token single (ESMFold2-style input atom encoder). |
+| [`InvariantPointAttention`](#invariantpointattention) | `pytorch`, `cuda`, `triton` | AF2's invariant point attention (Jumper et al. 2021, Suppl. Alg. 22; AlphaFold-Multimer `folding_multimer.py`). |
 | [`LayerNorm`](#layernorm) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | A LayerNorm with an fp32-pinned affine (see `_Fp32ParamsMixin`), computed in fp32 and returned in the input dtype. |
 | [`Linear`](#linear) | — | A Linear layer with built-in nonstandard initializations. |
 | [`MasterWeights`](#masterweights) | — | fp32 master weights under bf16 compute: `module.set_master_weights()` (or the constructor's `master_weights=True`). |
 | [`MPLinear`](#mplinear) | — | Magnitude-preserving Linear with EDM2 forced weight normalization. |
+| [`MSAColumnAttention`](#msacolumnattention) | `pytorch`, `cuda`, `triton` | AlphaFold 2's MSA per-column attention (Jumper et al. 2021, Suppl. Alg. 8): the Evoformer's gated self-attention DOWN each column of the MSA, with no pair bias. |
+| [`MSAColumnGlobalAttention`](#msacolumnglobalattention) | `pytorch` | AlphaFold 2's MSA per-column GLOBAL attention (Jumper et al. 2021, Suppl. Alg. 19): the extra-MSA stack's column attention, where one averaged query per residue attends over the column's rows with a SINGLE shared key / value head. |
 | [`MSAPairWeightedAveraging`](#msapairweightedaveraging) | `pytorch`, `anthropic`, `cuda`, `triton` | MSA pair-weighted averaging. |
+| [`MSARowAttentionWithPairBias`](#msarowattentionwithpairbias) | `pytorch`, `cuda`, `triton` | AlphaFold 2's MSA per-row attention biased by the pair representation (Jumper et al. 2021, Suppl. Alg. 7). |
 | [`OuterProduct`](#outerproduct) | `pytorch` | Outer product single representation to pair representation. |
 | [`OuterProductMean`](#outerproductmean) | `pytorch`, `anthropic`, `cuda`, `triton` | Outer product mean of MSA representation to pair representation. |
 | [`PairEmbedAdaLN`](#pairembedadaln) | `pytorch`, `cuda`, `triton` | La-Proteina's initial pair representation (the `PairReprBuilder` of its denoiser). |
@@ -44,16 +53,26 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`Pairformer`](#pairformer) | `pytorch`, `anthropic`, `cuda`, `triton` | The Pairformer stack: `config.n_block` `PairformerBlock` in sequence. |
 | [`PairformerBlock`](#pairformerblock) | `pytorch`, `anthropic`, `cuda`, `triton` | One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting / ending, the pair transition; with `config.d_single` the single track after it. |
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
+| [`BackboneFrameUpdate`](#backboneframeupdate) | `pytorch`, `cuda` | Genie 3 frame update (6-col Linear, quaternion, frame composition) in one kernel. |
+| [`PairGeometry`](#pairgeometry) | `pytorch`, `cuda` | Genie 3 pair-input geometry: frames, pair quaternion, distance bins. |
+| [`ReducedPairAttention`](#reducedpairattention) | `pytorch`, `cuda` | Genie 3 latent reduced IPA with pair bias and pair read-out in one kernel. |
+| [`PairPrologueCast`](#pairprologuecast) | `pytorch`, `cuda` | `pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`. |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
+| [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
+| [`QKNormRotary`](#qknormrotary) | `pytorch`, `cuda` | The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention. |
 | [`RFD4AttentionBlock`](#rfd4attentionblock) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s`. |
 | [`RFD4PairUpdate`](#rfd4pairupdate) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z`: the hadamard single-to-pair write, both triangle multiplications and the pair transition. |
 | [`RFD4Trunk`](#rfd4trunk) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)`: one trunk pass (see the module docstring). |
 | [`RFD4TrunkConfig`](#rfd4trunkconfig) | — | The release recipe (`configs/releases/flow/2026_10_19_hero_pretrain.yaml`). |
 | [`RMSNorm`](#rmsnorm) | `pytorch`, `cuda`, `triton` | `torch.nn.RMSNorm` (state-dict compatible), with `effective_eps`. |
+| [`RotaryQK`](#rotaryqk) | `pytorch`, `cuda` | Rotary embedding (half-split layout) of the query and the key of the ESM3 attention. |
 | [`SmoothLddtLoss`](#smoothlddtloss) | `pytorch`, `cuda`, `triton` | `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27. |
+| [`StreamAddCast`](#streamaddcast) | `pytorch`, `cuda`, `triton` | `stream_add_cast` as a module (no parameters): `forward(chain, update, keep=None, want_cast=True)` -> `(new, cast)`. |
 | [`SWA3DRoPEAttention`](#swa3dropeattention) | `pytorch`, `anthropic` | Sliding-window self-attention with 3D RoPE -- ESMFold2 Algorithm 8 (the attention of `AtomDiTMiniWorld`). |
 | [`SWAAtomTransformer`](#swaatomtransformer) | `pytorch`, `anthropic`, `cuda`, `triton` | Stack of `AtomDiTMiniWorld` blocks (ESMFold2 Algorithm 8; MiniWorld's atom transformer and the stack `InputFeatureEmbedder` holds). Each block is a canonical DiT adaLN-Zero block (Peebles & Xie, arXiv:2212.09748), not the AF3 conditioning (`sigmoid`-scale AdaLN + `bias=-2` output gate): ESMFold2 reverts the atom transformer to the original DiT block while keeping AF3's attention with pair bias only at the token level. `backend="anthropic"` sets every block's (their attention on ESMFold2's release band core). |
+| [`SwiGLUGate`](#swiglugate) | `pytorch`, `cuda` | The gate of the SwiGLU feed-forward: `forward(x [..., 2 * hidden])` -> `silu(x[..., :hidden]) * x[..., hidden:]` `[..., hidden]` (the projection `Linear(d, 2 * hidden)` before it and `Linear(hidden, d)` after it stay with the caller). |
+| [`TemplatePairInput`](#templatepairinput) | `pytorch`, `cuda` | `template_pair_input` as a module (no parameters): `forward(zi, zj, base, mask, bins, quat, table, w4, front, back)` -> the padded pair input. |
 | [`TokenDiT`](#tokendit) | — | `TokenDiT(model=..., *args, **kwargs)`: builds `TOKEN_DIT_MODELS[model](*args, **kwargs)` (the model's own class, not a wrapper: its state dict has the model class's keys). |
 | [`TokenDiTBoltz2`](#tokenditboltz2) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Boltz-2's token DiT block: `TokenDiTProtenix` with the up-gate transition `silu(W_a h) (W_b h) (W_u h)` (`transition.up`); the conditioning is 768 wide. |
 | [`TokenDiTChai1`](#tokenditchai1) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's token DiT block: the parallel schedule, the identity AdaLN `(1 + W_s s) LN(a) + W_b s` in both parts (`attention.ada_ln_in`, `transition.ada_ln_in`), no gating query; the pair is 256 wide. `adaln_eps`: the epsilon of both AdaLNs' LayerNorm of `a` (Chai-1's release, its traced `layer_norm(x, None, None, 0.1)`: 0.1, the default). |
@@ -64,16 +83,18 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`TokenDiTStack`](#tokenditstack) | — | `n_blocks` `TokenDiT(model, ...)` blocks run in order. |
 | [`TokenPairInit`](#tokenpairinit) | `pytorch`, `cuda`, `triton` | The pair stream before the trunk. |
 | [`Transition`](#transition) | `pytorch`, `anthropic`, `cuda`, `triton` | Transition layer with SwiGLU activation. |
+| [`TransitionAF2`](#transitionaf2) | `pytorch`, `cuda`, `triton` | AlphaFold 2 / AlphaFold-Multimer's transition (Jumper et al. 2021 Suppl. Alg. 9 / 15, `modules.Transition`) -- **not** a SwiGLU. |
 | [`TriangleAttention`](#triangleattention) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular gated self-attention (AF3 Algorithms 14 / 15) on the supplementary-information / OpenFold bias orientation. |
+| [`TriangleAttentionAF2`](#triangleattentionaf2) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | AlphaFold 2 / AlphaFold-Multimer's triangle attention (Jumper et al. 2021 Suppl. Alg. 13 / 14, `modules.TriangleAttention` + `modules.Attention`): `TriangleAttention`'s update with a bias on the gate and on the out-projection. |
 | [`TriangleAttentionAF3`](#triangleattentionaf3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | `TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is and reads it in the transposed frame (the transpose of `TriangleAttention`'s bias). The starting node is the same as `TriangleAttention`'s. Models: AlphaFold 3, OpenFold3 v0.5 (OpenBind; preview-2 is `TriangleAttention`), IntelliFold2. |
 | [`TriangleAttentionChai1`](#triangleattentionchai1) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orientation, the softmax in fp32 (masked keys -inf), and the ending node returns its update as the transposed pair has it (not transposed back). |
 | [`TriangleAttentionChai1Confidence`](#triangleattentionchai1confidence) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Chai-1's confidence-head triangle attention: as `TriangleAttentionChai1` with a second out-projection `to_out_t` whose update lands transposed (starting: `W_o u + (W_t u)^T`; ending: `(W_o u)^T + W_t u`). |
 | [`TriangleAttentionRF3`](#triangleattentionrf3) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | RoseTTAFold3's triangle attention: `TriangleAttentionAF3`'s bias orientation, the gate and the out-projection with a bias, logits / softmax / PV in fp32 (masked keys -inf). |
 | [`TriangleMultiplication`](#trianglemultiplication) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Triangular multiplicative update (AF3 Algorithms 12 / 13). |
+| [`TriangleMultiplicationAF2`](#trianglemultiplicationaf2) | `pytorch`, `cuda` | AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update (Jumper et al. 2021 Suppl. Alg. 11 / 12; `modules.TriangleMultiplication._fused_triangle_multiplication`, the form `fuse_projection_weights=True` selects, which is every AlphaFold-Multimer v3 block): `TriangleMultiplication`'s statements with a bias on every linear layer. |
 | [`TriangleMultiplicationRF3`](#trianglemultiplicationrf3) | `pytorch`, `anthropic`, `cuda`, `triton` | RoseTTAFold3's triangle multiplicative update: `TriangleMultiplication` with the contraction multiplied by `1 / (number of unmasked residues)` of its sample (`1 / L` without a mask, `inverse_length`) before `ln_out`. |
 | [`UngatedAugmentedAttention`](#ungatedaugmentedattention) | `pytorch`, `triton` | Chai-1's DiT attention: `AugmentedAttentionPairBias` without the gating query (no `to_gate`): `W_o out`. |
 | [`UpGatedConditionedTransition`](#upgatedconditionedtransition) | `pytorch`, `triton` | Boltz-2's conditioned transition: `ConditionedTransition` whose SwiGLU hidden is gated once more by a third projection of the normalised input (`up`, no bias). |
-| [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
 
 ## AdaptiveLayerNorm
 
@@ -121,6 +142,28 @@ comes back in `x`'s dtype. A part of the ESMFold2 atom block, not a requirements
 forward and backward) on `silu(cond)`; its gate output (the kernel always writes one) is not used. bf16 or fp32, CUDA. No requirement
 row builds this class on its own (MiniWorld / ESMFold2 run it inside the fused SWA block): covered by the GPU tests, not measured.
 
+## AddLayerNorm
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+AddLayerNorm(width: int = 1536, alpha: float = 1.0, eps: float = 1e-05, *, backend: str = 'pytorch')
+forward(x: torch.Tensor, y: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None)
+```
+
+A scaled residual add and the LayerNorm that follows it:
+
+```text
+z = x + alpha * y                  # one rounding to the activation dtype (`torch.add(x, y, alpha=alpha)`)
+return z, LayerNorm(z)             # both are used: z is the residual stream, the LayerNorm feeds the next sub-layer
+```
+
+`forward(x, y, weight, bias=None)`: `x` / `y` `[..., width]`, `weight` (and `bias`) `[width]` (the module that owns them stays with the caller);
+`alpha` (ESM3: `1 / sqrt(n_layers / 36)`) and `eps` are fixed at construction.
+
+`pytorch`: the two statements (fp32 statistics). `cuda` (`kernels/esm3_trunk`, `esm3_fused.cu`): one launch, one warp per row; bf16, fp32
+weights, no autograd.
+
 ## AlignEuler
 
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 1.
@@ -151,6 +194,21 @@ backend : str
     See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (H100); ``"triton"``: the portable kernels (any CUDA card). Both need
     fp32 CUDA tensors.
 ```
+
+## APNovoDenoiser
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+APNovoDenoiser(cfg: APNovoConfig | None = None, *, backend: str = 'pytorch')
+forward(x: DenoiserInput)
+```
+
+`Denoiser` of upstream: `forward(DenoiserInput) -> DenoiserOutput`.
+
+Backends: `pytorch` (the reference: the generic network, or after `prepare` the fused-weight math in plain torch ops) and `cuda`
+(after `prepare`: the fused weights with the engine's step kernels, `kernels/apnovo_step`, for the modulation, SwiGLU and attention of each
+block; the GEMMs are cuBLAS / cuBLASLt calls). Neither compiles anything in-process.
 
 ## AtomDiT
 
@@ -674,6 +732,34 @@ p_drop : float
 
 Forward: Forward pass.
 
+## ESMIF1
+
+Backends: `pytorch`. Version: 2.
+
+```python
+ESMIF1(config: ESMIF1Config | None = None)
+forward(coords: torch.Tensor, padding_mask: torch.Tensor, confidence: torch.Tensor, tokens: torch.Tensor)
+```
+
+The released inverse-folding model: `forward(coords, padding_mask, confidence, tokens)` returns teacher-forced logits `[B, L, vocab]`.
+
+## ESMIF1DecoderStep
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+ESMIF1DecoderStep(decoder: ESMIF1Decoder, backend: str = 'pytorch')
+forward(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit=None)
+```
+
+The decoding step of `ESMIF1Decoder` (`forward(token, position, self_k, self_v, cross_k, cross_v, cross_mask, limit)` ->
+logits `[B, R, vocabulary]`) as a backend module.
+
+`pytorch`: the reference, plain torch ops (`F.linear`, `nn.LayerNorm`, two batched GEMMs + softmax for the one-query self-attention,
+memory-efficient SDPA for the cross-attention). `cuda`: the same step with the residual add + LayerNorm + cast of every norm as one launch
+and the cache write + one-query self-attention and the cross-attention as one launch per layer each (`kernels/esm_if1_step`, prebuilt for sm80 / sm90 / sm100; the
+GEMMs stay cuBLAS). The module has no parameters: it reads the decoder's (held by plain attribute, so the state dict is the decoder's own).
+
 ## FlatQKNormAugmentedAttention
 
 Backends: `pytorch`, `triton`. Version: 1.
@@ -692,6 +778,27 @@ tensor) is the bias-free query: drop it after checking it is zero; a non-zero va
 `TokenDiTRoseTTAFold3` and `AtomDiTRoseTTAFold3`.
 
 Forward: `single` `[A, B, L, d_single]`, `cond` `[A, B, L, d_cond]`, `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` or `[A, B, L]` (bool). ALWAYS returns the residual output `single + delta(single, cond, pair, mask)`; a caller that composes the update some other way takes `delta`.
+
+## GeometricAttentionCore
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+GeometricAttentionCore(v_heads: int = 256, head_chunk: int = 64, *, backend: str = 'pytorch')
+forward(query_dist, key_dist, query_rot, key_rot, value, rotation_weight, distance_weight, valid)
+```
+
+The attention core of ESM3's geometric attention (`esm.layers.geom_attn`): per head `h` the score of query `i` and key `j` of one design is
+`rotation_weight[h] * (qr_i . kr_j) / sqrt(3)  -  distance_weight[h] * |qd_i - kd_j| / sqrt(3)` (a masked key: the fp32 minimum), the output
+the softmax over `j` applied to the 3-vectors `value_j`. fp32, no parameters; the projections, the rotation into the frames and the output
+projection stay with the caller.
+
+`forward(query_dist, key_dist, query_rot, key_rot, value, rotation_weight, distance_weight, valid)`: five `[B, L, V, 3]` tensors (last
+dimension contiguous, any other strides: slices of one rotated projection), the two weights `[V]` (`softplus` already applied) and the key
+mask `valid [B, L]`; returns `[B, L, V, 3]`.
+
+`pytorch`: the reference, heads in chunks of `head_chunk` so that the `[B, chunk, L, L]` fp32 scores never exist whole. `cuda`
+(`kernels/esm3_trunk`): one launch, the scores never materialised (online softmax, one warp per query); `L <= 1228`.
 
 ## IdentityAdaptiveLayerNorm
 
@@ -736,6 +843,57 @@ tensors [B, N] and `atom_to_token` [B, N] the token index of each atom; returns 
 and the token mean (one scatter-add) are the composition's own statements, as in `"pytorch"`. Each child states its own range and
 raises `BackendUnsupported` outside it; this class refuses a backend its atom transformer
 does not have.
+
+## InvariantPointAttention
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+InvariantPointAttention(d_single: int = 384, d_pair: int = 128, *, n_head: int = 12, d_hidden: int = 16, d_value: int | None = None, n_point_qk: int = 4, n_point_v: int = 8, d_out: int | None = None, variant: str = 'multimer', scalar_bias: bool = False, backend: str = 'pytorch')
+forward(single, pair, mask, rotations, translations)
+```
+
+AF2's invariant point attention (Jumper et al. 2021, Suppl. Alg. 22; AlphaFold-Multimer `folding_multimer.py`).
+
+`forward(single, pair, mask, rotations, translations)`:
+
+* `single` `[B, L, d_single]` -- the structure module's activations (AF2-Multimer: 384);
+* `pair` `[B, L, L, d_pair]` -- the trunk's pair representation, layer-normalised by the caller (128);
+* `mask` `[B, L]` bool, **True = a real token** (the engine's convention; AF2 passes the same thing as a float `[L, 1]`);
+* `rotations` `[B, L, 3, 3]` and `translations` `[B, L, 3]` -- each token's backbone frame, the rigid that takes a point from
+  the token's local frame to the global one (`x_global = R x_local + t`). AF2 keeps the translations in units of
+  `position_scale` nanometres inside the structure module and scales them only for the sidechain head, so these are the rigid's
+  own (unscaled) translations.
+
+Returns `[B, L, d_out]`, differentiable in `single`, `pair`, `rotations`, `translations` and every parameter. `mask` is
+data.
+
+The frames are **not** assumed orthonormal by the math: `rotations` is applied as a matrix and its inverse as the transpose, which
+is what AF2 does (`Rot3Array.inverse` is the transpose), so the gradient into `rotations` is the gradient of that expression.
+
+Parameters:
+
+```text
+d_single, d_pair : int
+    Widths of the single and pair inputs (384 / 128 in AF2-Multimer v3).
+n_head : int
+    Attention heads (12).
+d_hidden : int
+    Scalar query/key channels a head, AF2's ``num_scalar_qk`` (16).
+d_value : int, optional
+    Scalar value channels a head, AF2's ``num_scalar_v``; ``None`` = ``d_hidden`` (16).
+n_point_qk, n_point_v : int
+    Query/key and value points a head (4 and 8). Each point is 3 channels.
+d_out : int, optional
+    Output width, AF2's ``num_channel``; ``None`` = ``d_single`` (384).
+variant : str
+    ``"multimer"`` (the default, AlphaFold-Multimer v3) or ``"monomer"``: where AF2 puts the ``1 / sqrt(3)`` logit normalisation.
+scalar_bias : bool
+    A bias on the scalar query / key / value projections (AF2 has none; OpenFold-derived models such as Genie 3 do). The fused H100 path adds
+    them to the projection GEMM's output; the default (``False``) is the module as it was.
+backend : str
+    See :class:`BackendModule`.
+```
 
 ## LayerNorm
 
@@ -846,6 +1004,78 @@ autograd graph.
 
 Forward: Forward with forced + on-use weight normalization.
 
+## MSAColumnAttention
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+MSAColumnAttention(d_msa: int = 256, n_head: int = 8, d_hidden: int | None = None, *, p_drop: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
+forward(msa: torch.Tensor, mask: torch.Tensor | None = None)
+```
+
+AlphaFold 2's MSA per-column attention (Jumper et al. 2021, Suppl. Alg. 8): the Evoformer's gated self-attention DOWN each column
+of the MSA, with no pair bias:
+
+```text
+m = LN_q(msa^T)                                                # the [N_res, N_seq, c] frame AlphaFold 2 attends in
+logits[i, h, s, t] = q[i, s, h] . k[i, t, h] / sqrt(D) + 1e9 (mask[t, i] - 1)
+o[i, s, h] = sum_t softmax_t(logits) v[i, t, h]
+return msa + drop_col(W_o (sigmoid(W_g m + b_g) * o) + b_o)^T
+```
+
+The queries and the keys are the MSA rows, so the attention is M x M per residue: in a design run (2 rows) it is almost free, in a
+folding run with a real MSA it is the deepest contraction of the block.
+
+Widths: `msa_channel` 256 with `num_head` 8 (heads of 32); the extra-MSA stack does NOT run this module
+(`MSAColumnGlobalAttention`).
+
+Parameters as `MSARowAttentionWithPairBias` without `d_pair` (`dropout_rate` 0.0).
+
+Forward: `msa` `[B, M, L, d_msa]`, `mask` `[B, M, L]` (bool; `[B, L]` is broadcast over the rows). ALWAYS returns the residual output `msa + drop_col(update)`.
+
+## MSAColumnGlobalAttention
+
+Backends: `pytorch`. Version: 1.
+
+```python
+MSAColumnGlobalAttention(d_msa: int = 64, n_head: int = 8, d_hidden: int | None = None, *, gating: bool = True, p_drop: float = 0.0, master_weights: bool = False, backend: str = 'pytorch')
+forward(msa: torch.Tensor, mask: torch.Tensor | None = None)
+```
+
+AlphaFold 2's MSA per-column GLOBAL attention (Jumper et al. 2021, Suppl. Alg. 19): the extra-MSA stack's column attention, where
+one averaged query per residue attends over the column's rows with a SINGLE shared key / value head:
+
+```text
+x = LN_q(msa^T)                                                 # [B, L, M, c], AlphaFold 2's swapaxes(-2, -3)
+q_avg[i] = sum_s mask[s, i] x[i, s] / (sum_s mask[s, i] + 1e-10)        # utils.mask_mean, eps 1e-10
+q[i, h] = (q_avg[i] W_q)[h] / sqrt(D);  k[i, s] = x[i, s] W_k;  v[i, s] = x[i, s] W_v     # k, v have NO head axis
+w[i, h, s] = softmax_s(q[i, h] . k[i, s] + 1e9 (mask[s, i] - 1))
+a[i, h] = sum_s w[i, h, s] v[i, s]
+return msa + drop_col((W_o (sigmoid(W_g x + b_g) * a[:, None]) + b_o)^T)
+```
+
+`EvoformerIteration(is_extra_msa=True)` builds this in place of `MSAColumnAttention`, and AlphaFold-Multimer's extra-MSA
+stack is exactly `modules.EvoformerIteration(c.evoformer, gc, is_extra_msa=True)` (`modules_multimer.py`), so the answer to
+"does Multimer use it" is yes -- on `extra_msa_channel` 64 against the same `pair_channel` 128, with the Evoformer's own
+`msa_column_attention` config (`num_head` 8, `gating` True), i.e. 8 heads of 8 channels and a single 8-wide key / value.
+
+Parameters:
+
+```text
+d_msa : int
+    Dimension of the extra-MSA representation (``extra_msa_channel`` 64).
+n_head : int
+    Number of query heads (8).
+d_hidden : int, optional
+    Per-head hidden dimension; also the width of the single key / value head. Defaults to ``d_msa // n_head`` (8).
+gating : bool
+    AlphaFold 2's ``gating`` (True in every released config).
+p_drop : float
+    Column dropout of the update (training only; 0.0 in the released configs).
+```
+
+Forward: `msa` `[B, M, L, d_msa]`, `mask` `[B, M, L]` (bool; `[B, L]` is broadcast over the rows). ALWAYS returns the residual output `msa + drop_col(update)`.
+
 ## MSAPairWeightedAveraging
 
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
@@ -883,6 +1113,48 @@ p_drop : float
 ```
 
 Forward: `msa` `[B, M, L, d_msa]`, `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `msa + drop_msa(pwa(msa, pair))`.
+
+## MSARowAttentionWithPairBias
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+MSARowAttentionWithPairBias(d_msa: int = 256, d_pair: int = 128, n_head: int = 8, d_hidden: int | None = None, *, p_drop: float = 0.15, master_weights: bool = False, backend: str = 'pytorch')
+forward(msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None = None)
+```
+
+AlphaFold 2's MSA per-row attention biased by the pair representation (Jumper et al. 2021, Suppl. Alg. 7):
+
+```text
+m = LN_q(msa); z = LN_z(pair)                                  # 'query_norm' / 'feat_2d_norm' (scale + offset)
+b[h, i, j] = sum_c z[i, j, c] W_b[c, h]                        # 'feat_2d_weights', no bias
+logits[s, h, i, j] = q[s, i, h] . k[s, j, h] / sqrt(D) + b[h, i, j] + 1e9 (mask[s, j] - 1)
+o[s, i, h] = sum_j softmax_j(logits) v[s, j, h]
+return msa + drop_row(W_o (sigmoid(W_g m + b_g) * o) + b_o)
+```
+
+One pair bias serves every MSA row, so the cost of the bias is paid once per call however deep the MSA is.
+
+Widths (AlphaFold 2 / AlphaFold-Multimer v3 `config.py`): the Evoformer runs `msa_channel` 256, `pair_channel` 128,
+`num_head` 8 (heads of 256 / 8 = 32; `key_dim` / `value_dim` are absent from the config, so both default to the MSA width);
+the extra-MSA stack runs the SAME Evoformer config against `extra_msa_channel` 64 and the same pair width, so heads of 64 / 8 = 8.
+
+Parameters:
+
+```text
+d_msa : int
+    Dimension of the MSA representation (``msa_channel`` 256, ``extra_msa_channel`` 64).
+d_pair : int
+    Dimension of the pair representation (``pair_channel`` 128).
+n_head : int
+    Number of attention heads (8).
+d_hidden : int, optional
+    Per-head hidden dimension. Defaults to ``d_msa // n_head`` (AlphaFold 2's default ``key_dim`` / ``value_dim``).
+p_drop : float
+    Row dropout of the update (training only; AlphaFold 2's ``dropout_rate`` 0.15 with ``shared_dropout``).
+```
+
+Forward: `msa` `[B, M, L, d_msa]`, `pair` `[B, L, L, d_pair]`, `mask` `[B, M, L]` (bool; `[B, L]` is broadcast over the rows). ALWAYS returns the residual output `msa + drop_row(update)`.
 
 ## OuterProduct
 
@@ -1095,6 +1367,52 @@ PairformerConfig(d_pair: int = 128, d_hidden_tri_multi: int = 128, d_hidden_tri_
 
 Pairformer hyper-parameters (AF3 defaults).
 
+## BackboneFrameUpdate
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+BackboneFrameUpdate(d_single: int = 384, *, backend: str = 'pytorch')
+forward(s, w, bias, rots, trans)
+```
+
+Genie 3's structure-layer frame update in one warp-per-token kernel: the 6-column Linear of `s`, the unit quaternion `(1, b, c, d)/sqrt(1+b^2+c^2+d^2)` and the composition with the
+frames `(rots, trans)` -> `(rots', trans')`. Inference only.
+
+## PairGeometry
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+PairGeometry(lo: float = 0.0, hi: float = 32.0, n_bins: int = 65, *, backend: str = 'pytorch')
+forward(xl, frame_c, frame_l, frame_r, tmask)
+```
+
+Frenet frames of a noisy C-alpha trace, their quaternions (w >= 0), the pair quaternion `conj(q_j) q_i` and the distance bins -> `(rots, trans, bins, quat)`. Inference only.
+
+## ReducedPairAttention
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+ReducedPairAttention(n_head: int = 12, c_hidden: int = 16, c_pair: int = 128, *, backend: str = 'pytorch')
+forward(q, kv, z, w, bias, mask)
+```
+
+Genie 3's latent reduced IPA (queries/keys/values of the single stream, pair bias `z.w + bias`, softmax, value and pair read-out) in one kernel; `q`/`kv` may be slices of one merged
+projection. Output `[B, N, 1728]` = `[o (192) | o_pair (1536)]`. Inference only.
+
+## PairPrologueCast
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+PairPrologueCast(d: int = 128, *, backend: str = 'pytorch')
+forward(chain, left, right, want_cast: bool = True)
+```
+
+`pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`.
+
 ## ParallelResidual
 
 Backends: `pytorch`, `cuda`, `triton`. Version: 1.
@@ -1136,6 +1454,63 @@ backend : str
     kernel (any CUDA card). Both need bf16 ``x`` on CUDA and int32 / int64 ``idx``.
 ```
 
+## ProteinMPNN
+
+Backends: `pytorch`, `triton`, `cuda`. Version: 1.
+
+```python
+ProteinMPNN(config: ProteinMPNNConfig | None = None, *, backend: str = 'pytorch')
+forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tensor, residue_index: torch.Tensor, chain_index: torch.Tensor, decoding_order: torch.Tensor, patch_index: torch.Tensor, segment_lengths: torch.Tensor | None = None, *, fixed_decoding_order_length: int | torch.Tensor = 0, checkpoint_layers: bool = False, return_log_prob: bool = False)
+```
+
+ProteinMPNN preserving the frozen reference mathematics.
+
+No `"anthropic"` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
+fp32 under no_grad, neighbour scale 30: `config.neighbor_scale=30` here; its one Triton kernel is the sampler's multinomial
+draw), and cuEquivariance has no message-passing op.
+
+`"triton"`: the composition with every child that has a `"triton"` backend set to it. Features: the relative-position embedding
+(`RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
+(`EncoderLayer`): the fused node-message and edge-tail kernels (`config.fused_encoder`,
+the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
+with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: one fused message kernel family per
+layer and the message update fused with the transition (`kernels/mpnn_decoder_preact`, `kernels/mpnn_transition`); the decoding
+masks and the sequence embedding's backward are kernels too.
+`config.replay_in_backward` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
+`kernels/mpnn_transition`), the edge input projection with its mask (`kernels/mpnn_edge_input`) and the output projection with its
+log-softmax (`kernels/mpnn_output`) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,
+48 neighbours) and raises `BackendUnsupported` outside it.
+
+`"cuda"` (A100; RTX 5090 and B200 as sm_120a / sm_100a builds of the same sources): the same composition with the children's
+`"cuda"` backends, the sm_80 kernels of `kernels/mpnn_*/cuda/sm80` (`kernels/integrations/mpnn_msg_sm80.py`: the hidden-message
+reduction, the fused node message, the relative-position backward; `mpnn_edge_sm80.py`: the fused edge tail, the edge MLP, the edge
+LayerNorm backward, the packed-mask dropout). Other cards have no hand-written CUDA of these families (the H100 runs the Triton
+kernels), so the backend refuses there.
+
+Forward: Logits `[B, output_vocabulary, L]` (or log-probabilities `[B, L, output_vocabulary]` with `return_log_prob`).
+
+## QKNormRotary
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+QKNormRotary(n_heads: int = 24, d_head: int = 64, eps: float = 1e-05, *, backend: str = 'pytorch')
+forward(qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
+```
+
+The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention:
+
+```text
+q, k, _ = qkv.chunk(3, -1);  q = RotaryQK(LayerNorm_q(q));  k = RotaryQK(LayerNorm_k(k))
+```
+
+`forward(qkv, q_weight, k_weight, cos, sin)`: `qkv [B, L, 3 * n_heads * d_head]` (the output of the `Linear` before the attention; the value
+block is left to the caller), the two LayerNorm weights `[n_heads * d_head]` (the LayerNorms have no bias in ESM3; the modules that own the
+weights stay with the caller), `cos` / `sin` `[L, d_head]` fp32 (`rotary_tables`). Returns the query and the key `[B, L, n_heads, d_head]`.
+
+`pytorch`: the statements above (fp32 statistics, the LayerNorm result rounded to the activation dtype before the rotary). `cuda`
+(`kernels/esm3_trunk`, `esm3_fused.cu`): one launch for both, one warp per row; bf16 or fp32, fp32 weights, no autograd.
+
 ## RFD4AttentionBlock
 
 Backends: `pytorch`, `triton`, `cuda`. Version: 1.
@@ -1173,7 +1548,7 @@ forward(s, z, cond, mask)
 ## RFD4TrunkConfig
 
 ```python
-RFD4TrunkConfig(token_dim: int = 768, pair_dim: int = 384, tri_hidden: int = 256, heads: int = 12, cond_dim: int = 256, layers: int = 14, pair_every: int = 2, eps: float = 1e-05)
+RFD4TrunkConfig(token_dim: int = 768, pair_dim: int = 384, tri_hidden: int = 256, heads: int = 12, cond_dim: int = 256, layers: int = 14, pair_every: int = 2, eps: float = 1e-05, bidir_trimul: bool = False)
 ```
 
 The release recipe (`configs/releases/flow/2026_10_19_hero_pretrain.yaml`).
@@ -1196,13 +1571,33 @@ the general LayerNorm extension built without mean / bias for every other width)
 RMSNorm (`kernels/rmsnorm/triton/main.triton_rmsnorm`), forward and backward. Both: one normalised dimension, bf16 / fp16 / fp32
 activations, fp32 statistics, the result in the input dtype, the epsilon `effective_eps`.
 
+## RotaryQK
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+RotaryQK(n_heads: int = 24, d_head: int = 64, *, backend: str = 'pytorch')
+forward(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
+```
+
+Rotary embedding (half-split layout) of the query and the key of the ESM3 attention:
+
+```text
+out = x * cos + cat(-x[..., D/2:], x[..., :D/2]) * sin       # per head, fp32, rounded once to the input dtype
+```
+
+`forward(query, key, cos, sin)`: `query` / `key` `[B, L, n_heads * d_head]` (after the q / k LayerNorms, or a column block of the
+packed projection), `cos` / `sin` `[L, d_head]` fp32 (`rotary_tables`). Returns both as `[B, L, n_heads, d_head]`.
+
+`"cuda"`: one launch for both (`kernels/esm3_trunk`); bf16 activations, no autograd.
+
 ## SmoothLddtLoss
 
 Backends: `pytorch`, `cuda`, `triton`. Version: 2.
 
 ```python
 SmoothLddtLoss(*, backend: str = 'pytorch')
-forward(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor)
+forward(x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None)
 ```
 
 `mean_{augment a, batch b} (1 - smooth_lddt_ab)` of AlphaFold 3 Algorithm 27:
@@ -1213,13 +1608,16 @@ lddt_ab = sum_{pairs (i, j)} keep_ij * mean_t sigmoid(t - |d_pred_ij - d_gt_ij|)
 
 `keep` = both atoms resolved, `i != j` and `d_gt(i, j) < 30 A` for a nucleotide atom `i`, `15 A` otherwise. No parameters.
 
-`forward(x_pred, gt, is_nuc, mask)`:
+`forward(x_pred, gt, is_nuc, mask, weight=None)`:
 
 * `x_pred` `[A, B, N, 3]` -- predicted (denoised) atom coordinates of `A` augments of `B` structures; the loss is differentiable
   in it;
 * `gt` `[B, N, 3]` -- the ground-truth coordinates (one structure per batch entry, the same for every augment); data: it gets no
   gradient;
 * `is_nuc` / `mask` `[B, N]` bool -- nucleotide atoms (radius 30 A instead of 15 A) / resolved atoms.
+
+* `weight` (optional) `[A, B]` -- per-(augment, structure) weights: the loss is then `sum w (1 - lDDT) / max(sum w, 1)` (a masked-in sample set, e.g. the
+  noise levels above a threshold); data: it gets no gradient. Without it the plain mean.
 
 Returns the scalar loss in at least fp32 (fp32 for fp32 / bf16 `x_pred`, fp64 for fp64). Every backend computes in fp32.
 
@@ -1232,6 +1630,17 @@ backend : str
     back in its dtype). ``"triton"``: the portable Triton kernels (``kernels/smooth_lddt/triton``), any CUDA card, ``x_pred`` fp32 or
     bf16. Both pad ``N`` to a multiple of 128 themselves (padded atoms are unresolved).
 ```
+
+## StreamAddCast
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+StreamAddCast(d: int = 128, *, backend: str = 'pytorch')
+forward(chain, update, keep=None, want_cast: bool = True)
+```
+
+`stream_add_cast` as a module (no parameters): `forward(chain, update, keep=None, want_cast=True)` -> `(new, cast)`.
 
 ## SWA3DRoPEAttention
 
@@ -1278,6 +1687,32 @@ AdaLN + `bias=-2` output gate): ESMFold2 reverts the atom transformer to the ori
 pair bias only at the token level. `backend="anthropic"` sets every block's (their attention on ESMFold2's release band core).
 
 Forward: Forward pass over the flattened `N = A * B` atom sequence: `q` [N, S, d_atom], `c` [N, S, d_cond]. `c_base` [B, S, d_cond], the augment-invariant conditioning that `c` repeats, is accepted for the caller's contract and not needed.
+
+## SwiGLUGate
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+SwiGLUGate(hidden: int = 4096, *, backend: str = 'pytorch')
+forward(x: torch.Tensor)
+```
+
+The gate of the SwiGLU feed-forward: `forward(x [..., 2 * hidden])` -> `silu(x[..., :hidden]) * x[..., hidden:]` `[..., hidden]` (the
+projection `Linear(d, 2 * hidden)` before it and `Linear(hidden, d)` after it stay with the caller).
+
+`"cuda"`: one launch (`kernels/esm3_trunk`); bf16 or fp32, no autograd. The reference rounds the silu to the activation dtype before the
+product, and so does the kernel.
+
+## TemplatePairInput
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+TemplatePairInput(d: int = 128, *, n_bins: int = 65, n_global: int = 10, backend: str = 'pytorch')
+forward(zi, zj, base, mask, bins, quat, table, w4, front: int = 0, back: int = 0)
+```
+
+`template_pair_input` as a module (no parameters): `forward(zi, zj, base, mask, bins, quat, table, w4, front, back)` -> the padded pair input.
 
 ## TokenDiT
 
@@ -1456,7 +1891,7 @@ backend : str
 Backends: `pytorch`, `anthropic`, `cuda`, `triton`. Version: 2.
 
 ```python
-Transition(d_hidden: int = 128, n: int = 4, master_weights: bool = False, *, backend: str = 'pytorch')
+Transition(d_hidden: int = 128, n: int = 4, master_weights: bool = False, *, model: str | None = None, backend: str = 'pytorch')
 forward(x: torch.Tensor)
 ```
 
@@ -1496,13 +1931,65 @@ backend : str
 
 Forward: ALWAYS returns the residual output `y = x + transition(x)` (the residual is this module's own input `x`).
 
+## TransitionAF2
+
+Backends: `pytorch`, `cuda`, `triton`. Version: 1.
+
+```python
+TransitionAF2(d_hidden: int = 128, n: int = 4, master_weights: bool = False, *, backend: str = 'pytorch')
+forward(x: torch.Tensor, residual: bool = True)
+```
+
+AlphaFold 2 / AlphaFold-Multimer's transition (Jumper et al. 2021 Suppl. Alg. 9 / 15, `modules.Transition`) -- **not** a
+SwiGLU:
+
+```text
+h = LN(x)                                      # ln_in (input_layer_norm)
+y = x + (relu(W_1 h + b_1) W_2^T + b_2)        # expand (transition1, "relu" init), squeeze (transition2, zero init)
+```
+
+Read off the release: one expand projection with a bias and a plain ReLU, not the two bias-free projections and the SiLU gate of
+`Transition`; the `mask` argument of AlphaFold 2's `Transition.__call__` is expanded and then never used, so the module
+takes none either. `n` (`num_intermediate_factor`) is 4 in the evoformer and the extra-MSA stack (`d_hidden` 128 for the pair,
+256 for the MSA) and 2 in the template pair stack (`d_hidden` 64). The released biases are not small (mean |b_1| ~ 0.18-0.22,
+mean |b_2| ~ 0.15-0.20), so they are real parameters.
+
+`Transition(..., model="af2")` builds this class. The engine's own `Transition` kernels cannot serve it (they fuse a SwiGLU over
+bias-free projections and have no ReLU form and no bias slot), so this class has its own:
+
+`"cuda"` (H100): `kernels/transition/cuda/af2_sm90a.transition_af2_sm90a` -- `ln_fwd` (the generic Transition's LayerNorm row
+kernel) then two wgmma GEMMs with the bias and the ReLU, and the bias and the residual, in their epilogues; the backward reads the
+ReLU mask off the saved `h` (`gate_relu`, whose epilogue also sums `dpre`'s columns as per-CTA partials -- `db_1` without a
+pass of its own), takes `d_xn` through the second GEMM against `W_1` as stored and finishes in `ln_bwd` (residual included,
+per-CTA affine partials), with the two matrix gradients by cuBLAS and both bias gradients by fixed-order reductions. bf16
+activations, `d_hidden` a multiple of 64 up to 1024 and a hidden width a multiple of 64, any row count; bf16 or fp32-master
+parameters (cast inside, their gradients fp32).
+
+`"triton"`: `kernels/transition/triton/af2.transition_af2_triton` -- the same five steps as portable Triton kernels (the weight
+gradients cuBLAS), any width, bf16 / fp16 / fp32 (fp32 dots IEEE unless torch allows TF32).
+
+The reference `pytorch` statements are five eager kernels (LayerNorm, GEMM + bias, ReLU, GEMM + bias, residual).
+
+`forward(x, residual=False)` returns the **update** `transition(x)` instead of `x + transition(x)`, on every backend. An
+AlphaFold 2 trunk's pair activations are a residual stream: writing `x + update` back in bf16 resolves the update only to
+`ulp(|x|)`, so over the 48 evoformer blocks a small update is quantised against a large carrier and the design gradient
+`d(pLDDT)/d(sequence)` loses its direction (cosine against the JAX reference 0.998 -> 0.837, where JAX against itself at the
+other matmul precision is 0.988). A caller that keeps the stream in fp32 and adds the update there does not pay that; this flag
+is how it gets the update. The update is still rounded once, from the squeeze's own fp32 accumulator with the bias on it.
+`residual=True` (the default, and every requirements row) is bit-identical to the same call before the flag existed: it runs
+the same kernels, down to the same template instantiations.
+
+Parameters as `Transition`.
+
+Forward: `y = x + transition(x)`; with `residual=False` the update `transition(x)` alone (the residual is this module's own input `x`, so the caller adds it).
+
 ## TriangleAttention
 
 Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttention(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, use_self_attention: bool = True, use_qk_norm: bool = False, p_drop: float = 0.25, master_weights: bool = False, model: str | None = None, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Triangular gated self-attention (AF3 Algorithms 14 / 15) on the supplementary-information / OpenFold bias orientation:
@@ -1541,7 +2028,53 @@ backend : str
     See :class:`BackendModule`.
 ```
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
+
+## TriangleAttentionAF2
+
+Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 1.
+
+```python
+TriangleAttentionAF2(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
+```
+
+AlphaFold 2 / AlphaFold-Multimer's triangle attention (Jumper et al. 2021 Suppl. Alg. 13 / 14, `modules.TriangleAttention` +
+`modules.Attention`): `TriangleAttention`'s update with a bias on the gate and on the out-projection:
+
+```text
+x = LN(pair)            (ending node: LN(pair^T), its bias projected from the SAME transposed frame)
+o = softmax_k(q_ij . k_ik / sqrt(d) + b_jk) v_ik                            per head
+return pair + drop(W_o (sigmoid(W_g x + b_g) * o) + b_o)                    (ending node: transposed back)
+```
+
+Read off the release: `triangle_attention_{starting,ending}_node` is `orientation` `per_row` / `per_column`, which swaps the
+pair BEFORE the LayerNorm, so the ending node's `feat_2d_weights` bias comes from the transposed pair -- the engine's default
+orientation (`transposed_bias` `True`), not AlphaFold 3's. Query / key / value (`query_w` / `key_w` / `value_w`) and the
+bias projection (`feat_2d_weights`) are bias-free; the gate carries `attention/gating_b` `[n_head, d_head]` (initialised to 1,
+the engine's `gating` init) and the out-projection `attention/output_b` `[d_pair]` (initialised to 0). The released
+AlphaFold-Multimer v3 parameters have both biases everywhere and they are not small (mean |gating_b| ~ 0.4-0.6, mean |output_b| ~
+0.04-0.13), so they are real parameters, not a formality.
+
+Widths of the release (`model/embeddings_and_evoformer`): the evoformer and the extra-MSA stack run `pair_channel` 128 with 4 heads
+of 32 channels; the template pair stack runs 64 channels with 4 heads of 16. Both are inside the H100 kernels' range (heads of 16 / 32),
+forward and backward.
+
+`forward(pair, mask, residual=False)` returns the **update** `drop(update(pair))` instead of `pair + drop(update(pair))`, on every
+backend (a keyword of `forward`: no constructor argument, no module state). An AlphaFold 2 trunk's pair is a residual stream:
+writing `pair + update` back in bf16 resolves the update only to `ulp(|pair|)`, so over 48 blocks a small update is quantised
+against a large carrier (the design gradient d(pLDDT)/d(sequence) loses its direction); a caller that keeps the stream in fp32 and
+adds `update.float()` there does not pay that. The update is in the activation dtype and rounded ONCE, from the out-projection's
+fp32 accumulator with its bias on it -- to its own magnitude. `cuda`: the H100 kernels' own no-residual epilogues (the tail
+without the add; the out-projection without its C operand; the LayerNorm backward without the cotangent term), so the backward
+gives `dpair` of the update alone -- the residual's cotangent is the caller's to add, the parameter gradients are the same
+either way. A dead instance returns zeros. `residual=True` (the default, every requirements row) is bit-identical to the call
+before the flag existed: it reaches the same kernels, down to the same template instantiations. Backends without the form
+refuse it through `unsupported` -- none answers it with `pair + update`.
+
+Parameters as `TriangleAttention` (always self-attention, no q / k norm).
+
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionAF3
 
@@ -1549,7 +2082,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
 TriangleAttentionAF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 `TriangleAttention` on AlphaFold 3's released bias orientation: the ending node projects its pair bias from the pair as it is
@@ -1558,7 +2091,7 @@ and reads it in the transposed frame (the transpose of `TriangleAttention`'s bia
 
 Parameters as `TriangleAttention` (always self-attention, no q / k norm).
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionChai1
 
@@ -1566,7 +2099,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttentionChai1(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orientation, the softmax in fp32 (masked keys
@@ -1574,7 +2107,7 @@ Chai-1's trunk / template triangle attention: `TriangleAttentionAF3`'s bias orie
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionChai1Confidence
 
@@ -1582,7 +2115,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 2.
 
 ```python
 TriangleAttentionChai1Confidence(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 Chai-1's confidence-head triangle attention: as `TriangleAttentionChai1` with a second out-projection `to_out_t` whose update
@@ -1590,7 +2123,7 @@ lands transposed (starting: `W_o u + (W_t u)^T`; ending: `(W_o u)^T + W_t u`).
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleAttentionRF3
 
@@ -1598,7 +2131,7 @@ Backends: `pytorch`, `anthropic`, `cueq`, `cuda`, `triton`. Version: 3.
 
 ```python
 TriangleAttentionRF3(d_pair: int = 128, n_head: int = 4, *, d_hidden: int | None = None, starting: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
-forward(pair: torch.Tensor, mask: torch.Tensor | None = None)
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, residual: bool = True)
 ```
 
 RoseTTAFold3's triangle attention: `TriangleAttentionAF3`'s bias orientation, the gate and the out-projection with a bias,
@@ -1611,7 +2144,7 @@ return pair + drop(W_o (sigmoid(W_g x + b_g) * o) + b_o)
 
 Parameters as `TriangleAttentionAF3`.
 
-Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop(update(pair))`; the raw update without the residual is `_update`.
+Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). Returns the residual output `pair + drop(update(pair))`; with `residual=False` the update `drop(update(pair))` alone (the reference statements without the add: the control of the update-only backends).
 
 ## TriangleMultiplication
 
@@ -1654,6 +2187,71 @@ backend : str
 ```
 
 Forward: `pair` `[B, L, L, d_pair]`, `mask` `[B, L]` (bool). ALWAYS returns the residual output `pair + drop_row(trimul(pair))`. `dropout_p` overrides `p_drop` for this call (None: `p_drop`); the dropout acts in training only.
+
+## TriangleMultiplicationAF2
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+TriangleMultiplicationAF2(d_pair: int = 128, *, d_hidden: int | None = None, outgoing: bool = True, p_drop: float = 0.25, master_weights: bool = False, backend: str = 'pytorch')
+forward(pair: torch.Tensor, mask: torch.Tensor | None = None, dropout_p: float | None = None, residual: bool = True)
+```
+
+AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update (Jumper et al. 2021 Suppl. Alg. 11 / 12;
+`modules.TriangleMultiplication._fused_triangle_multiplication`, the form `fuse_projection_weights=True` selects, which is every
+AlphaFold-Multimer v3 block): `TriangleMultiplication`'s statements with a bias on every linear layer:
+
+```text
+x = LN_in(pair)                                                      # left_norm_input
+a = sigmoid(x W_ag + b_ag) o (x W_a + b_a),  b = ... (masked by m_i & m_j)   # gate / projection
+t = sum_k a_ik b_jk  (outgoing) | sum_k a_ki b_kj  (incoming)
+return pair + drop_row(sigmoid(x W_og + b_og) o (LN_out(t) W_o + b_o))       # gating_linear / output_projection
+```
+
+AlphaFold 2 applies the pair mask to the projection before the gate product (`proj_act = mask * projection(x)`, then
+`proj_act *= sigmoid(gate)`); the reference masks after the product, which is the same number.
+
+One numerical difference, not a parameter: the fused form's two LayerNorms are built by `modules._layer_norm`, which sets
+`use_fast_variance=True` (`E[x^2] - E[x]^2`), while every other AlphaFold 2 LayerNorm -- and the engine's -- takes the two-pass
+variance. Both are computed in fp32 on a bf16 input (AlphaFold 2 upcasts inside the LayerNorm, as the engine's fp32-pinned affine
+does), so the two differ only in the last fp32 bits of the statistics.
+
+**Released layout.** `projection/weights` and `gate/weights` are `[d_pair, 2 * d_hidden]` = `[left | right]` and their biases
+`[2 * d_hidden]`; the engine keeps the halves as separate parameters (`to_left` / `to_right`, `to_left_gate` /
+`to_right_gate`), as every other variant and as FoldJet's own Boltz-2 -> AlphaFold-2-naming converter already does. The caller
+splits; `load_af2_fused` does it (and the direction swap below) in one call.
+
+**Direction.** AlphaFold 2's incoming equation is `kjc,kic->ijc` = `sum_k left_kj right_ki`, i.e. the engine's
+`sum_k left_ki right_kj` with the two halves EXCHANGED. `load_af2_fused` swaps them for `outgoing=False`.
+
+**Backends.** `"cuda"`: the H100 K1 / K3 and B1 / B7 carry the four vectors themselves, in their `BIAS` instantiations -- the
+packaged K1 / K3 `_c1` kernels for inference (`kernels/trimul_inproj/cuda/h100_sources/inference/tmn_kernels.cuh`:
+`K1Params.bias_g` / `bias_p` per plane channel, `K3Params.bias_og` / `bias_o` per output channel, added to the fp32 wgmma
+accumulators before `sigmoid(g) p m`), and for training the native K1, the save-K3, the fused B1 and the streamed B7, which also
+reduce the four column sums the bias gradients are. A separate instantiation per kernel, so the bias-free TriMul is unchanged, byte
+for byte. Two widths, bf16, sm_90a (`kernels/integrations/trimul_h100.af2_route`): d_pair = d_hidden = 128, the evoformer's and
+the extra-MSA stack's, trained by `h100_single`; and 64, the TEMPLATE PAIR STACK's, trained by the other single-direction D64
+family `h100_uni_d64_b200gate` (the packaged K1, `save_k3_d64`, and B1 / B2 / finish, each with a `_c1` member of its own --
+B1 folds the two output constants into the per-output-channel constants it already stages, and B2 reduces the front's four with
+one `m64n8k16` per weight block).
+No fold reaches the vectors: they sit inside `sigmoid(...)` and inside the gated product, and the only exact weight-space fold uses
+`sum_c zhat_c = 0` (`W' = W + b v^T`, `v_c = 1 / (gamma_c sum_c beta_c / gamma_c)`), whose rank-one term is ~10x the weight it
+corrects, so in bf16 it cancels away ~7 bits. The Triton pipeline, cuEquivariance's `triangle_multiplicative_update` and the shared
+core's TriMul provider take bias-free weights, so they do not serve this class.
+
+`forward(pair, mask, dropout_p, residual=False)` returns the **update** `drop_row(trimul(pair))` instead of
+`pair + drop_row(trimul(pair))`, on both backends. An AlphaFold 2 trunk's pair activations are a residual stream: writing
+`pair + update` back in bf16 resolves the update only to `ulp(|pair|)`, so over the 48 evoformer blocks a small update is
+quantised against a large carrier and the design gradient `d(pLDDT)/d(sequence)` loses its direction (cosine against the JAX
+reference 0.998 -> 0.837, where JAX against itself at the other matmul precision is 0.988). A caller that keeps the stream in
+fp32 and adds the update there does not pay that; this flag is how it gets the update. The update is still rounded once, from
+K3's own fp32 accumulator with the output bias on it, and the backward's `dx` is the update's own gradient -- the identity
+term belongs to the caller's add, so B7 (D128) / B2 (D64) drop it. `residual=True` (the default, and every requirements row)
+is bit-identical to the same call before the flag existed: it runs the same kernels, down to the same template instantiations.
+
+Parameters as `TriangleMultiplication`.
+
+Forward: `pair + drop_row(trimul(pair))`; with `residual=False` the update `drop_row(trimul(pair))` alone (the residual is this module's own input `pair`, so the caller adds it).
 
 ## TriangleMultiplicationRF3
 
@@ -1702,38 +2300,3 @@ hidden = silu(W_a h) * (W_b h) * (W_u h)
 ```
 
 Forward: ALWAYS returns the residual output `x + delta(x, cond)` (the residual is this module's own input). A caller that composes the update some other way (a magnitude-preserving sum, a released checkpoint's own residual) takes `delta`.
-
-## ProteinMPNN
-
-Backends: `pytorch`, `triton`, `cuda`. Version: 1.
-
-```python
-ProteinMPNN(config: ProteinMPNNConfig | None = None, *, backend: str = 'pytorch')
-forward(backbone: torch.Tensor, sequence: torch.Tensor, residue_mask: torch.Tensor, residue_index: torch.Tensor, chain_index: torch.Tensor, decoding_order: torch.Tensor, patch_index: torch.Tensor, segment_lengths: torch.Tensor | None = None, *, fixed_decoding_order_length: int | torch.Tensor = 0, checkpoint_layers: bool = False, return_log_prob: bool = False)
-```
-
-ProteinMPNN preserving the frozen reference mathematics.
-
-No `"anthropic"` backend: the release's proteinmpnn/ kit binds no kernel for the model's math (it drives the stock dauparas package in
-fp32 under no_grad, neighbour scale 30: `config.neighbor_scale=30` here; its one Triton kernel is the sampler's multinomial
-draw), and cuEquivariance has no message-passing op.
-
-`"triton"`: the composition with every child that has a `"triton"` backend set to it. Features: the relative-position embedding
-(`RelativePositionEmbedding`, its bucket-reduction backward). Encoder layers
-(`EncoderLayer`): the fused node-message and edge-tail kernels (`config.fused_encoder`,
-the default), or the unfused children -- the node message on the message-reduction kernels, the edge message on the edge-MLP kernels
-with the packed-mask edge dropout and the memory edge LayerNorm. Decoder layers: one fused message kernel family per
-layer and the message update fused with the transition (`kernels/mpnn_decoder_preact`, `kernels/mpnn_transition`); the decoding
-masks and the sequence embedding's backward are kernels too.
-`config.replay_in_backward` picks the recompute kernels over the saved-activation ones in training. The residual transitions (with the residue mask: one fused kernel each,
-`kernels/mpnn_transition`), the edge input projection with its mask (`kernels/mpnn_edge_input`) and the output projection with its
-log-softmax (`kernels/mpnn_output`) run Triton kernels; the packed projections and the other norms are the PyTorch statements. Each child states its range (bf16, widths 128,
-48 neighbours) and raises `BackendUnsupported` outside it.
-
-`"cuda"` (A100; RTX 5090 and B200 as sm_120a / sm_100a builds of the same sources): the same composition with the children's
-`"cuda"` backends, the sm_80 kernels of `kernels/mpnn_*/cuda/sm80` (`kernels/integrations/mpnn_msg_sm80.py`: the hidden-message
-reduction, the fused node message, the relative-position backward; `mpnn_edge_sm80.py`: the fused edge tail, the edge MLP, the edge
-LayerNorm backward, the packed-mask dropout). Other cards have no hand-written CUDA of these families (the H100 runs the Triton
-kernels), so the backend refuses there.
-
-Forward: Logits `[B, output_vocabulary, L]` (or log-probabilities `[B, L, output_vocabulary]` with `return_log_prob`).

@@ -6,6 +6,7 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -16,6 +17,17 @@ from foldjet_engine.modules.primitives import BackendModule, Dropout, MasterWeig
 from foldjet_engine.modules.residual import fused_parallel_residual
 from foldjet_engine.modules.transition import Transition
 from foldjet_engine.modules.triangle import BidirectionalTriangleMultiplication, TriangleAttention, TriangleMultiplication
+
+
+@contextlib.contextmanager
+def _tf32_matmul():
+    """TF32 for the fp32 GEMMs of the call, restored after (as ``kernels._tf32.tf32_matmul``, which imports Triton)."""
+    old = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old
 
 
 def _per_sample_call(pair: torch.Tensor) -> bool:
@@ -73,7 +85,7 @@ class PairformerBlock(BackendModule, MasterWeights):
         "anthropic": 2,
         "anthropic:a100_sm80": 3,
         "cuda:a100_sm80": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef) (AttentionPairBias, Transition)
-        "cuda:h100_sm90": 11,
+        "cuda:h100_sm90": 12,  # 12 (merged): main 11 and design 11 are different work, so the merge of the two is a version of its own; 11: the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); 10: a fp32 single track beside a bf16 pair (the single attention reads the pair in the single's dtype)
         "cuda:5090_sm120": 7,
         "cuda:b200_sm100": 2,
     }
@@ -221,6 +233,8 @@ class PairformerBlock(BackendModule, MasterWeights):
             return pair
         # A parallel block's single reads the pair ENTERING it; a sequential one the pair its own track just produced.
         logits_pair = pair_in if self.config.parallel else pair
+        if single.dtype != logits_pair.dtype:  # a wider single track (fp32) beside a bf16 pair: the single attention reads the pair in the single's dtype
+            logits_pair = logits_pair.to(single.dtype)
         if self.config.parallel:
             single = self._parallel_sum(
                 cast(torch.Tensor, single),
@@ -271,7 +285,8 @@ class PairformerBlock(BackendModule, MasterWeights):
 
     def _refusal(self, pair, mask=None, single=None, extra_pair_bias=None) -> str | None:
         """The call's refusal on the selected backend (None: every sub-module takes it)."""
-        calls = {"single_attention": (single, pair, mask, extra_pair_bias), "single_transition": (single,), "transition_pair": (pair,)}
+        sp = pair if single is None or single.dtype == pair.dtype else pair.to(single.dtype)  # the single attention reads the pair in the single's dtype
+        calls = {"single_attention": (single, sp, mask, extra_pair_bias), "single_transition": (single,), "transition_pair": (pair,)}
         for name, child in self._backend_children():
             if self.backend not in child.backends:
                 return f"{name} ({type(child).__name__}) has no {self.backend!r} backend (available: {', '.join(child.backends)})"
@@ -287,6 +302,31 @@ class PairformerBlock(BackendModule, MasterWeights):
         if self.config.d_single:
             inputs["single"] = random_input((samples, length, self.config.d_single), dtype=dtype, device=device, generator=generator)
         return inputs
+
+    def stack_pad_length(self, pair: torch.Tensor) -> int | None:
+        """The token extent a STACK of these blocks on the one-direction D64 pair (the template stack) should run at: every update of the block pads the
+        same pair to the same length (the TriMul's training granule and the triangle attention's multiple of 128 agree), each with its own pad copy,
+        cut copy and mask; a caller that pads the pair ONCE (zero pair, False mask) and cuts after the last block runs the same kernels at the same
+        shapes (the route is then the unpadded one at that length), bit-identical in the real region. ``None``: no such agreement (or not the H100
+        CUDA route): call the blocks as they are."""
+        if self.tri_multi_outgoing is None or self.tri_atten_starting is None or self.config.d_single or any(
+            m.backend != "cuda" for m in (self.tri_multi_outgoing, self.tri_multi_incoming, self.tri_atten_starting, self.tri_atten_ending, self.transition_pair)
+        ):
+            return None
+        if pair.ndim != 4 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 64 or not pair.is_cuda or pair.dtype != torch.bfloat16:
+            return None
+        from foldjet_engine.kernels.integrations import trimul_h100
+
+        lp = trimul_h100.training_pad_serves(self.tri_multi_outgoing, pair, bidirectional=False)
+        if lp is None or lp != trimul_h100.training_pad_serves(self.tri_multi_incoming, pair, bidirectional=False) or lp != -(-pair.shape[1] // 128) * 128:
+            return None
+        return lp
+
+    def pair_track(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """The pair track alone (triangle multiplications, triangle attentions, pair transition), whatever ``config.d_single`` is: the
+        pair this block's :meth:`forward` returns, without the single attention and single transition. The pair track never reads
+        the single track, so a caller that needs only the pair (a distogram readout) skips that work and gets the same pair."""
+        return self._parallel_pair(pair, mask) if self.config.parallel else self._sequential_pair(pair, mask)
 
     def _sequential_pair(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         # every update owns its residual + dropout: the block just calls ``module(pair, mask)``
@@ -307,6 +347,9 @@ class PairformerBlock(BackendModule, MasterWeights):
                 return fused
             pair = self.tri_atten_starting(pair, mask)
             pair = self.tri_atten_ending(pair, mask)
+        if pair.dtype == torch.float32 and self.backend == "cuda":  # the fp32 residual stream: the pair Transition is the fp16-operand fp32-in / fp32-out kernel (the TF32 recipe, whatever the caller's allow_tf32: an IEEE fp32 chain runs it 8x slower and no better than the bf16-class pair updates)
+            with _tf32_matmul():
+                return self.transition_pair(pair)
         return self.transition_pair(pair)
 
     def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None, incoming=None) -> torch.Tensor | None:

@@ -53,6 +53,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **10** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
   other row bitwise unchanged
+- **11** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad) is a residual stream: the update-only kernels run on a bf16 copy and the update is added in fp32 (BoltzGen's fp32 trunk pair); a bf16 pair is unchanged
 
 ### `cuda:5090_sm120`
 
@@ -142,6 +143,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 - **13** (2026-12-07): the 32- and 16-channel-head cores (triattn_sm90.cu, triattn_h16_sm90.cu incl. the FP8-PV build) write 0 for a
   fully masked row (row sum 0: only a batch-padding element) instead of NaN (the PyTorch reference averages all keys there); every
+- **14** (2026-12-23, k1triattn): training at a length that is a multiple of 64 and not of 128 on the fused d_pair = d_hidden = 128, 4-head path (design bucket 64: L 192 / 320 / 448 / 576): the masked-tail kernels of kernels/triangle_attention/cuda/h100_up64.py run the pair as it is (no padded copy of the pair / dy, no cut of the output / dx); module step 1.49-1.71x (L 192 / 320 / 448), accuracy vs float64 as the padded route; lengths at multiples of 128 unchanged (bits)
   other row bitwise unchanged
 
 - **14** (2026-12-15): odd 64-multiple lengths (L % 128 == 64, L <= 960) run the fp16 inference core with native 64-granular tiles
@@ -183,6 +185,23 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   2.0 -> 1.2 ms; same bits as before at the other lengths where a candidate passed)
 - **77** (2026-11-22, b200-nan-fix): the base entry 75 (ex2_poly2 upper clamp)
 - **15** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
+
+## TriangleAttentionAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class. AlphaFold 2 / AlphaFold-Multimer's triangle attention: :class:`TriangleAttention`'s
+  update (the ending node's bias from the transposed pair, which is what ``orientation: per_column`` gives -- the swap happens before
+  the LayerNorm) with ``attention/gating_b`` on the gate and ``attention/output_b`` on the out-projection. Both are carried by the H100
+  kernels already (they are RoseTTAFold3's biases), inference and training, on the width-generic sm90 path. Widths of the release:
+  evoformer and extra-MSA stack d_pair 128 x 4 heads of 32, template pair stack 64 x 4 heads of 16.
+
+### `cuda:h100_sm90`
+
+- **12** (2026-12-22, af2-nowg): the width-generic backward skips every parameter gradient (the weight GEMMs `dWo` / `dW`, the gate and
+  out-projection bias column sums, the LayerNorm partial sums and the unpad / cast copies) when no parameter of the call requires grad -- a
+  design run descends the pair only. The pair gradient is bit-identical. L 256, fwd+bwd, CUDA graph: 731 -> 491 us (starting node), 743 -> 499 us
+  (ending node). A call with a parameter requiring grad is unchanged.
 
 ## TriangleAttentionAF3
 
@@ -226,6 +245,7 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
   1.091 ms; gradients within bf16 rounding
 - **7** (2026-12-16): inference at the odd multiples of 64 (L % 128 == 64, L^2 <= 2048^2) runs whole on a 64-query-tile core (sm80/odd64_sm120.cu) with "nn" front / output GEMMs instead of the padded row blocks, and is served for d_pair 64 and the variant path; multiples of 128 unchanged (bitwise)
 - **16** (2026-12-16): no change in this tree (the training kernels for odd multiples of 64 this number was issued for were reverted before release: training takes 128-token buckets)
+- **15** (2026-12-23, k1triattn): as TriangleAttention 14 (the fused d_pair-128 training route at lengths off the 128 granule)
 
 ## _TriangleAttentionFp32Softmax
 
@@ -364,9 +384,12 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **8** (2026-11-15): the any-L inference K3 (D64 / D128) built with the k3.cu pipeline macros K3_XSPF / K3_XEARLY / K3_DESC / K3_EPI2
   (bitwise unchanged)
 - **10** (2026-12-15, len64 row-pad): one-direction D128 inference takes the any-L (row-pad) form at L64 / 256 / 384 / 512 / 640 for one sample (0.94-0.97x the token-flat route; L128 stays token-flat, 1.06x there) and for B samples (L % 16 == 0) at every L from 64 (0.80-0.99x); outputs differ at bf16 level from version 9 (fp64 rms 2 % lower, max equal or lower)
-- **11** (2026-12-28, d2): incoming inference at L 320, 1152, 1216, 1408 and 1472: K1 reads the pair transposed, so the contraction runs in the outgoing form
+- **9** (2026-12-15, eng-bgpair): an fp32 pair on the H100 (inference, no grad, D64 / D128, hidden = width): K1 + K3's update-only member (`trimul_h100.update_only_inference`) on a bf16 copy of the pair, the update added in fp32 (the residual is not rounded to ulp(|pair|)); a bf16 pair is unchanged
+- **10** (2026-12-23, r5trimul, training): the row-padded D256 one-direction training form (`trimul_h100.update_rowpadded`, any L off the 128 granule) reads and writes the UNPADDED pair: masked-tail K1 / K3 (3-D TMA maps over the real extents) and gate / LN_in backward rows (`h100_b200style_unpad`), no pad / cut copies; outputs, input and parameter gradients bit-identical to version 9; ef2inv captured step 1.118x
+- **11** (2026-12-23, k2trimul, training): the one-direction D128 / D64 native training kernels run a length that is a multiple of 64 at its own area (`trimul_h100.training_granule`: `h100_single.Plan` took `n % 128`, the kernels are exact at `n % 64 == 0`; design buckets of 64 tokens no longer pad to the 128 grid, off-grid lengths pad to the 64 grid): outputs and dx bit-identical to the 128-grid padding, parameter gradients equal up to fp32 accumulation order (rms / max vs float64 within 1.1x of the padded run); module fwd+bwd 1.63-1.84x at L192-576, Mosaic captured step (design bucket 64) 212.3 -> 180.5 ms (1.176x)
+- **12** (2026-12-28, d2): incoming inference at L 320, 1152, 1216, 1408 and 1472: K1 reads the pair transposed, so the contraction runs in the outgoing form
   (outputs bitwise unchanged; L 1216 / 1408 about 4 % faster, the other three about 1 %).
-- **11** (2026-12-28, b4): D128 training: the LayerNorm passes of the single-direction output / B1 kernels (single_output.cu: tri tile read and written through conflict-free 32-bit token-pair accesses, `B1_LNCF`) -- the per-token fp32 sums in another order, so the bits differ from 10 within the fp32 summation noise (fp64 error unchanged); single_b1 -11.7 % (L512), single_output -10 %, PairformerBlock L512 train graph -1.1 %
+- **12** (2026-12-28, b4): D128 training: the LayerNorm passes of the single-direction output / B1 kernels (single_output.cu: tri tile read and written through conflict-free 32-bit token-pair accesses, `B1_LNCF`) -- the per-token fp32 sums in another order, so the bits differ from 10 within the fp32 summation noise (fp64 error unchanged); single_b1 -11.7 % (L512), single_output -10 %, PairformerBlock L512 train graph -1.1 %
 
 ### `cuda:5090_sm120`
 
@@ -430,6 +453,46 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **77** (2026-11-19, n1-trimul, training): b7g source EW warps split by tile parity at L256 / L512 (bitwise the same results), k3g LN_in statistics in one pivot-shifted pass (training and inference; sustained step -0.25..-0.5 % at the power cap); D128 one-direction backward on the unified b1w up to L256 (B1W_MAX_L 128 -> 256; L256 step -4.3 %), same kernel, bits of the L256 step differ in the order of the per-CTA sums
 - **78** (2026-11-18, n2-trimul, inference): k3w epilogue without the constant dropout-scale multiply when there is no dropout (the same bits; k3w body D256 L128 -8 %); k3w (D256 one direction): the next item's per-channel vectors and mu_i / rs_i prefetched, the output store issued by the residual-loader warp, two residual / output tiles (L128 -0.4 us, L256 -3 %, L384-L1024 -4..-6 %), ctr at L128 with 384 or more items (D384 / D512 / bidirectional D256) as two CTAs an SM (single-stage ring: D512 L128 -2 %), results bitwise the same as 77
 
+## TriangleMultiplicationAF2
+
+### `version`
+
+- **1** (2026-12-14, af2-pair-ops): new class. AlphaFold 2 / AlphaFold-Multimer's triangle multiplicative update in its fused form
+  (``fuse_projection_weights=True``, which every Multimer v3 block selects): the bias-free statements of
+  :class:`TriangleMultiplication` with ``projection/bias``, ``gate/bias``, ``output_projection/bias`` and ``gating_linear/bias``.
+  ``pytorch`` only: no engine TriMul kernel of any card carries a per-channel constant on the four projections, and no exact fold into
+  the weights or into LN_in's affine survives bf16 (see the class docstring). ``load_af2_fused`` takes the released
+  ``[d_pair, 2 * d_hidden]`` matrices and exchanges the halves for the incoming direction (AlphaFold 2's ``kjc,kic->ijc``).
+
+### `cuda:h100_sm90`
+
+- **1** (2026-12-14, trimul-bias): first cuda backend. The H100 K1 / K3 and B1 / B7 carry the four vectors in their ``BIAS``
+  instantiations (name field ``_c1``): ``K1Params.bias_g`` / ``bias_p`` per plane channel and ``K3Params.bias_og`` / ``bias_o`` per
+  output channel are added to the fp32 wgmma accumulators before ``sigmoid(g) p m``, and the backward's two extra column sums (B1's
+  over the output preactivation gradients, B7's over the front's) ARE the bias gradients. A separate instantiation per kernel, so
+  every bias-free TriMul is unchanged byte for byte. d_pair = d_hidden = 128 (AlphaFold-Multimer's own width), bf16, inference and
+  training; the biased inference always takes the packaged K1 / K3, since neither the port's row-padded form nor its folded K3 has a
+  slot for a constant.
+- **2** (2026-12-14, trimul-bias-d64): d_pair = d_hidden = **64** as well -- AlphaFold 2's TEMPLATE PAIR STACK. Inference is the same
+  packaged K1 / K3 family, instantiated at (64, 64) for the tiles that width's table selects. Training is a DIFFERENT family
+  (``h100_uni_d64_b200gate``: packaged K1, ``save_k3_d64``, B1 / B2 / finish) and has its own ``_c1`` members: B1 folds the two
+  output constants into ``pb`` / ``gb``, the per-output-channel constants it already stages, so its tile loop is untouched and its
+  existing ``dpsum`` / ``dglsum`` column sums ARE the two output bias gradients; B2 stages the front's four permuted and gate-halved
+  with W1 and reduces their column sums with one extra ``m64n8k16`` per weight block against a resident ones tile, past
+  ``b2::SMEM``. B = 1 (the preparation builds the fp32 pair mask from one sample). No bias-free kernel of either width changes.
+- **3** (2026-12-14, trimul-update-only): ``forward(..., residual=False)`` returns the block's UPDATE instead of
+  ``pair + update``, on both backends. The pair is a residual stream and ``bf16(pair + update)`` resolves the update only to
+  ``ulp(|pair|)``; over 48 evoformer blocks that costs the design gradient its direction (cosine 0.998 -> 0.837 against JAX, control
+  0.988). The update leaves K3's own fp32 accumulator with the output bias on it, rounded once to its own magnitude. Update-only
+  members of the same cubins: ``tmn_k3_..._c1_u`` (inference, both widths, the existing ``UPD`` parameter), ``save_k3_c1u`` (both
+  training forwards -- ``NORESID``, not ``UPD``: the save-K3's bulk-store training epilogue asserts ``!UPD``, so only the residual
+  READ is dropped and the staged ``zr`` stays zero) and, for ``dx`` without the identity term, ``b7_joint_c1u`` (D128) /
+  ``uni64_b2w_*_c1u`` (D64). Every parameter gradient is ``torch.equal`` either way; ``residual=True`` runs the same members it ran
+  at 2, proved by a SASS diff of every touched compilation unit against HEAD (``af2engine/scripts/r10_sass.py``), so no existing
+  cell moves. The update-only K3 lookup refuses loudly rather than falling back to the residual form
+  (``k3(..., require_update=True)``).
+- **4** (2026-12-23, k2trimul, training): as TriangleMultiplication 11 (the biased D128 / D64 training route at multiples of 64; `af2_training_pad_serves` pads to the 64 grid)
+
 ## TriangleMultiplicationRF3
 
 ### Unattributed notes
@@ -461,8 +524,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **3** (2026-11-13): fp32-master weight casts once per parameter version
 - **4** (2026-11-15): as TriangleMultiplication 8 (K3 pipeline macros, bitwise unchanged)
 - **5** (2026-12-15): as TriangleMultiplication 10 (D128 row-pad route table)
-- **6** (2026-12-28, d2): as TriangleMultiplication 11 (incoming inference in the outgoing form).
-- **6** (2026-12-28, b4): as TriangleMultiplication 11 (D128 training LayerNorm passes of single_output.cu)
+- **5** (2026-12-23, k2trimul, training): as TriangleMultiplication 11 (the one-direction D128 / D64 training route at multiples of 64)
+- **6** (2026-12-28, d2): as TriangleMultiplication 12 (incoming inference in the outgoing form).
+- **6** (2026-12-28, b4): as TriangleMultiplication 12 (D128 training LayerNorm passes of single_output.cu)
 
 ### `cuda:5090_sm120`
 
@@ -542,6 +606,9 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **4** (2026-11-13): deterministic training backward at D256-512 (W_o column sums and the wide LayerNorm dgamma / dbeta by per-block
   partials reduced in block order, no atomics)
 - **6** (2026-11-16): D128 inference L >= 160 through the port K3 (h100_inference.PORT_K3; not bit-identical, within the standard)
+- **7** (2026-12-13): D384 bidirectional training (h100_b200style.BIDIR_TUNED, pair 384 / h 768) on the hidden != pair kernels: no unit
+  dropout scale, unified-ring K1, dplane-pipelined backward K1, row backward; with `skip_masked_rows` (RFD4-Proteina-psk) masked-row skipping
+  and the pipelined K3. B4 N256 fwd + bwd kernels 8.64 -> 7.42 ms (24 % masked rows), 7.77 ms without skipping; fp64 errors unchanged
 
 ### `cuda:5090_sm120`
 
@@ -599,3 +666,40 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **75** (2026-11-18, S90 trimul-train part 5, training): one-direction b7g source groups by length (L384 21, L512 20, L768+ 22; L512 train step -2 %; the dW1 group partials regroup, bits of dW1 differ from 73 (deterministic, accuracy class unchanged))
 - **77** (2026-11-19, n1-trimul): see TriangleMultiplication (ctr cells at L256)
 - **78** (2026-11-18, n2-trimul, inference): see TriangleMultiplication
+
+- (2026-12-23, o5frozen): `TriangleMultiplication` H100 single-direction D128 backward without weight-side results when no parameter requires grad
+  (`kernels/trimul_inproj/cuda/h100_single.backward_frozen`, `*_nowg` B1 / B7 members); dx bit-equal, no judged case takes it: no `version` /
+  `backend_versions` change.
+
+- (2026-12-23, o7triattn): `TriangleAttention` H100 up64 backward (6-row query groups with double-buffered Q/dO, fresh dbias slabs summed by one kernel,
+  backward reuses the forward's bf16 weight packs); input gradients bit-equal, parameter gradients differ in fp32 summation order only: no `version` /
+  `backend_versions` change (optional: bump `cuda:h100_sm90` if the judged odd64 train tokens should be re-measured).
+
+- (2026-12-23, o8cycle): `TriangleAttention` H100 training backward at multiples of 128 (fresh dbias slabs, one slab-sum kernel, shared weight packs, L2 eviction hints on the query side while the
+  slabs fit L2); input gradients bit-equal, parameter gradients differ in fp32 summation order only: no `version` / `backend_versions` change (optional: bump `cuda:h100_sm90`).
+
+- (2026-12-24, s1rfd, default OFF, experimental): `TriangleMultiplication` H100 any-L (ROWPAD) inference at D384 / hidden 256 with a 16- or 32-token ragged tail
+  chunk (L % 64 in {16, 32}, L % 16 == 0, one sample; RFD4 tight extents 208 / 272 / 336): tail-packed work items. The ragged last chunk of every pair row
+  used to cost a whole 64-token tile (K1 two-row tiles, K3 warpgroup items); now 4 (or 2) rows x the tail tokens share one tile
+  (`kernels/trimul_inproj/cuda/h100_b200style_tailpack.py`; K1 `h100_b200style_direct.front(tail=True)`, K3 `h100_b200style_static.output_kernel(tail=True)`).
+  Switches (registered, off): `FJE_TRIMUL_TAILPACK` (1 = K3 packed items, 2 = + wave-balanced K3 schedule) and `FJE_TRIMUL_TAILPACK_K1`. Planes and y are bit-identical to
+  the unpacked route (same products, same order); new kernels `mw_b200style_k1_direct[_bal]_tp`, `mw_b200style_k3_static[_bal]_tp`. The plain (384, 256) row-padded K1 / K3 that the RFD4 route also loads (`mw_b200style_k1_direct[_bal]`, K3 `mma_n`) were JIT-only before: now planned too. Real RFD4 trunk (14 layers,
+  graph, alternating A/B, 9 warm reps): 1.048 / 1.047 / 1.035 at 208 / 272 / 336 (K1 + K3 packed, balanced K3), below the 1.05 keep line: not default, no
+  `version` / `backend_versions` change, no judged case affected.
+
+- (2026-12-24, x2tp): the tail-packed ROWPAD K1 / K3 (above) is now the DEFAULT of the RFD4 route only: the RFD4 adapter's module flag `skip_masked_rows`
+  makes `h100_b200style.trimul` (inference, no grad; one direction, pair 384, hidden 256 only) set the direction bit `TAIL`; `_run_rowpad` / `rowpad_k3` then default `FJE_TRIMUL_TAILPACK` to 2 and
+  `FJE_TRIMUL_TAILPACK_K1` to 1 (`TAIL_DEFAULT`). The switches still win when set (`0` = opt out). Every other caller (no flag, `h100_inference.rowpad_k3`) keeps default
+  off. Bit-identical (y maxdiff 0), graph-replay safe, no `version` / `backend_versions` bump (the judged TriMul / Pairformer cases never set the flag: route unchanged).
+  The four tail kernels are in the prebuild plan (`_rfd4_h100`): `mw_b200style_k1_direct[_bal]_tp`, `mw_b200style_k3_static[_bal]_tp`. Tests: `tests/gpu/test_trimul_tailpack.py`.
+- (2026-12-24, v1rfd, default OFF, experimental, measured: no keep): `TriangleMultiplication` H100 any-L (ROWPAD) inference at D384 / hidden 256, one sample --
+  two additive variants of the K3 / K1 on the RFD4 tight extents 208 / 272 / 336.
+  `FJE_TRIMUL_ANYL_K3` = the software-pipelined k3pipe (previous item's epilogue under the next item's gate MMAs) on the ROWPAD work items
+  (`kernels/trimul_inproj/cuda/h100_b200style_k3pipe_rowpad.py`, a text patch of `k3pipe.cu`; plain, with `FJE_TRIMUL_TAILPACK=1` tail-packed items, with `=2`
+  wave-balanced units; the tail's descriptors / statistics reads are compile-time per item kind -- a runtime `tl` branch there cost 25 % of the trunk). y bit-identical to the
+  unpipelined route in all three forms (`tests/gpu/test_trimul_anyl_pipe.py`, L 65 / 144 / 160 / 200 / 208 / 272 / 336).
+  `FJE_TRIMUL_ANYL_K1` = the unified-ring K1 (`h100_b200style_k1_uring.front`, FOLD64 gate: planes differ in the last bits, trunk maxdiff ~1 bf16 ulp class) on the padded-plane geometry.
+  RFD4 trunk (14 layers, graph, alternating, 9 warm reps) vs the current best (tail-packed balanced K3 + tail-packed K1): pipelined K3 1.004 / 0.996 (272; plain / tail / tail+bal),
+  uring K1 0.971 / 0.986 / 1.006 (208 / 272 / 336; its 64-token tail chunk wastes what the ring saves; tail-packing the ring is the open piece, ceiling ~2.5 % of the trunk).
+  cuBLASLt contraction (planes 256, bit-equal candidates only): 208 / 272 level (<= 1.009), 336 outgoing 1.079 (166, 2, 5) / incoming 1.060 (32, 6, 5): not added to `LT_CONFIGS`
+  (0.7 % of the trunk). No `version` / `backend_versions` change, no judged case affected.

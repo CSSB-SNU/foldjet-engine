@@ -11,6 +11,7 @@ launch for both directions) in the small-L cells of ``CTR_CELLS``. Output:
             gate, dropout and residual in the same epilogue. Nothing between the contraction and y touches HBM but t.
 Sources: ``b200_sources/{k1w,k3g,k3w,wide_aux}.cu``. Every call owns its buffers.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.trimul_inproj.cuda.b200_infer.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -91,7 +92,7 @@ def _tf_ext():
 
 
 #: the one-launch L128 path (``_tf_ext``); env TRIMUL_B200_L128=0 runs the three-kernel chain (A/B)
-FUSED = os.environ.get("TRIMUL_B200_L128", "1") == "1"
+FUSED = _sw.ENV.get("TRIMUL_B200_L128", "1") == "1"
 
 
 def _fused_ok(x, n, bsz, d, hid, direction, ds, wg, wp, front) -> bool:
@@ -187,7 +188,7 @@ CTR_CELLS = frozenset({(128, True, 64), (128, True, 128), (128, True, 256), (256
                        (128, False, 384), (128, False, 512), (128, True, 384), (256, False, 128), (256, True, 128)})
 CTR = True
 #: ctr for every D <= 128 contraction up to L512 (env TRIMUL_CTR_ALL = 0: only CTR_CELLS, A/B)
-CTR_ALL = os.environ.get("TRIMUL_CTR_ALL", "0") == "1"
+CTR_ALL = _sw.ENV.get("TRIMUL_CTR_ALL", "0") == "1"
 
 
 def _contract_inf(E, planes, d, direction, trigger=True):
@@ -196,7 +197,7 @@ def _contract_inf(E, planes, d, direction, trigger=True):
     does not, so that chain passes False; 2: right after ctr's own wait (k3w XF reads x before its wait: every kernel before the
     contraction must be complete)."""
     n = planes.shape[-1]
-    if CTR and ((n, direction == 0, d) in CTR_CELLS or (CTR_ALL and n <= 512 and d in (64, 128) and n % 128 == 0 and os.environ.get("TRIMUL_CTR_ALL", "0") == "1")) and planes.is_contiguous():
+    if CTR and ((n, direction == 0, d) in CTR_CELLS or (CTR_ALL and n <= 512 and d in (64, 128) and n % 128 == 0 and _sw.ENV.get("TRIMUL_CTR_ALL", "0") == "1")) and planes.is_contiguous():
         t = planes.new_empty(((2 if direction == 0 else 1) * d, *planes.shape[1:]))
         E.ctr_forward(planes, t, d, direction, 0, 5 if trigger == 2 else (3 if trigger else 1))
         return t
@@ -216,7 +217,7 @@ M64_OUT: frozenset = M64_CELLS
 #: D64 M = 64 output with both LayerNorms folded (``k3h.cu`` k3hf: the MMAs on raw x / t as they land, only the statistics in the
 #: LN warps, both warp groups on every tile's epilogue, accumulators and t double buffered) in the M64_OUT cells listed here; needs the
 #: forms' cached fold (``integrations.trimul_b200._inference_params``). env TRIMUL_K3H_FOLD=0: k3h (A/B).
-K3H_FOLD = os.environ.get("TRIMUL_K3H_FOLD", "1") == "1"
+K3H_FOLD = _sw.ENV.get("TRIMUL_K3H_FOLD", "1") == "1"
 #: Every length: (L, bidirectional, 64, hidden) with hidden 64 / 128 one direction, 64 bidirectional (H 64 / 128); k3hf measured faster
 #: than k3h / k3g at every length from L128 to L3968.
 K3H_FOLD_CELLS = None   # None: every cell k3hf_ok() accepts
@@ -232,14 +233,14 @@ def k3hf_ok(cell) -> bool:
 #: D64 front on the LN_in-folded k1w (FOLD, as D128-384) in these (L, bidirectional, d_pair, hidden) cells (forms: front_fold);
 #: env TRIMUL_K1W_FOLD64=0: off (A/B). Faster (with k3hf) at hidden 128 L256, D64 L256 / L384; level at L128 and bidirectional L256;
 #: slower at hidden 128 L384, bidirectional L384 and L768 (+1.3 to +3 %): not there.
-K1W_FOLD64 = os.environ.get("TRIMUL_K1W_FOLD64", "1") == "1"
+K1W_FOLD64 = _sw.ENV.get("TRIMUL_K1W_FOLD64", "1") == "1"
 K1W_FOLD64_CELLS: frozenset = frozenset({(256, False, 64, 128), (256, False, 64, 64), (384, False, 64, 64)})
 
 
 #: D >= 256 inference: k1w reads the front as ONE packed [2P, D] matrix (``pack_front``, made once with the inference forms), one
 #: [128][64] TMA box per weight ring slot instead of two [64][64] boxes (a thread issues about one TMA per few hundred clocks whatever
 #: the box size). The same bits.
-PACK = os.environ.get("TRIMUL_PACK", "1") == "1"  # env TRIMUL_PACK=0: the two-box front (A/B)
+PACK = _sw.ENV.get("TRIMUL_PACK", "1") == "1"  # env TRIMUL_PACK=0: the two-box front (A/B)
 
 
 #: D >= 256 inference from L = K3W_OST_MINL on: k3w computes the LN_out statistics (per-token mean / rstd over the H channels of t)
@@ -247,23 +248,23 @@ PACK = os.environ.get("TRIMUL_PACK", "1") == "1"  # env TRIMUL_PACK=0: the two-b
 #: too; L384-768 -1.5 to -6 %, D256 L1536 -2 %; at L <= 256 k3w's longer stage hand-off cost as much as the launch saved, D384 L256
 #: +3 %). env TRIMUL_K3W_OST=0: the ln_stats chain everywhere (A/B). K3W_OST_PDL: k3w as a programmatic dependent
 #: of the contraction (its producers wait before reading t).
-K3W_OST = os.environ.get("TRIMUL_K3W_OST", "1") == "1"
-K3W_OST_MINL = int(os.environ.get("TRIMUL_K3W_OST_MINL", "384"))
-K3W_OST_PDL = os.environ.get("TRIMUL_K3W_OST_PDL", "1") == "1"
+K3W_OST = _sw.ENV.get("TRIMUL_K3W_OST", "1") == "1"
+K3W_OST_MINL = int(_sw.ENV.get("TRIMUL_K3W_OST_MINL", "384"))
+K3W_OST_PDL = _sw.ENV.get("TRIMUL_K3W_OST_PDL", "1") == "1"
 #: D >= 256 inference with at most one 128-token tile per SM (L128, one sample): OST on the tile-grouped schedule (k3w pdl bit 3: a CTA
 #: runs the D / 128 channel items of ONE token tile back to back, the statistics computed once from the first item's t stages; grid =
 #: the tile count). Faster at L128 for every width, one direction and bidirectional (the ungrouped OST was level there: every second
 #: item re-read a fresh tile); at L256 (3-4 tiles a CTA) grouped OST is slower, so only one tile a CTA. env TRIMUL_K3W_OST_GROUP=0: off
 #: (A/B).
-K3W_OST_GROUP = os.environ.get("TRIMUL_K3W_OST_GROUP", "1") == "1"
+K3W_OST_GROUP = _sw.ENV.get("TRIMUL_K3W_OST_GROUP", "1") == "1"
 
 
 #: D128 inference output on k3w (env TRIMUL_K3W_D128=0: k3g, A/B): (L, bidirectional) cells
-K3W_D128 = os.environ.get("TRIMUL_K3W_D128", "1") == "1"
+K3W_D128 = _sw.ENV.get("TRIMUL_K3W_D128", "1") == "1"
 #: k3w with OST as a programmatic dependent: the x / Wg' stages of a CTA's first item before griddepcontrol.wait, the t stages after
 #: (k3w flags bit 4), with ctr triggering its dependent right after its own wait (ctr pdl bit 2) instead of at its exit -- so k3w's
 #: set-up, x loads and gate MMAs overlap the contraction. env TRIMUL_K3W_XF=0: off (A/B).
-XF = os.environ.get("TRIMUL_K3W_XF", "1") == "1"
+XF = _sw.ENV.get("TRIMUL_K3W_XF", "1") == "1"
 #: XF where measured faster: the D128 output at L128 (the same bits); not at L256+ (slower); D >= 256 at L128 only with ctr as the
 #: contraction (CTR_CELLS; behind cuBLAS it is level)
 XF_MAXL = 128
@@ -291,9 +292,9 @@ def pack_front(wl, wlg, wr, wrg):
 #: standard). Served cells (``fold_cell``, where it measured faster): L128 every D256 / D384; one direction D384 every length measured,
 #: D256 to L512 (L768 not); bidirectional D384 to L512 (-0.5 to -1.4 %); not bidirectional D256 past L128.
 #: env TRIMUL_K1W_FOLD = 0 / 1 (A/B); FOLD_MAXL caps the length (A/B).
-K1W_FOLD = os.environ.get("TRIMUL_K1W_FOLD", "1") == "1"
-FOLD_MAXL = int(os.environ.get("TRIMUL_K1W_FOLD_MAXL", "1000000"))
-FOLD128_MAXL = int(os.environ.get("TRIMUL_K1W_FOLD128_MAXL", "768"))
+K1W_FOLD = _sw.ENV.get("TRIMUL_K1W_FOLD", "1") == "1"
+FOLD_MAXL = int(_sw.ENV.get("TRIMUL_K1W_FOLD_MAXL", "1000000"))
+FOLD128_MAXL = int(_sw.ENV.get("TRIMUL_K1W_FOLD128_MAXL", "768"))
 
 
 def fold_cell(n: int, d: int, direction: int) -> bool:

@@ -7,6 +7,7 @@ Backward: tri_gate_bwd (do, dg, delta, dWo) -> triattn_bwd (KV-owned dK/dV + que
 Kernel bodies are tcgen05 / TMEM / TMA hand-CUDA in ``b200_sources/``, from the B200 research branch ``b200/msa``
 (2026-09-27). Every call owns its buffers; nothing is cached across calls except the compiled extensions.
 """
+from foldjet_engine import _switches as _sw
 # history: docs/version_history/kernels.triangle_attention.cuda.b200_triattn.md
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
@@ -23,12 +24,12 @@ _SRC = Path(__file__).with_name("b200_sources")
 
 #: Deterministic parameter gradients on the fused d_pair 128 path (per-CTA fp32 partials summed in CTA order instead of fp32 atomics;
 #: the wide path is always deterministic). On by default (training must give the same bits every run).
-DETERMINISTIC_WGRAD = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_DETERMINISTIC_WGRAD", "1") not in ("", "0")
+DETERMINISTIC_WGRAD = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_DETERMINISTIC_WGRAD", "1") not in ("", "0")
 
 #: Small independent launches of the fused d_pair 128 training step as parallel branches of a captured CUDA graph
 #: (``bias_only_dit.cuda.side``: forks only while a graph is being captured): the dropout draw beside the parameter pack / front / core,
 #: the backward's set-up beside the gate backward, head_bwd's constant upload and the dWo slot sum beside the attention backward.
-SIDE_STREAMS = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_SIDE", "0") not in ("", "0")
+SIDE_STREAMS = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_SIDE", "0") not in ("", "0")
 #: The core backward's key-side and query-side kernels are independent: while a CUDA graph is captured they are two branches (the
 #: query side with its slab sum on a side stream), so the SMs the key side leaves idle in its second task round run query-side CTAs
 #: (measured faster in the training step graph at every d_pair / head count / length tried, 1-5 %).
@@ -37,8 +38,8 @@ SIDE_STREAMS = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_SIDE", "0") not in ("
 #: extra blocks write the zero columns) directly: no `tri_db_rows` launch. Starting-node bias orientation only (bt: the old kernel).
 #: Measured faster in the training step graph everywhere tried; bitwise equal output, poison-fill tests equal.
 #: FOLDJET_ENGINE_TRIATTN_B200_DBROWS=0 turns it off.
-DBROWS_FUSED = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_DBROWS", "1") not in ("", "0")
-KVQ_BRANCH = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_KVQ_BRANCH", "1") not in ("", "0")
+DBROWS_FUSED = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_DBROWS", "1") not in ("", "0")
+KVQ_BRANCH = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_KVQ_BRANCH", "1") not in ("", "0")
 
 
 #: drop tensor data_ptr -> the side stream its draw runs on (set by integrations.triattn_b200.forward, joined by fused_forward before the
@@ -98,21 +99,21 @@ def _rows_per_task(length: int, bh: int = 1) -> int:
 #: add an element (FHADD, no bf16 unpack: three instructions a key pair instead of four), in 16-key chunks (TA_CK=16: the 32-key chunks
 #: spilled with this form at the 128-register cap); the core measured 1-3.5 % faster (4 heads, L512 .. L2048).
 #: Training keeps the unscaled build (its backward reads the bias).  FOLDJET_ENGINE_TRIATTN_B200_HB=0 turns it off.
-HB_INFER = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HB", "1") != "0"
+HB_INFER = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HB", "1") != "0"
 #: Inference with 16-channel heads (AF3 d_pair 64 x 4 x 16) on the d_pair 64 front: the front writes 1.0 into
 #: v's padded channel 16 and the core (TA_D16) takes the row sum from the PV GEMM's channel 16 (no FADD2 a key pair, no per-tile overflow
 #: guard), one QK^T MMA a sub-step.  FOLDJET_ENGINE_TRIATTN_B200_D16=0 turns it off.
-D16_INFER = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_D16", "1") != "0"
+D16_INFER = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_D16", "1") != "0"
 #: Those heads stay compact (16 channels a head, the H100 fp16 core's layout) through the front's
 #: q / k / v stores, the core's loads (3-D maps whose 32-channel box zero-fills channels 16 .. 31; the core writes v's 1.0 into the
 #: landed V tile, TA_D16C) and the tail's o loads / out-projection (K = 64 instead of 128).  FOLDJET_ENGINE_TRIATTN_B200_D16C=0 turns it
 #: off.
-D16C_INFER = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_D16C", "1") != "0"
+D16C_INFER = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_D16C", "1") != "0"
 
 
 # exponential pairs of 16 on the FMA pipe, the QS build of 16-channel heads (three rows a task)
-D16QS_POLY = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_D16QS_POLY", "4"))
-D16QS_POLY2 = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_D16QS_POLY2", "4"))   # (two rows)
+D16QS_POLY = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_D16QS_POLY", "4"))
+D16QS_POLY2 = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_D16QS_POLY2", "4"))   # (two rows)
 
 
 def POLY_INFER(rows: int, qs: bool = False) -> int:
@@ -121,7 +122,7 @@ def POLY_INFER(rows: int, qs: bool = False) -> int:
     softmax.  Measured faster (core, 4 heads) at L256 with 4 of 16 and at L768 with 2, level at L2048 for head dim 32 and faster there
     for the 16-channel core (TA_D16); 6 of 16 is slower everywhere.  Two rows a task (L <= 256): 4, else 2.
     FOLDJET_ENGINE_TRIATTN_B200_POLY=0 turns it off."""
-    if os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_POLY", "1") == "0":
+    if _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_POLY", "1") == "0":
         return 0
     # (the QS core has one FFMA2 a key pair less: 4 .. 7 of 16 are level at L1024 (1497-1503 us a module), 2 is 1560, 8 1558; the poly
     # pair's -rr negations are gone too: TA_PSUB)
@@ -132,15 +133,15 @@ L2E = 1.4426950408889634
 #: The d_pair 128 inference core takes q pre-scaled by scale * log2 e (the front's q weight rows scaled once, cached) and starts every
 #: row at offset 0 (provisional; the overflow guard raises it): its logit is S + bias (two FHADD a key pair, no FFMA2).
 #: FOLDJET_ENGINE_TRIATTN_B200_QS=0 turns it off.
-QS_INFER = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_QS", "1") != "0"
+QS_INFER = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_QS", "1") != "0"
 #: ... above this padded length only: the first key tile of a row is the old loop (it fixes the offset), so with 3-4 tiles (L <= 512) the
 #: gain is gone
 #: (L384 starting + ending 155.4 / 159.5 -> 157.7 / 161.7 us, L512 level) and it pays from 5 tiles on (L640 .. L2048 -3 .. -6 %).
-QS_MIN_L = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L", "512"))
+QS_MIN_L = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L", "512"))
 #: the 16-channel-head core (TA_D16: the row sum comes from the PV GEMM) takes it above this length (its loop has no FADD2, so the logit
 #: FFMA2 is a larger share of it)
-QS_MIN_L16 = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L16", "256"))
-QS_MIN_L64 = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L64", "512"))   # the head-dim-64 core (HB64_INFER)
+QS_MIN_L16 = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L16", "256"))
+QS_MIN_L64 = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_QS_MIN_L64", "512"))   # the head-dim-64 core (HB64_INFER)
 
 
 def qs_for(hb: bool, head_dim: int, padded_len: int) -> bool:
@@ -204,17 +205,17 @@ def _l128():
 #: Inference at L = 128 (d_pair 128 x 4 heads, no gate / out biases, no dropout) runs the fused
 #: one-CTA-a-pair-row kernel (tri_l128) instead of tri_front -> triattn_fwd -> tri_tail.  FOLDJET_ENGINE_TRIATTN_B200_L128=0 turns it off
 #: (A/B).
-L128_FUSED = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_L128", "1") != "0"
+L128_FUSED = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_L128", "1") != "0"
 
 #: The training forward at L = 128 (d_pair 128, no gate / out biases, AF3-orientation bias off) runs
 #: the same fused kernel in its training form (tri_l128_train: also stores q | k | v | g | o, the base-2 LSE and the bias for the backward,
 #: the dropout scale in its epilogue) instead of tri_front -> triattn_fwd -> tri_tail.  FOLDJET_ENGINE_TRIATTN_B200_L128_TRAIN=0: the chain.
-L128_TRAIN = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_L128_TRAIN", "1") != "0"
+L128_TRAIN = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_L128_TRAIN", "1") != "0"
 #: d_pair 128 is opt-in: its module step measured 3.5 % slower with the fused training forward (the chain front -> core -> tail
 #: overlaps by PDL; the cooperative launch does not) -- the wide path's d_pair 64 rows take it (7-8 % faster)
-L128_TRAIN_D128 = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_L128_TRAIN_D128", "0") != "0"
+L128_TRAIN_D128 = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_L128_TRAIN_D128", "0") != "0"
 #: the wide path's head-dim-32 core backward at L = 128 as programmatic dependent launches (triattn_bwd pdl=True)
-CORE_PDL = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_CORE_PDL", "1") != "0"
+CORE_PDL = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_CORE_PDL", "1") != "0"
 
 
 @functools.lru_cache(maxsize=1)
@@ -310,7 +311,7 @@ def _empty_mask(device):
 #: projection + the masked head-major bias, v written as a channel-major plane in the frame layout), softmax of the bias, ``bmm``
 #: (the planes' PV, one launch for either node: the ending node is the starting node of the transposed frame), ``tri_tailg_pl``
 #: (gate from x + out-projection + residual, o read as a plane). The H100 chain's LN pass, y stream, planes GEMM and g plane are gone.
-BO_PLANES = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_BO_PLANES", "1") != "0"
+BO_PLANES = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_BO_PLANES", "1") != "0"
 
 
 def bias_only_planes(pair, lnw, lnb, wv, wg, wb, wo, mask, eps, starting, zero):
@@ -574,7 +575,7 @@ def fused_backward(dy, pair, eps, drop, saved, dtypes, trans=False):
 
 #: The fused backward's set-up on the gate backward's idle CTAs: the core's bias^T when there are fewer row tiles than SMs (L128, one
 #: sample; no tri_bwd_pre launch).
-GATE_BIAST = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_GATE_BIAST", "1") != "0"
+GATE_BIAST = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_GATE_BIAST", "1") != "0"
 
 #: the gate backward's dWo partials (ready before tri_wgrad starts) summed in CTA order by tri_wgrad's row warps
 #: after their xhat loop (idle while the MMAs and the flush run) and written in the parameters' dtype: tri_slot_sum loses its dWo
@@ -583,19 +584,19 @@ GATE_BIAST = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_GATE_BIAST", "1") != "0
 #: 1: every tail folded into tri_wgrad (grid barrier, the M_t / vector slots summed
 #: and the finish on the wgrad CTAs, dgamma / dbeta by the last CTA): measured slower (L128 +0.4 us, L256 / 384 +6 us: the slot sum
 #: is ~16-27 MB of L2 reads, not a launch overhead) -- kept opt-in only.  0: the separate launches.
-WFOLD = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_WFOLD", "2"))
+WFOLD = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_WFOLD", "2"))
 
 #: tri_head_bwd and tri_wgrad as one CTA-split launch (tri_hw_bwd: the two read the same inputs and not each
 #: other's outputs): head_bwd on ~60-64 of the 148 SMs, wgrad (2 tensor groups) on the rest -- one launch fewer and ~40 % fewer wgrad
 #: slots for the slot sum.  The module training step measured 1-2.5 % faster at L256 .. L512; L640 / 768 within 0.7 % (not taken);
 #: L128 (one tile a CTA) no gain: head_bwd's and wgrad's per-tile chains run in series per CTA,
 #: so fewer CTAs a role just lengthen each role (globaltimer: the split kernel 25.8 us vs 11.3 + 15.7).  Row tiles HW_MIN .. HW_TILES.
-HW_SPLIT = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW", "1") != "0"
-HW_MIN = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW_MIN", "512"))
-HW_TILES = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW_TILES", "2048"))
-HW_NH = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NH", "0"))
-HW_NW = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NW", "0"))
-HW_NG = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NG", "0"))
+HW_SPLIT = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW", "1") != "0"
+HW_MIN = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW_MIN", "512"))
+HW_TILES = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW_TILES", "2048"))
+HW_NH = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NH", "0"))
+HW_NW = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NW", "0"))
+HW_NG = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HW_NG", "0"))
 
 
 class TriAttnFused(torch.autograd.Function):
@@ -664,14 +665,14 @@ def _wide():
 #: the wide backward's two weight-gradient GEMMs (G = Dall^T [xhat | 1], dWo = dy_s^T u) in one tcgen05 launch, split-K over a CTA cluster
 #: reduced in rank order (``tallk_sm100.cu``; deterministic) instead of two cuBLAS split-K GEMMs + their reduce kernels.
 #: FOLDJET_ENGINE_TRIATTN_B200_TALLK=0 switches back to cuBLAS.
-TALLK = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_TALLK", "1") != "0"
+TALLK = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_TALLK", "1") != "0"
 #: it wins while the reduction is short (one 128-row tile set a CTA cluster, latency bound): measurer, training, L128 d_pair 64 -5 to -7 %,
 #: d_pair 256 -1 to -4 %; at L >= 256 (+2 to +3 %) and d_pair >= 384 (+2 to +8 %) cuBLAS's split-K GEMMs are faster
 TALLK_MAX_ROWS = 128 * 128
 
 #: the backward's set-up passes (dy o drop, the head-dim-32 core's bias^T, its zeroed dbias accumulator) in one launch (tri_bwd_pre)
 #: instead of three.  FOLDJET_ENGINE_TRIATTN_B200_BWD_PRE=0: the separate launches.
-BWD_PRE = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_BWD_PRE", "1") != "0"
+BWD_PRE = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_BWD_PRE", "1") != "0"
 
 
 @functools.lru_cache(maxsize=1)
@@ -684,10 +685,10 @@ def _tallk():
 #: core's softmax loop (bias pre-scaled by log2 e and added without unpack, the offset fixed at the first 32 keys with the overflow guard
 #: after the tile instead of a per-chunk running maximum, POLY64_INFER of 16 exponential pairs on the FMA pipe, 16-key chunks).
 #: FOLDJET_ENGINE_TRIATTN_B200_HB64=0 turns it off (the training build, as before).
-HB64_INFER = os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_HB64", "1") != "0"
-POLY64_INFER = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_POLY64", "2"))
+HB64_INFER = _sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_HB64", "1") != "0"
+POLY64_INFER = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_POLY64", "2"))
 #: ... the QS build of the head-dim-64 core (qs_for: q pre-scaled by head_dim^-0.5 * log2 e; above QS_MIN_L64 padded tokens)
-POLY64QS_INFER = int(os.environ.get("FOLDJET_ENGINE_TRIATTN_B200_POLY64QS", "2"))
+POLY64QS_INFER = int(_sw.ENV.get("FOLDJET_ENGINE_TRIATTN_B200_POLY64QS", "2"))
 
 
 @functools.lru_cache(maxsize=None)

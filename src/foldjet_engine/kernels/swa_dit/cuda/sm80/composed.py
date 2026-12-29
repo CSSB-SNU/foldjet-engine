@@ -17,6 +17,7 @@ d_atom 128 = 4 heads x 32, d_cond 128, SwiGLU hidden 256; ``mod`` [N S, 768] fp3
 """
 
 from __future__ import annotations
+from foldjet_engine import _switches as _sw
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
 
@@ -425,9 +426,9 @@ def _fp32_packs(wqkv, wg, wo, wu, wd) -> list[torch.Tensor]:
 #: RTX 5090 fp32 inference: the out-projection + FFN kernel streams its weight packs as fp16 (the tf32-rounded values, exact inside fp16's
 #: range; ``_fp16_packs``): half the bytes
 #: through L2 for every 16- / ``FFN_F16W_MT * 16``-row tile (s5090/four).  False: the fp32 packs.
-FFN_F16W_SM120 = os.environ.get("MWE_SWA_FFN_F16W", "1") != "0"
+FFN_F16W_SM120 = _sw.ENV.get("MWE_SWA_FFN_F16W", "1") != "0"
 FFN_F16W_MT = int(
-    os.environ.get("MWE_SWA_FFN_MT", "0")
+    _sw.ENV.get("MWE_SWA_FFN_MT", "0")
 )  # 0: 32-row tiles when there are more 16-row tiles than SMs (one weight pass per tile: fewer passes), else 16-row
 
 

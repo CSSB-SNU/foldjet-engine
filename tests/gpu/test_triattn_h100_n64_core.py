@@ -4,6 +4,8 @@ source in the same process (the native error must not exceed the base's by more 
 dispatch (``fwd_odd`` / ``infer_route``)."""
 
 import pytest
+
+from foldjet_engine import _switches as _sw
 import torch
 
 pytestmark = [pytest.mark.gpu, pytest.mark.h100]
@@ -110,11 +112,11 @@ def test_n64_core_bias_transposed_is_the_same_read(L: int, B: int, N: int, H: in
 def test_infer_route_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
-    monkeypatch.delenv("FJE_T64_INFER", raising=False)
+    monkeypatch.delitem(_sw.ENV, "FJE_T64_INFER", raising=False)
     assert [t64.infer_route(L) for L in (64, 128, 192, 704, 960, 1024, 1088)] == ["n64", "tail", "n64", "n64", "n64", "tail", "tail"]
     assert [t64.infer_route(L, 16) for L in (192, 576, 704, 960, 1024)] == ["n64", "n64", "n64", "n64", "tail"]
     assert t64.infer_route(192, 64) == "tail"
-    monkeypatch.setenv("FJE_T64_INFER", "tail")
+    monkeypatch.setitem(_sw.ENV, "FJE_T64_INFER", "tail")
     assert t64.infer_route(192) == "tail"
-    monkeypatch.setenv("FJE_T64_INFER", "n64")
+    monkeypatch.setitem(_sw.ENV, "FJE_T64_INFER", "n64")
     assert t64.infer_route(256) == "n64"

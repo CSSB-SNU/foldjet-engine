@@ -29,3 +29,6 @@ History and measurements moved out of the code comments (de-duplicated, otherwis
 - (2026-11-18, part 8): B200 inside a capture, the parallel block (RoseTTAFold3, Chai-1): the transition on a stream of its own
   beside the attention.
 - (2026-11-18, part 8): B200 fp32, several samples: ONE q | k | v | g GEMM and the core reading v MN-major from its columns.
+- (2026-12-22, H100 bf16 inference at L % 64): `gemm_swiglu_sm90.cu` takes M % 64 (ceil(M / 128) row tiles; the last tile's A loads zero-fill, its
+  TMA stores clip); `attn_fwd.cu` `attn_inf` and `attn_tf32.cu` `attn_tf32_inf` take L % 64 (ceil(L / 128) query tiles per head; the last tile's rows past the sample are never
+  stored -- they are the next sample's q, which the epilogue writes over -- and the TF32 core clamps the bias rows it reads to the sample). L % 128 == 0 launches the same grids and stores as before.

@@ -33,6 +33,9 @@ the package root; this module is the public home of what a caller that captures 
     submodules, the per-instance cache attributes. Call it before weights are replaced by new tensors (a second model, a test that builds
     many): a new tensor allocated at the address of a freed one must not be served the old one's form. Graphs captured before the call may
     read the dropped entries: drop them first.
+``shared_form(tag, sources, build)``
+    A small form of some activations (a mask, a mask plane) made once per capture for the same sources (storage, shape, stride, version) and handed to every
+    later call of that capture -- a model that gives one mask to N blocks runs the building kernels once. Outside a capture it just calls ``build()``.
 ``weights_changed(*targets)``
     **The fused-optimizer contract.** The engine's weight caches are keyed on each parameter's ``(data_ptr, _version)``. An update that
     writes the weights in place without bumping ``_version`` -- torch's fused optimizers (``Adam(..., fused=True)`` and the like), a
@@ -108,6 +111,7 @@ from foldjet_engine.kernels._capture import (
     mutable_weights,
     refresh_static_inputs,
     release_static_inputs,
+    shared_form,
     signature,
     static_inputs,
     static_weights,
@@ -122,6 +126,7 @@ __all__ = [
     "mutable_weights",
     "refresh_static_inputs",
     "release_static_inputs",
+    "shared_form",
     "signature",
     "static_inputs",
     "static_weights",
