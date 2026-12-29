@@ -56,21 +56,25 @@ def _stats_kernel(
     row_mask = rows < M
     # sum / sum-of-squares are associative, so tiling the reduction axis is exact: accumulate
     # both across K tiles in fp32, then finish with the same mean/var/rstd algebra as before.
+    # one pass, SHIFTED by the row's first-tile mean: sums of x - shift, so rows of large mean and small spread do not cancel in fp32
+    # (the shift is a mean of the row's values, so (shift - mean)^2 <= N var: what still cancels is at most ~N ulp of var)
+    sh = tl.zeros([BLOCK_M1], dtype=tl.float32)
     s = tl.zeros([BLOCK_M1], dtype=tl.float32)
     ss = tl.zeros([BLOCK_M1], dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         cols = k0 + tl.arange(0, BLOCK_K)
         col_mask = cols < K
-        x = tl.load(
-            x_ptr + rows[:, None] * stride_xm + wide(cols, WIDE)[None, :] * stride_xk,
-            mask=row_mask[:, None] & col_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        s += tl.sum(x, axis=1)
-        ss += tl.sum(x * x, axis=1)
+        mask = row_mask[:, None] & col_mask[None, :]
+        x = tl.load(x_ptr + rows[:, None] * stride_xm + wide(cols, WIDE)[None, :] * stride_xk, mask=mask, other=0.0).to(tl.float32)
+        if k0 == 0:  # the shift: the first tile's mean (no extra load)
+            sh = tl.sum(x, axis=1) / tl.sum((cols < K).to(tl.float32))
+        xs = tl.where(mask, x - sh[:, None], 0.0)
+        s += tl.sum(xs, axis=1)
+        ss += tl.sum(xs * xs, axis=1)
     inv_k = 1.0 / K
-    mean = s * inv_k
-    var = tl.maximum(ss * inv_k - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
+    ms = s * inv_k
+    mean = sh + ms
+    var = tl.maximum(ss * inv_k - ms * ms, 0.0)
     rstd = tl.rsqrt(var + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
     tl.store(c1_ptr + rows, mean * rstd, mask=row_mask)

@@ -82,6 +82,9 @@ def _ln_transpose_dbn_kernel(
         # row-major store -> (BLOCK_M1, BLOCK_K), coalesced along k within each row (the transpose)
         tl.store(y_ptr + rm[:, None] * D + rk[None, :], y, mask=mask)
     else:
+        # one pass, SHIFTED by the row's first-tile mean: sums of x - shift, so rows of large mean and small spread do not cancel in fp32
+        # (the shift is a mean of the row's values, so (shift - mean)^2 <= N var: what still cancels is at most ~N ulp of var)
+        sh = tl.zeros([BLOCK_M1], dtype=tl.float32)
         s = tl.zeros([BLOCK_M1], dtype=tl.float32)
         ss = tl.zeros([BLOCK_M1], dtype=tl.float32)
         for k0 in range(0, D, BLOCK_K):
@@ -89,10 +92,17 @@ def _ln_transpose_dbn_kernel(
             mask = mmask[:, None] & (rk[None, :] < D)
             # channel-major load -> (BLOCK_M1 rows, BLOCK_K channels), coalesced along m per channel
             x = tl.load(x_ptr + wide(rk, WIDE)[None, :] * M + rm[:, None], mask=mask, other=0.0).to(tl.float32)
-            s += tl.sum(x, axis=1)
-            ss += tl.sum(x * x, axis=1)
-        mean = s / D
-        var = tl.maximum(ss / D - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
+            if k0 == 0:  # the shift: the first tile's mean (no extra load)
+                sh = tl.sum(x, axis=1) / tl.sum((rk < D).to(tl.float32))
+            if D % BLOCK_K == 0:  # (trace time) no column past the end: only rows past M are masked, and they load 0 with shift 0
+                xs = x - sh[:, None]
+            else:
+                xs = tl.where(mask, x - sh[:, None], 0.0)
+            s += tl.sum(xs, axis=1)
+            ss += tl.sum(xs * xs, axis=1)
+        ms = s / D
+        mean = sh + ms
+        var = tl.maximum(ss / D - ms * ms, 0.0)
         rstd = 1.0 / tl.sqrt(var + eps)
         for k0 in range(0, D, BLOCK_K):
             rk = k0 + tl.arange(0, BLOCK_K)

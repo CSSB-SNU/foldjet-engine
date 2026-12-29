@@ -111,16 +111,26 @@ def _ln_kernel(
             xn = xn * w
         tl.store(Y + rm[:, None] * sy0 + wide(cols, WIDE)[None, :] * sy1, xn.to(Y.dtype.element_ty), mask=mask)
     else:
+        # one pass, SHIFTED by the row's first-tile mean: sums of x - shift, so rows of large mean and small spread do not cancel in fp32
+        # (the shift is a mean of the row's values, so (shift - mean)^2 <= N var: what still cancels is at most ~N ulp of var)
+        sh = tl.zeros([BLOCK_M1], dtype=tl.float32)
         s = tl.zeros([BLOCK_M1], dtype=tl.float32)
         ss = tl.zeros([BLOCK_M1], dtype=tl.float32)
         for n0 in range(0, N, BLOCK_K):
             cols = n0 + tl.arange(0, BLOCK_K)
             mask = rmask[:, None] & (cols[None, :] < N)
             x = tl.load(X + rm[:, None] * sx0 + wide(cols, WIDE)[None, :] * sx1, mask=mask, other=0.0).to(tl.float32)
-            s += tl.sum(x, axis=1)
-            ss += tl.sum(x * x, axis=1)
-        mean = s / N
-        var = tl.maximum(ss / N - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
+            if n0 == 0:  # the shift: the first tile's mean (no extra load)
+                sh = tl.sum(x, axis=1) / tl.sum((cols < N).to(tl.float32))
+            if N % BLOCK_K == 0:  # (trace time) no column past the end: only rows past M are masked, and they load 0 with shift 0
+                xs = x - sh[:, None]
+            else:
+                xs = tl.where(mask, x - sh[:, None], 0.0)
+            s += tl.sum(xs, axis=1)
+            ss += tl.sum(xs * xs, axis=1)
+        ms = s / N
+        mean = sh + ms
+        var = tl.maximum(ss / N - ms * ms, 0.0)
         rstd = 1.0 / tl.sqrt(var + eps)
         if SAVE_C:
             tl.store(MC + rm, mean, mask=rmask)
@@ -138,15 +148,21 @@ def _ln_kernel(
     if HAS_STATS:
         # a second row-wise reduction in the same launch: the LayerNorm statistics of X2 (M, N2), as (rstd, mean * rstd) -- what
         # `layernorm_stats_triton` returns (the same sums, the same formula), without its own launch
+        # (shifted by the first-tile mean, as above)
+        sh2 = tl.zeros([BLOCK_M1], dtype=tl.float32)
         s2 = tl.zeros([BLOCK_M1], dtype=tl.float32)
         ss2 = tl.zeros([BLOCK_M1], dtype=tl.float32)
         for n0 in range(0, N2, BLOCK_K):
             cols = n0 + tl.arange(0, BLOCK_K)
             mask = rmask[:, None] & (cols[None, :] < N2)
             x2 = tl.load(X2 + rm[:, None] * sx20 + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-            s2 += tl.sum(x2, axis=1)
-            ss2 += tl.sum(x2 * x2, axis=1)
-        mean2 = s2 / N2
-        rstd2 = tl.rsqrt(tl.maximum(ss2 / N2 - mean2 * mean2, 0.0) + eps2)
+            if n0 == 0:  # the shift: the first tile's mean (no extra load)
+                sh2 = tl.sum(x2, axis=1) / tl.sum((cols < N2).to(tl.float32))
+            xs2 = tl.where(mask, x2 - sh2[:, None], 0.0)
+            s2 += tl.sum(xs2, axis=1)
+            ss2 += tl.sum(xs2 * xs2, axis=1)
+        ms2 = s2 / N2
+        mean2 = sh2 + ms2
+        rstd2 = tl.rsqrt(tl.maximum(ss2 / N2 - ms2 * ms2, 0.0) + eps2)
         tl.store(R2 + rm, rstd2, mask=rmask)
         tl.store(C2 + rm, mean2 * rstd2, mask=rmask)

@@ -149,16 +149,26 @@ def _epilogue_train_kernel(
         tl.store(Y + rm[:, None] * sy0 + wide(cols, WIDE)[None, :] * sy1, y.to(Y.dtype.element_ty), mask=mask)
         tl.store(Gate + rm[:, None] * sg0 + wide(cols, WIDE)[None, :] * sg1, gate.to(Gate.dtype.element_ty), mask=mask)
     else:
+        # one pass, SHIFTED by the row's first-tile mean: sums of x - shift, so rows of large mean and small spread do not cancel in fp32
+        # (the shift is a mean of the row's values, so (shift - mean)^2 <= N var: what still cancels is at most ~N ulp of var)
+        sh = tl.zeros([BLOCK_M1], dtype=tl.float32)
         s = tl.zeros([BLOCK_M1], dtype=tl.float32)
         ss = tl.zeros([BLOCK_M1], dtype=tl.float32)
         for n0 in range(0, N, BLOCK_K):
             cols = n0 + tl.arange(0, BLOCK_K)
             mask = rmask[:, None] & (cols[None, :] < N)
             x = tl.load(X + rm[:, None] * sx0 + wide(cols, WIDE)[None, :] * sx1, mask=mask, other=0.0).to(tl.float32)
-            s += tl.sum(x, axis=1)
-            ss += tl.sum(x * x, axis=1)
-        mean = s / N
-        var = tl.maximum(ss / N - mean * mean, 0.0)  # one-pass: clamp the cancellation below 0 (colabfold-cuda da15199c)
+            if n0 == 0:  # the shift: the first tile's mean (no extra load)
+                sh = tl.sum(x, axis=1) / tl.sum((cols < N).to(tl.float32))
+            if N % BLOCK_K == 0:  # (trace time) no column past the end: only rows past M are masked, and they load 0 with shift 0
+                xs = x - sh[:, None]
+            else:
+                xs = tl.where(mask, x - sh[:, None], 0.0)
+            s += tl.sum(xs, axis=1)
+            ss += tl.sum(xs * xs, axis=1)
+        ms = s / N
+        mean = sh + ms
+        var = tl.maximum(ss / N - ms * ms, 0.0)
         rstd = 1.0 / tl.sqrt(var + eps)
         tl.store(MeanX + rm, mean, mask=rmask)
         tl.store(RstdX + rm, rstd, mask=rmask)
