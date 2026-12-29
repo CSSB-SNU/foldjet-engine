@@ -1,6 +1,15 @@
-"""Adapters that run someone else's kernels behind this engine's module API.
+"""Where an upstream module's own call site meets this engine: the adapters, and the kernels written for them.
 
-Each adapter states what it loads, where it came from and what it refuses; none of them reimplement the upstream algorithm.
+Two kinds of thing live here, and the difference matters when reading a file:
+
+* **Adapters** -- most of the modules. Each one runs someone else's kernel, or this engine's, behind the module API that
+  an upstream model (Chai-1, Protenix, OpenFold3, Boltz, ProteinMPNN, the design models) calls. Each states what it
+  loads, where it came from and what it refuses, and none of them reimplements the upstream algorithm.
+* **The engine's own kernels for the two training families** -- ``csrc/`` (sm_90a CUDA, written here) and the
+  ``opm_*`` / ``pwa_*`` modules that build and launch it. OuterProductMean and MSAPairWeightedAveraging are the
+  families whose training kernels grew out of the adapters that first connected them, so they are built from here;
+  :func:`prebuild` therefore takes its rows from ``outer_product_mean`` and ``pair_weighted_averaging`` rather than
+  having rows of its own. The sm100 and FP8 routes under those names are the engine's code too, not an upstream copy.
 """
 
 
