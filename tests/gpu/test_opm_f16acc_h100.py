@@ -94,7 +94,7 @@ def test_gate_defaults(f16acc, monkeypatch):
 
 
 def _ovf():
-    return int(next(iter(opm_train._F16ACC_OVF.values())).item())
+    return int(opm_train._F16ACC_LAST_OVF[0].item())
 
 
 @pytest.mark.parametrize("gscale,S", [(64.0, 512), (128.0, 512), (128.0, 2048)])
@@ -170,3 +170,39 @@ def test_graph_replay_equals_eager(f16acc):
         eager2 = m(x, k)
         torch.cuda.synchronize()
         assert torch.equal(out, eager2)
+
+
+def test_concurrent_streams_own_overflow_words(f16acc):
+    """Two calls on two streams at once, one overflowing: the other must stay bit-identical to its result alone (eager and graph replay)."""
+    x, k = _inputs(256, 512, 2)
+    big, small = _module(0, gscale=64.0), _module(1)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.no_grad(), torch.autocast("cuda", bf):
+        alone_small = small(x, k)
+        alone_big = big(x, k)
+        assert _ovf() == 1
+        torch.cuda.synchronize()
+        outs = []
+        for _ in range(8):
+            for st, mod in ((s1, big), (s2, small)):
+                st.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(st):
+                    outs.append(mod(x, k))
+        torch.cuda.synchronize()
+        for i, o in enumerate(outs):
+            assert torch.equal(o, alone_big if i % 2 == 0 else alone_small)
+        g1, g2 = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        for g, st, mod in ((g1, s1, big), (g2, s2, small)):
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st), torch.cuda.graph(g, stream=st):
+                out = mod(x, k)
+            outs.append(out)
+        torch.cuda.synchronize()
+        gb, gs = outs[-2], outs[-1]
+        for _ in range(8):
+            with torch.cuda.stream(s1):
+                g1.replay()
+            with torch.cuda.stream(s2):
+                g2.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(gb, alone_big) and torch.equal(gs, alone_small)

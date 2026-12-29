@@ -430,7 +430,7 @@ F16ACC = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC", "0") == "1"
 F16ACC_GUARD = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_GUARD", "1") == "1"
 F16ACC_MIN_S = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_S", "1024"))
 F16ACC_MIN_N = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_N", "384"))
-_F16ACC_OVF: dict[Any, torch.Tensor] = {}
+_F16ACC_LAST_OVF: list[torch.Tensor] = []  # the last call's overflow word (tests read it)
 
 
 def _f16acc_scales(s: int) -> tuple[float, float, float]:
@@ -822,10 +822,10 @@ def _forward_f16acc(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, aft
     wg = _capture.param_forms("opm_fused_w_ce", [wo], lambda: wo.detach().to(bf).contiguous()) if F16ACC_GUARD else None
     sa, sb, up = _f16acc_scales(s)
     dkw = {} if (dmin, doff) == (1.0, 0.0) else {"dmin": float(dmin), "doff": float(doff)}
-    ovf = _F16ACC_OVF.get(msa.device)
-    if ovf is None:
-        ovf = _F16ACC_OVF[msa.device] = torch.zeros(1, dtype=torch.int32, device=msa.device)
-    # the prologue clears the overflow word (no memset node), the guard reads it after the fused kernel
+    # a word of its own for every call (stream-ordered caching allocator: concurrent streams and graphs never share one; a captured graph keeps
+    # its address in its private pool, no allocation at replay). The prologue clears it (no memset node), the guard reads it after the kernel
+    ovf = torch.empty(1, dtype=torch.int32, device=msa.device)
+    _F16ACC_LAST_OVF[:] = [ovf]
     a2, bt, _stats, _mask16, bits = ext.opm_prologue_wide(
         m, mk, gam, bet, wa16, wb16, float(eps), False, None, False, f16sa=sa, f16sb=sb, f16ovf=ovf, **dkw
     )
