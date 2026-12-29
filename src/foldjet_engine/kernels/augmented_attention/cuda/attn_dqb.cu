@@ -37,6 +37,9 @@ using namespace tmn; using namespace tmn::sm90;
 #define QWID DHP
 #endif
 constexpr int G = 3, BN = 64, QB = 64, DH = DHP, QW = QWID, DM = ROW_WIDTH;
+#ifndef PDLT
+#define PDLT 0                   // 1: each CTA lets the next grid (attn_dkv -DPDLW=1, a programmatic dependent launch) launch at its start: dK / dV
+#endif                           // CTAs fill the SMs this pass leaves idle in its last wave (cf 9c4de55c #1217 idea, scheduling only)
 #ifndef RSPLIT
 #define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: three
 #endif                           // producer warps, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
@@ -138,6 +141,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     fence_barrier_init();
   }
   __syncthreads();
+  if (PDLT) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
   if (is_prod) {
     if (RSPLIT) setmaxnreg_dec<PRODREG>();

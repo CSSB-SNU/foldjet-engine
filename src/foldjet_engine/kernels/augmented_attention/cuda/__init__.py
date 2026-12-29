@@ -42,6 +42,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ... import _pdl
 from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
 _dir = Path(__file__).parent
@@ -58,6 +59,17 @@ _APB_RSPLIT = "RSPLIT=0"
 # the forked pair backward holds 66-124 SMs beside it, and CTAs that hold the rest for several jobs cost the training step up to 1 % at
 # 16 heads, d_pair 128, L512 / 768, although the pass alone is faster (H100, graph, L2 flush). The same bits either way.
 _APB_DKV_JOBS = ("PERSIST=0", "HFIRST=0")
+#: The token DiT backward's dQ + dbias pass and its dK / dV partner as a programmatic dependent pair (FOLDJET_ENGINE_H100_PDL, ``kernels/_pdl.py``;
+#: idea of colabfold-cuda tok90 9c4de55c #1217: what does not depend on the kernel before runs before griddepcontrol.wait): ``attn_dqb -DPDLT=1``
+#: lets ``attn_dkv -DPDLW=1`` launch at its start, and dK / dV (which reads only what attn_dqb's predecessors wrote and writes nothing attn_dqb
+#: touches) fills the SMs attn_dqb's last wave leaves idle; its one wait is before it exits. dK / dV is queued right after dQ (before the chunk
+#: sum, which it does not read). Scheduling only: the same bits. Read at call time (a benchmark flips it).
+ATTN_PDL = _pdl.enabled()
+BWD_PDL_DQB: tuple[str, ...] = ("PDLT=1",)
+BWD_PDL_DKV: tuple[str, ...] = ("PDLW=1",)
+#: The same pair in AttentionPairBias's backward (``apb_backward``) up to this length: beyond it dK / dV, started early, takes SMs from the
+#: pair backward forked beside it (H100, d_pair 128, 16 heads, train step: L128 -3.5 %, L256 -6 %, L384 -3.8 %, L512 +1.6 to +2.7 %, L768 +3.4 %)
+APB_BWD_PDL_MAXL = 384
 
 
 @functools.lru_cache(maxsize=None)
@@ -183,10 +195,12 @@ def apb_backward(q, k, v, dob, bias, LSE, Dd, L, heads: int = 8, d: int = 384, a
     DQ, DK, DV = (torch.empty_like(q, **opts) for _ in range(3))
     DB = torch.empty(heads, L, L, device=q.device, dtype=torch.float32)
     defs = _apb_training_defs(heads, d)
-    _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}",)).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
+    # dK / dV as the dQ pass's programmatic dependent (``ATTN_PDL``, ``APB_BWD_PDL_MAXL``; ``after_dqb`` only forks a side stream)
+    pdl = ATTN_PDL and L <= APB_BWD_PDL_MAXL
+    _ext("attn_dq", defs + (f"APB_KS={_APB_KS['dq']}", *(BWD_PDL_DQB if pdl else ()))).apb_dqb(q, k, v, dob, bias, LSE, Dd, DQ, DB)
     if after_dqb is not None:
         after_dqb(DB)
-    _ext("attn_dkv", _apb_dkv_defs(heads, d)).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
+    _ext("attn_dkv", _apb_dkv_defs(heads, d) + (BWD_PDL_DKV if pdl else ())).attn_dkv(q, k, v, dob, bias, None, LSE, Dd, DK, DV, DB)
     return DQ, DK, DV, DB
 
 
@@ -447,9 +461,13 @@ def backward(qs, kb, vb, dob, bb, km, lse, dd, A, L, nh=H, dh=D):
     ld = fwd_defs(nh, dh)
     if A % 3 == 0:  # dbias in the dQ pass (which writes every element of dbc)
         dbc = torch.empty(dqb_chunks(A, nh, L), nh, L, L, device=qs.device, dtype=torch.float32)
-        _ext("attn_dqb", ld).attn_dqb(qs, kb, vb, dob, bb, km, lse, dd, dq, dbc)
+        pdl = ATTN_PDL
+        _ext("attn_dqb", (*ld, *(BWD_PDL_DQB if pdl else ()))).attn_dqb(qs, kb, vb, dob, bb, km, lse, dd, dq, dbc)
+        if pdl:  # right after dQ (DBIAS=0 does not read its dbias argument)
+            _ext("attn_dkv", ("DBIAS=0", *ld, *BWD_PDL_DKV)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, dbc)
         db = dqb_sum(dbc)
-        _ext("attn_dkv", ("DBIAS=0", *ld)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, db)
+        if not pdl:
+            _ext("attn_dkv", ("DBIAS=0", *ld)).attn_dkv(qs, kb, vb, dob, bb, km, lse, dd, dk, dv, db)
         return dq, dk, dv, db
     # dbias by per-sample L2 atomics in the dK / dV pass (transposed)
     _ext("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *dq_defs(nh, dh))).attn_dq(qs, kb, vb, dob, bb, km, lse, dd, dq)
@@ -604,6 +622,9 @@ def prebuild(target, rows):
             for e in empty:
                 ext("attn_dqb", (*fd, *e))
                 ext("attn_dkv", ("DBIAS=0", *fd, *e))
+                if not e:  # the programmatic dependent pair (ATTN_PDL; A % 3 == 0, never the empty-token A = 5 builds)
+                    ext("attn_dqb", (*fd, *BWD_PDL_DQB))
+                    ext("attn_dkv", ("DBIAS=0", *fd, *BWD_PDL_DKV))
                 ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e))
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e))
@@ -621,6 +642,10 @@ def prebuild(target, rows):
                 if dh <= 48:  # (64-wide heads: token_dit_train._fuse90)
                     ext("attn_dqb", (*fd, *e, q))
                 ext("attn_dkv", ("DBIAS=0", *fd, *e, q))
+                if not e:  # the programmatic dependent pair (ATTN_PDL; A % 3 == 0, never the empty-token A = 5 builds)
+                    if dh <= 48:
+                        ext("attn_dqb", (*fd, *BWD_PDL_DQB, q))
+                    ext("attn_dkv", ("DBIAS=0", *fd, *BWD_PDL_DKV, q))
                 ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e, q))
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e, q))
@@ -654,6 +679,8 @@ def prebuild(target, rows):
                 ext("attn_fwd", (*td, f"APB_KS={_APB_KS['fwd']}"))
                 ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}"))
                 ext("attn_dkv", _apb_dkv_defs(heads, d))
+                ext("attn_dq", (*td, f"APB_KS={_APB_KS['dq']}", *BWD_PDL_DQB))  # the programmatic dependent pair (ATTN_PDL)
+                ext("attn_dkv", _apb_dkv_defs(heads, d) + BWD_PDL_DKV)
         # AttentionPairBias with float32 activations: the TF32 core (attn_tf32.cu) at the padded layout of each head shape (head width 48
         # / 64 stay, every other width pads to 32): the forward / inference build, and the backward build for a layout some train row has
         # (every layout has train rows)

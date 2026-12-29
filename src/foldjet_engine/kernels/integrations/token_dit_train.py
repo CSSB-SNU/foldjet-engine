@@ -1344,9 +1344,15 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         # rows, in a fixed order (bitwise repeatable). The per-sample variant below writes an [A, H, L, L] fp32 buffer (1.8 GB at A48
         # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce. (dbc is written, not added to: no memset)
         dbc = torch.empty(sm90.dqb_chunks(A, H, L), H, L, L, device=qs.device, dtype=torch.float32)
-        core("attn_dqb", (*bf_defs, *empty_defs), 1).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
+        pdl = sm90.ATTN_PDL  # dK / dV as attn_dqb's programmatic dependent, queued before the chunk sum (sm90.ATTN_PDL; the same bits)
+        core("attn_dqb", (*bf_defs, *empty_defs, *(sm90.BWD_PDL_DQB if pdl else ())), 1).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
+        if pdl:
+            core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs, *sm90.BWD_PDL_DKV), 2).attn_dkv(
+                qs, k, v, dob, bias, km, lse, dd, dk, dv, dbc
+            )
         dbn = sm90.dqb_sum(dbc)
-        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
+        if not pdl:
+            core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
         return dq, dk, dv, (dbn.mul_(1.0 / LOG2E) if dbf32 else dbn.to(torch.bfloat16))
     else:
         core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs), 1).attn_dq(

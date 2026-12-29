@@ -38,6 +38,9 @@ using namespace tmn; using namespace tmn::sm90;
 #ifndef NISS
 #define NISS 3
 #endif
+#ifndef PDLT
+#define PDLT 0                   // 1: each CTA lets the next grid (attn_dkv -DPDLW=1, a programmatic dependent launch) launch at its start (cf 9c4de55c
+#endif                           // #1217 idea, scheduling only; see attn_dkv.cu PDLW)
 #ifndef RSPLIT
 #define RSPLIT 1                 // setmaxnreg split: the producer is a whole warpgroup that gives its registers to the consumers (0: one producer
 #endif                           // warp, every thread keeps the launch allocation: C7512 + spills in the backward kernels)
@@ -193,6 +196,7 @@ attn_dq_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ C
   }
   __syncthreads();
   if (FCLS > 1) cluster_sync_all();
+  if (PDLT) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   const uint32_t rank = FCLS > 1 ? cluster_rank() : 0;
 
   if (is_prod) {
