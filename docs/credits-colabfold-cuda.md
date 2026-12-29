@@ -234,3 +234,16 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   bf16 output, LSE written. Not taken: E8 / e4m3 forms, the u8 gate, environment switches of cf
 - contributors of the upstream file's history: sokrypton <so3@mit.edu> (36 commits), bio-rat (2), Claude (1); `Co-authored-by` trailers: sokrypton,
   BIO-RAT, Stanislav S Moroz, Danial Gharaie, and the AI agents named in the trailers (Claude, Fable, ChatGPT)
+
+## OuterProductMean inference, the fp16-accumulating 3-warpgroup kernel (EXPERIMENTAL, opt-in, device code copied)
+
+- upstream: `af3/src/opm16fused90.cuh`: `opm16Fused3WgK` (`opm16Fused3WgBody<false>`, its `Lay3`, `mmaN256_f16`), its approximation gate
+  (`canRun3Wg`: `--approx >= 1`) and the operand scale of `trunk.cuh` (shift = ceil(log2(S / 32)) split between L and R), @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/integrations/csrc/opm_fused_cf3wg.cuh` (`opm_fused_infer_f16acc`; the wide prologue writes the scaled fp16 operands under
+  the build define `FJE_OPM_F16ACC`), switched on only by `FOLDJET_ENGINE_OPM_F16ACC=1`; off, nothing of it is built or run
+- changed (marked `[fje]`): this engine's [i][c][s] left operand by a 3-D TMA box, the pair divisor from the mask bit rows, this engine's normalisation
+  order, a bf16 update + bf16 residual, a separate output; the overflow word is a caller-given int32 cleared by the prologue; upstream's whole-pass rerun (PV_HACC_OFF) is replaced by a
+  guard kernel on the same stream, `opm16FusedK<true>` (opm_fused_cf.cuh, PDL), a no-op unless the word is set, then the fp32-sum recompute of the call
+  on the same fp16 operands, so it is captured in CUDA graphs (`FOLDJET_ENGINE_OPM_F16ACC_GUARD`, default on); taken only at depth >= 1024 and
+  length >= 384 (`FOLDJET_ENGINE_OPM_F16ACC_MIN_S` / `_MIN_N`), where it is faster than the main route
+- contributors of the upstream file's history: see the entry of `opm16FusedK` above

@@ -421,6 +421,27 @@ CF_DEPTHS: dict[int, int] = {64: 0, 192: 128, 384: 640, 512: 640, 640: 640}
 CF_DEPTH_DEFAULT = 512
 CF_ROUTE = True  # A/B switch
 
+#: EXPERIMENTAL, opt-in, inference only (H100, d_msa 64, d_pair 128): colabfold-cuda's approximation-gated 3-warpgroup outer product
+#: (csrc/opm_fused_cf3wg.cuh, upstream `--approx >= 1`): the first product accumulates in fp16 on operands scaled by 2^-ceil(log2(S / 32)).
+#: Off by default (the output is then bit-identical to the routes above). F16ACC_GUARD (default on): a guard kernel launched behind it on the
+#: same stream (PDL) returns at once unless an update was not finite, and then recomputes the call with fp32 sums (csrc/opm_fused_cf.cuh,
+#: opm16FusedK<true>); no host sync, so it is captured into CUDA graphs. Off: an overflow leaves inf / NaN in the output (testing only).
+#: Gate (measured, H100): the form is taken only at padded depth >= F16ACC_MIN_S and length >= F16ACC_MIN_N, where it beats the main route.
+F16ACC = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC", "0") == "1"
+F16ACC_GUARD = os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_GUARD", "1") == "1"
+F16ACC_MIN_S = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_S", "1024"))
+F16ACC_MIN_N = int(os.environ.get("FOLDJET_ENGINE_OPM_F16ACC_MIN_N", "384"))
+_F16ACC_LAST_OVF: list[torch.Tensor] = []  # the last call's overflow word (tests read it)
+
+
+def _f16acc_scales(s: int) -> tuple[float, float, float]:
+    """(scale of A2, scale of BT, up): colabfold-cuda's shift = ceil(log2(S / 32)) split between the operands (opm16fused90 / trunk.cuh)."""
+    import math
+
+    shift = math.ceil(math.log2(s / 32)) if s > 32 else 0
+    sl = shift // 2
+    return 2.0**-sl, 2.0 ** -(shift - sl), 2.0**shift
+
 
 def _fused_route(a2) -> int:
     """a2 [L * 32, S]"""
@@ -497,6 +518,7 @@ def _ext(
     fused: bool = False,
     arch: str | None = None,
     fp8: bool = False,
+    f16acc: bool = False,
 ):
     """This repo's fused OPM kernels for the current card: `csrc/opm_epilogue.cu` (sm_90a) or
     `csrc/sm100/opm_sm100.cu` (sm_100a, the same kernels and signatures on tcgen05 / TMEM).
@@ -518,6 +540,8 @@ def _ext(
         key += "_fused"
     if fp8 and not sm100:
         key += "_fp8"
+    if f16acc and not sm100 and not wide:  # EXPERIMENTAL opt-in (F16ACC): fp16 A2 / BT + colabfold-cuda's fp16-accumulating fused kernel
+        key += "_f16acc"
     if wide and not sm100:
         key += f"_{cm}_{cz}"
     if key in _EXT:
@@ -543,6 +567,8 @@ def _ext(
             suffix += "_fused"
         if fp8:
             suffix += "_fp8"
+        if f16acc and not wide:
+            suffix += "_f16acc"
         if wide:
             suffix += f"_{cm}_{cz}"
         _EXT[key] = load(
@@ -553,7 +579,8 @@ def _ext(
             + (["-DMINIWORLD_OPM_EPILOGUE_TMA_OVERLAP=1"] if epi_tma else [])
             + (["-DMINIWORLD_OPM_EPILOGUE_TMA_HALF=1"] if epi_half else [])
             + (["-DMINIWORLD_OPM_FUSED=1"] if fused and not wide else [])
-            + (["-DMINIWORLD_OPM_FP8=1"] if fp8 else []),
+            + (["-DMINIWORLD_OPM_FP8=1"] if fp8 else [])
+            + (["-DFJE_OPM_F16ACC=1"] if f16acc and fused and not wide else []),
             extra_cflags=["-O3"],
         )
     return _EXT[key]
@@ -753,6 +780,63 @@ def _forward_sm100(ext, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, save
     return z, m, mk, bits, a2, bt, stats, o
 
 
+def _f16acc_eligible(s: int, n: int, cm: int, cz: int, training: bool, pbias, device) -> bool:
+    """F16ACC (opt-in): inference at d_msa 64 / d_pair 128 on the H100, no projection biases, depths the fused kernel serves (S % 128, <= 4096)."""
+    return (
+        F16ACC
+        and not training
+        and (cm, cz) == (CM, CZ)
+        and pbias is None
+        and s % 128 == 0
+        and 128 <= s <= 4096
+        and n % 64 == 0
+        and s >= F16ACC_MIN_S
+        and n >= F16ACC_MIN_N
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    )
+
+
+def _forward_f16acc(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, dmin, doff):
+    """EXPERIMENTAL (F16ACC): the wide prologue writing fp16 A2 / BT scaled by 2^-shA / 2^-shB, then colabfold-cuda's fp16-accumulating
+    3-warpgroup kernel (`opm_fused_infer_f16acc`), and with F16ACC_GUARD its graph-safe guard (fp32 recompute when an update is not finite)."""
+    bf = torch.bfloat16
+    m = msa[0].contiguous()
+    s = m.shape[0]
+    ext = _ext(msa.device, native=True, tma=False, fused=True, f16acc=True)
+    mk = mask[0].contiguous()
+    if mk.dtype != torch.bool:
+        mk = mk != 0
+    from foldjet_engine.kernels import _capture
+
+    gam, bet, wa16, wb16, wo16, ob = _capture.param_forms(
+        "opm_f16acc_infer",
+        [lnw, lnb, wa, wb, wo, bo],
+        lambda: (
+            lnw.detach().float().contiguous(),
+            lnb.detach().float().contiguous(),
+            wa.detach().to(bf).contiguous(),
+            wb.detach().to(bf).contiguous(),
+            wo.detach().to(torch.float16).contiguous(),  # colabfold-cuda's fp16 weight, k = (c, e)
+            bo.detach().to(bf).float().contiguous(),
+        ),
+    )
+    wg = _capture.param_forms("opm_fused_w_ce", [wo], lambda: wo.detach().to(bf).contiguous()) if F16ACC_GUARD else None
+    sa, sb, up = _f16acc_scales(s)
+    dkw = {} if (dmin, doff) == (1.0, 0.0) else {"dmin": float(dmin), "doff": float(doff)}
+    # a word of its own for every call (stream-ordered caching allocator: concurrent streams and graphs never share one; a captured graph keeps
+    # its address in its private pool, no allocation at replay). The prologue clears it (no memset node), the guard reads it after the kernel
+    ovf = torch.empty(1, dtype=torch.int32, device=msa.device)
+    _F16ACC_LAST_OVF[:] = [ovf]
+    a2, bt, _stats, _mask16, bits = ext.opm_prologue_wide(
+        m, mk, gam, bet, wa16, wb16, float(eps), False, None, False, f16sa=sa, f16sb=sb, f16ovf=ovf, **dkw
+    )
+    z = ext.opm_fused_infer_f16acc(a2, bt, bits, wo16, ob, residual, int(after), up, ovf, wguard=wg, **dkw)
+    ctx.save_o = False
+    ctx.after = bool(after)
+    ctx.eps = eps
+    return z
+
+
 def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residual, save_stats, after, pbias=None, dmin=1.0, doff=0.0):
     """The wide composition (d_msa 64 / 128 / 256, d_pair 128 / 256 / 384 / 512, either normalisation order): the persistent TMA prologue
     (LN + both projections + mask -> A2 / BT, the statistics and the exact mask count), cuBLAS for the grouped outer product,
@@ -764,6 +848,9 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
     fused = _fused_enabled(m.shape[0], n, training=save_stats, cm=cm, cz=cz) and torch.cuda.get_device_capability(msa.device) == (9, 0)
     product_route = fused and _product_route_deep(m.shape[0], save_stats) and not save_o
     fused = fused and not product_route
+    f16acc = _f16acc_eligible(m.shape[0], n, cm, cz, save_stats, pbias, msa.device)
+    if f16acc:
+        return _forward_f16acc(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, dmin, doff)
     ext = _ext(msa.device, native=True, tma=False, cm=cm, cz=cz, fused=fused)
     mk = mask[0].contiguous()
     if mk.dtype != torch.bool:
@@ -917,6 +1004,7 @@ class _OpmMath(torch.autograd.Function):
             or pbias is not None
             or (path == "legacy" and _CUDA_PROLOGUE_FOR_LEGACY)
             or _wide_prologue_deep(msa.shape[1], save_stats)
+            or _f16acc_eligible(msa.shape[1], msa.shape[2], cm, cz, save_stats, pbias, msa.device)
         ):
             return _forward_wide(
                 ctx,

@@ -38,6 +38,17 @@
 #else
 #define OPM_F8_KPARAMS
 #endif
+#if defined(FJE_OPM_F16ACC)
+// EXPERIMENTAL, opt-in build (FOLDJET_ENGINE_OPM_F16ACC=1, never the default): the wide prologue writes A2 / BT as fp16 scaled by
+// 2^-shA / 2^-shB for colabfold-cuda's fp16-accumulating 3-warpgroup outer product (opm_fused_cf3wg.cuh, `opm_fused_infer_f16acc`).
+#if defined(MINIWORLD_OPM_FP8)
+#error "FJE_OPM_F16ACC and MINIWORLD_OPM_FP8 are separate builds"
+#endif
+#include <cuda_fp16.h>
+#define OPM_F16_KPARAMS , float f16sa, float f16sb, unsigned* f16ovf   // f16ovf: the overflow word, cleared here (graph-safe; no memset node)
+#else
+#define OPM_F16_KPARAMS
+#endif
 
 namespace {
 
@@ -931,8 +942,11 @@ __global__ __launch_bounds__(512, 1) void opm_prologue_tma_wide(
     const __grid_constant__ CUtensorMap wam, const __grid_constant__ CUtensorMap wbm,
     const __grid_constant__ CUtensorMap am, const __grid_constant__ CUtensorMap bm,
     const float* gamma, const float* beta, __nv_bfloat16* mask16, float* stats, unsigned* bits, const float* pbias,
-    int S, int N, int tiles, float eps OPM_F8_KPARAMS) {
+    int S, int N, int tiles, float eps OPM_F8_KPARAMS OPM_F16_KPARAMS) {
   using namespace opm_pro_tma;
+#if defined(FJE_OPM_F16ACC)
+  if (f16ovf != nullptr && blockIdx.x == 0 && threadIdx.x == 0) *f16ovf = 0u;   // the previous call's guard has finished (stream order)
+#endif
   using C = opm_pro_wide::Cfg<CMT>;
   constexpr int KB = C::KB, NST = C::NST, XT = C::XT, TT = C::TT, MT = C::MT;
   extern __shared__ __align__(1024) unsigned char raw_[];
@@ -1164,6 +1178,9 @@ __global__ __launch_bounds__(512, 1) void opm_prologue_tma_wide(
         asm volatile("cp.async.bulk.commit_group;":::"memory");
       }
 #else
+#if defined(FJE_OPM_F16ACC)
+      const float f16s = cw < 2 ? f16sa : f16sb;   // accumulator rows 0..31: A2's channels, 32..63: BT's
+#endif
 #pragma unroll
       for (int k = 0; k < 16; ++k) {
         int col = k * 8 + (lane % 4) * 2, ch = cw * 16 + lane / 4, h = col / 64, cc = col % 64;
@@ -1173,8 +1190,13 @@ __global__ __launch_bounds__(512, 1) void opm_prologue_tma_wide(
           acc[k * 4] += pb_lo * k0; acc[k * 4 + 1] += pb_lo * k1;
           acc[k * 4 + 2] += pb_hi * k0; acc[k * 4 + 3] += pb_hi * k1;
         }
+#if defined(FJE_OPM_F16ACC)
+        *reinterpret_cast<__half2*>(out + wg::off_n(64, 0, ch, cc / 8) + cc % 8) = __floats2half2_rn(acc[k * 4] * f16s, acc[k * 4 + 1] * f16s);
+        *reinterpret_cast<__half2*>(out + wg::off_n(64, 0, ch + 8, cc / 8) + cc % 8) = __floats2half2_rn(acc[k * 4 + 2] * f16s, acc[k * 4 + 3] * f16s);
+#else
         *reinterpret_cast<__nv_bfloat162*>(out + wg::off_n(64, 0, ch, cc / 8) + cc % 8) = __floats2bfloat162_rn(acc[k * 4], acc[k * 4 + 1]);
         *reinterpret_cast<__nv_bfloat162*>(out + wg::off_n(64, 0, ch + 8, cc / 8) + cc % 8) = __floats2bfloat162_rn(acc[k * 4 + 2], acc[k * 4 + 3]);
+#endif
       }
       wg::proxy_fence(); sync();
       if (lane == 0 && cw == 0) {
@@ -3043,6 +3065,9 @@ std::vector<torch::Tensor> opm_prologue_wide(torch::Tensor m, torch::Tensor mask
 #if defined(MINIWORLD_OPM_FP8)
                                              , c10::optional<torch::Tensor> f8q = c10::nullopt, c10::optional<torch::Tensor> f8amax = c10::nullopt, bool f8t = false
 #endif
+#if defined(FJE_OPM_F16ACC)
+                                             , double f16sa = 1.0, double f16sb = 1.0, c10::optional<torch::Tensor> f16ovf = c10::nullopt
+#endif
                                              ) {
   using Cf = opm_pro_wide::Cfg<CM_MSA>;
   TORCH_CHECK(m.is_cuda() && m.is_contiguous() && m.scalar_type() == torch::kBFloat16 && m.dim() == 3 && m.size(2) == CM_MSA,
@@ -3061,7 +3086,11 @@ std::vector<torch::Tensor> opm_prologue_wide(torch::Tensor m, torch::Tensor mask
               "FP8 OPM prologue: f8q fp32 [2] (1 / scale of A2, BT), f8amax fp32 [>= 2]");
   auto a = torch::empty({(long)N * CH, S}, m.options().dtype(at::kFloat8_e4m3fn)), b = torch::empty_like(a), mk = torch::empty({S, N}, m.options());
 #else
+#if defined(FJE_OPM_F16ACC)
+  auto a = torch::empty({(long)N * CH, S}, m.options().dtype(torch::kHalf)), b = torch::empty_like(a), mk = torch::empty({S, N}, m.options());
+#else
   auto a = torch::empty({(long)N * CH, S}, m.options()), b = torch::empty_like(a), mk = torch::empty({S, N}, m.options());
+#endif
 #endif
   auto norm = torch::empty({N, N}, fo);
   auto stats = torch::empty(save_stats ? std::vector<int64_t>{S, N, 2} : std::vector<int64_t>{0}, fo);
@@ -3116,11 +3145,19 @@ std::vector<torch::Tensor> opm_prologue_wide(torch::Tensor m, torch::Tensor mask
               "wide OPM prologue: pbias fp32 [2 x 32] (the left | right projection biases)");
   const float* pbp = pbias ? pbias->data_ptr<float>() : nullptr;
   int tiles = N * (S / 128), s_arg = S, n_arg = N; float ep = float(eps);
+#if defined(FJE_OPM_F16ACC)
+  float f16a = float(f16sa), f16b = float(f16sb);
+  unsigned* f16o = f16ovf.has_value() ? reinterpret_cast<unsigned*>(f16ovf->data_ptr<int>()) : nullptr;
+#endif
 #if defined(MINIWORLD_OPM_FP8)
   const float* f8qp = f8q->data_ptr<float>(); float* f8ap = f8amax->data_ptr<float>();
   void* args[] = {&xm, &mm, &wam, &wbm, &am, &bm, &gp, &bp, &mp, &sp, &bitp, &pbp, &s_arg, &n_arg, &tiles, &ep, &f8qp, &f8ap, &amt, &bmt, &f8tr_arg};
 #else
-  void* args[] = {&xm, &mm, &wam, &wbm, &am, &bm, &gp, &bp, &mp, &sp, &bitp, &pbp, &s_arg, &n_arg, &tiles, &ep};
+  void* args[] = {&xm, &mm, &wam, &wbm, &am, &bm, &gp, &bp, &mp, &sp, &bitp, &pbp, &s_arg, &n_arg, &tiles, &ep
+#if defined(FJE_OPM_F16ACC)
+                  , &f16a, &f16b, &f16o
+#endif
+  };
 #endif
   int grid = std::min(tiles, mw::sm_count());
   C10_CUDA_CHECK(cudaLaunchKernel(reinterpret_cast<const void*>(kernel), dim3(grid), dim3(512), args, Cf::SMEM,
@@ -3420,6 +3457,9 @@ __global__ __launch_bounds__(384, 1) void opm_fused_kernel(
 }
 #include "opm_fused_t64.cuh"
 #include "opm_fused_cf.cuh"
+#if defined(FJE_OPM_F16ACC)
+#include "opm_fused_cf3wg.cuh"
+#endif
 }  // namespace opm_fused
 
 torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wperm, torch::Tensor bias,
@@ -3461,8 +3501,8 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     p.tilesI = (int)((N + 15) / 16); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
     p.dmin = (float)dmin; p.doff = (float)doff; p.after = after != 0;
     static bool ready = false;
-    if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
-    cf16::opm16FusedK<<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
+    cf16::opm16FusedK<false><<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return z;
   }
@@ -3531,6 +3571,80 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return z;
 }
+#if defined(FJE_OPM_F16ACC)
+// EXPERIMENTAL (FOLDJET_ENGINE_OPM_F16ACC=1): colabfold-cuda's fp16-accumulating 3-warpgroup outer product (opm_fused_cf3wg.cuh) on the f16
+// A2 / BT of this build's wide prologue (scaled there by 2^-shA, 2^-shB); up = 2^(shA + shB). wo16: fp16 [128, 1024] in k = (c, e) order.
+// ovf (int32 [1], optional): set to 1 where an update is not finite (cleared by the prologue). wguard (bf16 [128, 1024], k = (c, e)): launch the
+// graph-safe guard cf16::opm16FusedK<true> behind it (PDL): a no-op unless ovf is set, then the call recomputed with fp32 sums into the same z.
+torch::Tensor opm_fused_infer_f16acc(torch::Tensor a2, torch::Tensor bt, torch::Tensor bits, torch::Tensor wo16, torch::Tensor bias,
+                                     c10::optional<torch::Tensor> residual, int64_t after, double up, c10::optional<torch::Tensor> ovf,
+                                     double dmin = 1.0, double doff = 0.0, c10::optional<torch::Tensor> wguard = c10::nullopt) {
+  using namespace opm_fused;
+  TORCH_CHECK(a2.is_cuda() && a2.scalar_type() == torch::kHalf && a2.is_contiguous() && a2.dim() == 2 && bt.sizes() == a2.sizes() && bt.is_contiguous()
+              && bt.scalar_type() == torch::kHalf, "a2 / bt: contiguous fp16 [N * 32, S]");
+  const long rows = a2.size(0), S = a2.size(1), N = rows / CH;
+  TORCH_CHECK(rows % CH == 0 && N % 8 == 0 && S % 64 == 0 && S >= 64, "f16acc OPM: N % 8, S % 64");
+  TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N && bits.size(1) % 4 == 0, "bits: int32 [N, S / 32]");
+  TORCH_CHECK(wo16.scalar_type() == torch::kHalf && wo16.is_contiguous() && wo16.numel() == 128 * 1024, "wo16: fp16 [128, 1024]");
+  TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.numel() == 128, "bias: fp32 [128]");
+  if (residual.has_value())
+    TORCH_CHECK(residual->scalar_type() == torch::kBFloat16 && residual->is_contiguous() && residual->numel() == N * N * 128, "residual: bf16 [1, N, N, 128]");
+  if (ovf.has_value()) TORCH_CHECK(ovf->scalar_type() == torch::kInt32 && ovf->is_cuda() && ovf->numel() >= 1, "ovf: int32 [1]");
+  if (wguard.has_value())
+    TORCH_CHECK(ovf.has_value() && wguard->scalar_type() == torch::kBFloat16 && wguard->is_contiguous() && wguard->numel() == 128 * 1024,
+                "wguard: bf16 [128, 1024] in k = (c, e) order, with ovf");
+  auto z = torch::empty({1, N, N, 128}, a2.options().dtype(torch::kBFloat16));
+  cf3wg::Params p{};
+  auto enc3 = [&](CUtensorMap* map, void* ptr, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t s1, uint64_t s2, uint32_t b0, uint32_t b1, uint32_t b2) {
+    uint64_t dims[3] = {d0, d1, d2}, strides[2] = {s1, s2};
+    uint32_t box[3] = {b0, b1, b2}, es[3] = {1, 1, 1};
+    auto rc = tma_encode()(map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, ptr, dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    TORCH_CHECK(rc == CUDA_SUCCESS, "f16acc OPM TMA encode: ", int(rc));
+  };
+  enc3(&p.mL, a2.data_ptr(), S, N, 32, (uint64_t)S * 64, (uint64_t)S * 2, 64, 8, 8);
+  enc3(&p.mR, bt.data_ptr(), S, rows, 1, (uint64_t)S * 2, (uint64_t)S * 2 * rows, 64, 128, 1);
+  enc3(&p.mW, wo16.data_ptr(), 1024, 128, 1, 2048, 2048 * 128, 64, 128, 1);
+  p.bias = bias.data_ptr<float>(); p.bits = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+  p.residual = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
+  p.z = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
+  p.ovf = ovf.has_value() ? reinterpret_cast<unsigned*>(ovf->data_ptr<int>()) : nullptr;
+  p.n = (int)N; p.Sp = (int)S; p.bw = (int)bits.size(1);
+  p.tilesI = (int)((N + 23) / 24); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
+  p.dmin = (float)dmin; p.doff = (float)doff; p.up = (float)up; p.after = after != 0;
+  static bool ready = false;
+  if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf3wg::opm16Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, cf3wg::Lay3::SMEM)); ready = true; }
+  cf3wg::opm16Fused3WgK<<<std::min(mw::sm_count(), p.tiles), 512, cf3wg::Lay3::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (wguard.has_value()) {   // graph-safe overflow guard: cf16::opm16FusedK<true> behind it (PDL), a no-op unless ovf is raised, then the fp32 recompute
+    cf16::Params g{};
+    g.mL = p.mL;   // the same fp16 A2 / BT maps (box {64, 8, 8} and {64, 128})
+    g.mR = p.mR;
+    {
+      uint64_t dims[3] = {1024, 128, 1}, strides[2] = {2048, 2048 * 128};
+      uint32_t box[3] = {64, 128, 1}, es[3] = {1, 1, 1};
+      auto rc = tma_encode()(&g.mW, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 3, wguard->data_ptr(), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+      TORCH_CHECK(rc == CUDA_SUCCESS, "f16acc OPM guard TMA encode: ", int(rc));
+    }
+    g.bias = p.bias; g.bits = p.bits; g.residual = p.residual; g.z = p.z; g.ovf = p.ovf; g.up = p.up;
+    g.n = p.n; g.Sp = p.Sp; g.bw = p.bw;
+    g.tilesI = (int)((N + 15) / 16); g.tilesJ = (int)(N / 8); g.tiles = g.tilesI * g.tilesJ;
+    g.dmin = p.dmin; g.doff = p.doff; g.after = p.after;
+    static bool gready = false;
+    if (!gready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); gready = true; }
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(std::min(mw::sm_count(), g.tiles)); cfg.blockDim = dim3(384); cfg.dynamicSmemBytes = cf16::Lay::SMEM;
+    cfg.stream = at::cuda::getCurrentCUDAStream();
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, cf16::opm16FusedK<true>, g));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return z;
+}
+#endif  // FJE_OPM_F16ACC
 #endif  // MINIWORLD_OPM_FUSED
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -3553,6 +3667,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(MINIWORLD_OPM_FP8)
         , py::arg("f8q") = py::none(), py::arg("f8amax") = py::none(), py::arg("f8t") = false
 #endif
+#if defined(FJE_OPM_F16ACC)
+        , py::arg("f16sa") = 1.0, py::arg("f16sb") = 1.0, py::arg("f16ovf") = py::none()
+#endif
         );
 #if defined(MINIWORLD_OPM_FP8)
   m.def("opm_dgrad_f8", &opm_dgrad_f8, "FP8 training: dO and dO^T as e4m3 / e5m2 bytes (+ dz/n, dbo)", py::arg("dz"), py::arg("norm"),
@@ -3568,5 +3685,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("opm_native_prologue_tma",&opm_native_prologue_tma,py::arg("m"),py::arg("mask"),py::arg("p"),py::arg("eps"),py::arg("save_stats"),py::arg("with_norm")=true,py::arg("dmin")=1.0,py::arg("doff")=0.0);
 #if defined(MINIWORLD_OPM_FUSED)
   m.def("opm_fused_infer", &opm_fused_infer, "fused outer product + projection (inference)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wperm"), py::arg("bias"), py::arg("residual") = py::none(), py::arg("after") = 0, py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("route") = 0);
+#if defined(FJE_OPM_F16ACC)
+  m.def("opm_fused_infer_f16acc", &opm_fused_infer_f16acc, "colabfold-cuda fp16-accumulating 3-warpgroup OPM (experimental)", py::arg("a2"), py::arg("bt"), py::arg("bits"), py::arg("wo16"), py::arg("bias"), py::arg("residual"), py::arg("after"), py::arg("up"), py::arg("ovf"), py::arg("dmin") = 1.0, py::arg("doff") = 0.0, py::arg("wguard") = py::none());
+#endif
 #endif
 }
