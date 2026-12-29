@@ -77,8 +77,11 @@ def test_pre_qkv_f16():
     x = torch.randn(M, 128, device="cuda").bfloat16()
     mod = torch.randn(M, 768, device="cuda").bfloat16() * 0.3
     mkv = torch.randn(M, 256, device="cuda").bfloat16() * 0.3
-    p = {"pre": k90._prep(torch.randn(512, 128, device="cuda") * 0.09, False).bfloat16().contiguous(), "bq": torch.randn(128, device="cuda"),
-         "bs": torch.randn(128, device="cuda")}
+    p = {
+        "pre": k90._prep(torch.randn(512, 128, device="cuda") * 0.09, False).bfloat16().contiguous(),
+        "bq": torch.randn(128, device="cuda"),
+        "bs": torch.randn(128, device="cuda"),
+    }
     for tile in (None, "auto"):
         k90._PRE_T[0] = tile
         try:
@@ -89,7 +92,7 @@ def test_pre_qkv_f16():
         assert torch.equal(a[1], b[1])  # gate
         for i in (0, 2, 3):
             ah, bh = a[i].float(), b[i].view(torch.float16).float()
-            assert ((ah - bh).abs() <= 2.0 ** -7 * ah.abs() + 1e-6).all()  # one bf16 vs one f16 rounding of the same fp32 value
+            assert ((ah - bh).abs() <= 2.0**-7 * ah.abs() + 1e-6).all()  # one bf16 vs one f16 rounding of the same fp32 value
 
 
 @pytest.mark.parametrize("cls", ["AtomDiTProtenix", "AtomDiTOpenFold3", "AtomDiTBoltz2", "AtomDiTRoseTTAFold3", "AtomDiTChai1"])
@@ -103,12 +106,36 @@ def test_module_modes(cls):
     assert ldh.CF_APPROX[0] == 0
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         base = m(**inputs).float()
+        ldh.CF_APPROX[0] = local.CFA_B16  # the default length gate (CF_MIN_N 2048) keeps N 1024 on main's path
+        try:
+            assert torch.equal(m(**inputs).float(), base)
+        finally:
+            ldh.CF_APPROX[0] = 0
         for mode in local.CFA_MODES:
-            ldh.CF_APPROX[0] = mode
+            ldh.CF_APPROX[0], gate, ldh.CF_MIN_N[0] = mode, ldh.CF_MIN_N[0], 0
             try:
                 out = m(**inputs).float()
             finally:
-                ldh.CF_APPROX[0] = 0
+                ldh.CF_APPROX[0], ldh.CF_MIN_N[0] = 0, gate
             assert torch.isfinite(out).all()
             assert ((out - base).abs().max() / base.abs().max()).item() < 2e-2, mode
         assert torch.equal(m(**inputs).float(), base)
+
+
+@pytest.mark.parametrize("cls", ["AtomDiTProtenix", "AtomDiTRoseTTAFold3"])
+def test_module_fp32_keeps_main(cls):
+    """fp32 blocks never take the approximate route, whatever the switch and the length gate say."""
+    from foldjet_engine.measure import config
+
+    cfg = config.Config(modules=(cls,), backends=("cuda",), dtypes=("float32",), modes=("eval",), lengths=(1024,), samples="all")
+    case = next(iter(config.cases(cfg)))
+    m = config.build(case, device=torch.device("cuda")).set_backend("cuda").eval()
+    inputs = config.inputs(case, m, device=torch.device("cuda"))
+    with torch.no_grad():
+        base = m(**inputs)
+        ldh.CF_APPROX[0], gate, ldh.CF_MIN_N[0] = 31, ldh.CF_MIN_N[0], 0
+        try:
+            out = m(**inputs)
+        finally:
+            ldh.CF_APPROX[0], ldh.CF_MIN_N[0] = 0, gate
+    assert torch.equal(out, base)

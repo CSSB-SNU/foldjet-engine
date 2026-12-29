@@ -63,6 +63,8 @@ STATS = {"calls": 0, "pre": 0, "post": 0, "fallbacks": 0, "why_save": 0, "why_tf
 #: the e4m3 pre) they are converted in torch, an accuracy-only route. ``CF_OVF[0]``: an optional int32 [1] counter of PVH redos.
 CF_APPROX: list = [int(__import__("os").environ.get("FOLDJET_CF_ATOM_APPROX", "0") or 0)]
 CF_OVF: list = [None]
+#: the route serves padded atom counts N >= CF_MIN_N only (FOLDJET_CF_ATOM_APPROX_MIN_N; measured: see c3/reports/e6.md)
+CF_MIN_N: list = [int(__import__("os").environ.get("FOLDJET_CF_ATOM_APPROX_MIN_N", "2048") or 0)]
 #: Boltz-2 (UP, ``post90_f8up``): the route needs at least this many (padded) atoms per sample. H100, CUDA graph, A = 5: the e4m3 block
 #: is 4 % slower at 512 / 1024 atoms (35.2 / 38.1 against 33.8 / 36.8 us), 24 / 16 / 18 % faster at 2048 / 4096 / 8192
 #: (49.0 / 83.9 / 143.0 against 64.2 / 99.9 / 175.1 us)
@@ -409,7 +411,8 @@ def _fwd(
         def trunks():
             return [_ld._trunk(pair[g : g + 1], n).contiguous() for g in range(groups)]
 
-        cfm = 0 if save else CF_APPROX[0]  # the opt-in approximate attention (default 0: off; inference only)
+        # the opt-in approximate attention (default 0: off): bf16 inference only (fp32 blocks and training keep main's path), padded N >= CF_MIN_N
+        cfm = 0 if (save or tf32 or n < CF_MIN_N[0]) else CF_APPROX[0]
         cf16 = bool(cfm & local.CFA_F16) and not tf32 and not slide and "pre" not in f8  # q / k / v stored f16 by the pre kernel
         pb = local.pair_bias_mma_h if cfm & local.CFA_B16 else local.pair_bias_mma
 
