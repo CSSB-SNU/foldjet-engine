@@ -772,3 +772,19 @@ FoldJet side: `connector.fine_bucket()` (16 instead of 64 when `FJE_TRIATTN_FINE
 | BindCraft2 384 | 384 | 513.7 / 500.9 / 514.5 | 489.0 / 488.8 / 488.7 (`AF2_FUSED_128`) |
 
 The Boltz-2 step gains from `FINE` only together with the row-padded d128 TriMul route (the TriMul training path pads to 128 either way); BoltzDesign1 (`boltzdesign.py` install) has the same hook but was not timed.
+
+
+### colabfold-cuda's approximate exponentials in the cf cores (opt-in, not served; agent e1, 2026-12-29)
+`FJE_TRIATTN_CF_EXPF` = 1 / 2 / 3 / 6 / 14 / 16 / 24 / 25 / 28 builds `core_stream` / `core_short` with that upstream EXP_FMA form (`triattn_cf_expf.cuh`, build
+define `CF_EXPF`); unset or 0: the exact cores (bit-identical to 64ad92e6e, checked on 141 inputs). fp32 P V sums with every form. Error against fp64 (L 64 - 1024,
+8 input families, 3 seeds; max over cases): the partial-polynomial forms 1 / 2 / 3 / 6 / 14 / 16 rms <= 1.19x the exact core, all GREEN; the #279 fold (25) rms
+<= 3.1x, all GREEN; the #192s fold (24) rms <= 9.6x (1.8e-2 at random logits), YELLOW on random / masked / outlier-V inputs; P6 (28) rms <= 29x, YELLOW / RED.
+Core alone (L 384 - 1024, 3 jobs): 24 / 28 0.80 - 0.84, 25 0.87 - 0.90, 2 0.93 - 0.95, 14 0.94 - 0.96, 1 0.98. Modules (d_pair 128, eval): TriangleAttention(AF3)
+L 512 / 1024 with 25: -5.5 / -7.8 %, with 24: -9.6 / -13 %; PairformerBlock L 512 / 768 with 25: -4.0 / -5.0 %, with 24: -6.4 / -8.3 %. Inference only (fp16
+arguments to the exponential; training keeps fp32 logits and softmax). Report: cf-bringin/c3/reports/e1.md.
+Follow-up (e1): module accuracy against fp64 with the harness rule (TriangleAttention / AF3 every d_pair at L 128 - 512 (d_pair 64 / 128 to 768), PairformerBlock
+L 128 - 512; harness inputs, wide4 / wide8 weights, V outlier channels, padded masks; 3 seeds): form 25 has the exact cores' lights on every TriangleAttention case
+(GREEN / YELLOW / RED counts equal, worst error x1.6 of the exact core's); PairformerBlock, whose exact core already sits at its tolerance, 5 cases GREEN -> YELLOW
+and 3 YELLOW -> GREEN of 240. Gate `CF_EXPF_GATED_STREAM_MAXL` = 320: the gated calls on core_stream up to L 320 keep the exact exponentials (form 25 was
+0 - 6 % slower there in the module). d_pair-128 path and PairformerBlock (protenix) L 128 - 1536: 0.90 - 0.99 of the exact; 16- and 64-channel heads are not
+on the cf cores (unchanged).

@@ -199,3 +199,15 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - measured and not taken (scheduling-only forms of 9c4de55c / 4b8dd07f #1226 in `attn_fwd.cu`; patch kept outside the tree): the next bias tile
   read under the P V product (spills: the forward keeps q in registers at 104 registers), per-warpgroup q barriers (neutral), K / V not waiting for
   the parked q (2-3 % slower), the forward as a programmatic dependent with pre-wait bias tiles (neutral after cuBLAS)
+
+## TriangleAttention cf cores: approximate exponentials, opt-in for measurement (H100, device code; agent e1)
+
+- upstream: `af3/src/flash90.cuh` @ 147b299c2480468cd6f58784368d408c1cdc2853 -- `ex2h2Fma`, `ex2h2Fast`, `ex2h2Fast3`, `ex2h2Mid`, `ex2h2Quad8`, `useExpFma`,
+  `evalExpH2` (EXP_FMA 1 / 2 / 3 / 6 / 14 / 16: `AF3_FL90_EXPFMA`, `AF3_FL_S16_EF` / `S8_EF` / `D16_EF` / `AF3_LONG_EF`), `ex2h2Fold192s` (#192s, P4 and P6),
+  `ex2h2Fold279` (#279), the fold intercepts of `foldB192s` / `foldB279` (EXP_FMA 24 / 25 / 28), the peak shift by 6 and the fold's integer peak
+- engine: `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sources/triattn_cf_expf.cuh`, used by `triattn_stream_cf.cuh` / `triattn_short_cf.cuh` under the
+  build define `CF_EXPF` (loader switch `FJE_TRIATTN_CF_EXPF`, default 0 = the exact cores, unchanged); not served by default
+- changed: the logits are not pre-scaled in the engine, so the argument is one fused multiply-add S c + nm and the fold runs at c = 0 with the integer peak in nm
+  (one more HFMA2 a pair than upstream; no |c| <= 1000 limit and no rerun); fp32 P V sums with every form (upstream pairs EF 24 / 28 with fp16 sums in the stream
+  kernels)
+- contributors: as for the 4 x 3 core (the same file)
