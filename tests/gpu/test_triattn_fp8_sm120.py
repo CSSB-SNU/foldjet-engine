@@ -138,7 +138,7 @@ def test_gates_and_models(f8):
     from foldjet_engine import fp8
 
     m = _make(128, 4)
-    mask = lambda n: torch.ones(1, n, dtype=torch.bool, device="cuda")  # noqa: E731
+    mask = lambda n: torch.ones(1, n, dtype=torch.bool, device="cuda")
     _on()
     x = torch.randn(1, 384, 384, 128, device="cuda").bfloat16()
     _run(m, x, mask(384))
@@ -551,7 +551,7 @@ def test_d64_capture_before_calibration_runs_default(f8):
     assert torch.equal(out["y"], y_def)
 
 
-def test_d64_env_model_at_import():
+def test_d64_env_model_at_import_at_l512():
     """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import) turns the d64 core on exactly as on the H100; af3 / no model
     leave the Chai-1 module on the default core."""
     import json
@@ -580,7 +580,7 @@ def test_d64_env_model_at_import():
         assert st.get("pv_d64", 0) == 0, (env, st)
 
 
-def test_d64_env_model_at_import():
+def test_d64_env_model_at_import_at_l256():
     """FOLDJET_ENGINE_FP8=safe FOLDJET_ENGINE_FP8_MODEL=chai1 (read at import, as on the H100) fires the 64-channel e4m3 core on Chai-1's
     trunk node at L 256; af3 / no model do not."""
     import json
