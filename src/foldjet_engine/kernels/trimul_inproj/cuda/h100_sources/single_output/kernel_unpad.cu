@@ -37,6 +37,7 @@ struct Params {
  // recomputed preactivations, and the two gradients their column sums are.
  const float *bias_og,*bias_o;float *dbias_og,*dbias_o;
 };
+#include "ln_cf.cuh"
 TMN_DEVI int pos(int r,int c){return (c/64)*8192+swz128(r,(c%64)*2);}
 TMN_DEVI float val(uint8_t* sm,int r,int c){return __bfloat162float(*reinterpret_cast<bf*>(sm+pos(r,c)));}
 TMN_DEVI void set(uint8_t* sm,int r,int c,float v){*reinterpret_cast<bf*>(sm+pos(r,c))=__float2bfloat16_rn(v);}
@@ -98,7 +99,10 @@ template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI vo
   // batched samples (M = B L L, tokens b-major): the 64-row tile lies in
   // sample s = row / L^2, whose dropout scale is rows s L .. s L + L - 1
   const bf* const ds_rows=p.ds+((size_t)(row/(p.L*p.L))*p.L+(row%p.L))*128;  // (row + r) % L = row % L + r: L % 64 == 0, r < 64
-#if B1_LNI>1
+#if (B1_LNCF&1)
+  ln_cf_fwd(p,sm,sTRI,mu,rs,lane,warp,NORM);
+  __syncthreads();fence_proxy_async();__syncthreads();
+#elif B1_LNI>1
   // B1_LNI independent rows (r, r + 8, ...) of this warp per pass: the same per-row arithmetic and shuffle order, the chains interleaved
   for(int r0=warp;r0<64;r0+=8*B1_LNI){float v[B1_LNI][4],s[B1_LNI],mean[B1_LNI],vv[B1_LNI],inv[B1_LNI];
    #pragma unroll
@@ -189,7 +193,10 @@ template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI vo
    }
 #endif
    __syncthreads();
-#if B1_LNI>1
+#if (B1_LNCF&2)
+   ln_cf_bwd(p,sm,sTRI,mu,rs,lane,warp,DN,gg,bb);
+   __syncthreads();fence_proxy_async();__syncthreads();
+#elif B1_LNI>1
    for(int r0=warp;r0<64;r0+=8*B1_LNI){float z[B1_LNI][4],v[B1_LNI][4],grad[B1_LNI][4],s0[B1_LNI],s1[B1_LNI];
     #pragma unroll
     for(int q=0;q<B1_LNI;++q){int r=r0+8*q;s0[q]=0;s1[q]=0;

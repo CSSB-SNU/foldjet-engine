@@ -378,7 +378,10 @@ def forward(
         T._launch_module()._make_context_current(x.device.index)
         plan = Plan(*leaves, mask, ds, x, outgoing=outgoing, prepared=list(prepared) or None)
         y = plan.forward()
-        return [y, plan.ab, plan.tri, plan.xn.reshape_as(x), plan.w1]
+        # the merged-preparation route's w1 IS ``prepared[0]``, an argument of this op: a returned tensor may not alias one, so the
+        # backward is saved a copy (512 x 128 bf16, one memcpy beside the K1 / K3 launches)
+        w1 = plan.w1.clone() if plan.prepared is not None else plan.w1
+        return [y, plan.ab, plan.tri, plan.xn.reshape_as(x), w1]
 
 
 def _backward_fake(leaves, mask, ds, saved, dy, outgoing, master=False, native=False):

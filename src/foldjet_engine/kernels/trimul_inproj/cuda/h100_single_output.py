@@ -92,7 +92,9 @@ class Plan:
         self.ks, self.path = build_nowg(True) if frozen and self.unpad else build_nowg() if frozen else build(debug, master, (), True) if self.unpad else build(debug, master)
         self.count = count
         self.bias = bias
-        self.split = ROLE_SPLIT and bias is None and not frozen and not self.unpad
+        # kernel.cu's Params carries the dropout-scale map (``dsm``) in every member; kernel_unpad.cu / kernel_nowg.cu have no such field
+        self.kernel_cu = not frozen and not self.unpad
+        self.split = ROLE_SPLIT and bias is None and self.kernel_cu
         self.residual = residual
         n = x.shape[2]  # the key axis (row-padded plane [1, R, Lp, 128]: Lp)
         m = x.numel() // 128  # batched samples: B n n tokens, b-major (the kernels read row s n + j of ds [B n, 128])
@@ -127,8 +129,8 @@ class Plan:
             tm(wg, [64, 64], [128, 128], 256),
             row(self.dg),
             tm(self.dt, [64, 16], [m, 128], m * 2),
-            # the dropout scale rows, for single_b1_split (Params.dsm); kernel_unpad.cu / kernel_nowg.cu have no such field
-            *([tm(ds, [64, 64], [128, ds.numel() // 128], 256)] if self.split else []),
+            # the dropout scale rows, which single_b1_split reads (Params.dsm): kernel.cu's every member carries the field
+            *([tm(ds, [64, 64], [128, ds.numel() // 128], 256)] if self.kernel_cu else []),
         ]
         self.params = U.Struct(
             [

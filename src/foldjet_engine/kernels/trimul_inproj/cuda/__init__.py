@@ -151,6 +151,7 @@ def _h100(cells):
         h100_b200style_unpad_dxnln,
         h100_d64_b200gate,
         h100_inference,
+        h100_native,
         h100_output,
         h100_single_b7,
         h100_single_forward,

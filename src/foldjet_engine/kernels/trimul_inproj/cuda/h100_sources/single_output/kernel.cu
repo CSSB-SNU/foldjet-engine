@@ -15,16 +15,6 @@ constexpr int XN=0,TRI=16384,NORM=32768,DY=49152,DP=65536,DG=81920,DN=98304,WP=1
 #ifndef B1_PK
 #define B1_PK 1
 #endif
-// B1_LNCF: the LayerNorm passes of the transposed tri tile (TMA 128B swizzle, row = channel, 64 tokens = 128 B per row) without bank conflicts.
-// Old mapping: lane = channel (c = lane + 32 k) of ONE token per instruction: the 32 rows of that access share one 16-byte granule position
-// after the swizzle xor, so the lanes cover only 8 banks (4-way conflict, also on the transposed write-back). New mapping, same channels
-// per lane (so the dgamma / dbeta accumulators stay 4 + 4 registers): lane (g = lane / 8, cl = lane % 8) reads, for its channel
-// c = lane + 32 m, the token PAIR T = (g + u) % 4 of the warp's 8 tokens in step u, as one 32-bit word. The four groups of a warp hit four
-// different words of the granule and the eight lanes of a group eight different granules: 32 distinct banks. The per-token sums are formed
-// as 4 terms per lane and reduced over the 8 lanes of a group, then over the four groups (red_slots): the same fp32 sums in another order.
-#ifndef B1_LNCF
-#define B1_LNCF 3  // bit 0: forward LayerNorm pass, bit 1: backward LayerNorm pass (ablation switches; 0 = the lane = channel passes)
-#endif
 constexpr int XN2=181248,TRI2=XN2+16384,DY2=TRI2+16384;
 constexpr int SMEM=DY2+16384;
 #if MASTER_FP32
@@ -45,32 +35,13 @@ struct Params {
  // recomputed preactivations, and the two gradients their column sums are.
  const float *bias_og,*bias_o;float *dbias_og,*dbias_o;
 };
+#include "ln_cf.cuh"
 TMN_DEVI int pos(int r,int c){return (c/64)*8192+swz128(r,(c%64)*2);}
 TMN_DEVI float val(uint8_t* sm,int r,int c){return __bfloat162float(*reinterpret_cast<bf*>(sm+pos(r,c)));}
 TMN_DEVI void set(uint8_t* sm,int r,int c,float v){*reinterpret_cast<bf*>(sm+pos(r,c))=__float2bfloat16_rn(v);}
 // two adjacent columns (c even) as one 32-bit shared access: the same bytes as two scalar accesses
 TMN_DEVI uint32_t val2(uint8_t* sm,int r,int c){return *reinterpret_cast<uint32_t*>(sm+pos(r,c));}
 TMN_DEVI void set2(uint8_t* sm,int r,int c,float a,float b){__nv_bfloat162 v=__floats2bfloat162_rn(a,b);*reinterpret_cast<__nv_bfloat162*>(sm+pos(r,c))=v;}
-// P[u][h]: this lane's partial for token (8 warp + 2 ((g + u) % 4) + h) of the warp; after the call every lane holds the full 32-lane sums of its slots
-TMN_DEVI void red_slots(float (&P)[4][2],int g){
-#pragma unroll
- for(int k=1;k<=4;k<<=1){
-#pragma unroll
-  for(int u=0;u<4;++u){P[u][0]+=__shfl_xor_sync(0xffffffff,P[u][0],k);P[u][1]+=__shfl_xor_sync(0xffffffff,P[u][1],k);}}
- // group g ^ 1: its slot u' holds the token my slot u holds when u' = u - 1 (g even) / u + 1 (g odd); the sender sorts by the receiver's slot
- float R[4][2];const bool odd=g&1;
-#pragma unroll
- for(int r=0;r<4;++r){R[r][0]=odd?P[(r+3)&3][0]:P[(r+1)&3][0];R[r][1]=odd?P[(r+3)&3][1]:P[(r+1)&3][1];}
-#pragma unroll
- for(int r=0;r<4;++r){P[r][0]+=__shfl_xor_sync(0xffffffff,R[r][0],8);P[r][1]+=__shfl_xor_sync(0xffffffff,R[r][1],8);}
- // group g ^ 2: slot u' = u + 2
-#pragma unroll
- for(int r=0;r<4;++r){R[r][0]=P[(r+2)&3][0];R[r][1]=P[(r+2)&3][1];}
-#pragma unroll
- for(int r=0;r<4;++r){P[r][0]+=__shfl_xor_sync(0xffffffff,R[r][0],16);P[r][1]+=__shfl_xor_sync(0xffffffff,R[r][1],16);}
-}
-// pos(r, lane + 32 m) for compile-time m, g = lane / 8, cl = lane % 8: only the granule xor depends on the token
-TMN_DEVI int lpos(int tok,int g,int cl,int m){return (m>>1)*8192+tok*128+(((g+4*(m&1))^(tok&7))<<4)+cl*2;}
 template<int N> TMN_DEVI void sum_n(float (&a)[N]){
 #pragma unroll
  for(int k=16;k;k>>=1){
@@ -127,35 +98,7 @@ template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI vo
   // sample s = row / L^2, whose dropout scale is rows s L .. s L + L - 1
   const bf* const ds_rows=p.ds+((size_t)(row/(p.L*p.L))*p.L+(row%p.L))*128;  // (row + r) % L = row % L + r: L % 64 == 0, r < 64
 #if (B1_LNCF&1)
-  {const int g=lane>>3,cl=lane&7;
-   const uint8_t* const tb=sTRI+lane*128+((warp^cl)<<4);  // + 4096 m + 4 T: word of the token pair T of the channel lane + 32 m
-   uint32_t w[4][4];float P[4][2]={};
-   #pragma unroll
-   for(int m=0;m<4;++m){
-    #pragma unroll
-    for(int u=0;u<4;++u){w[m][u]=*reinterpret_cast<const uint32_t*>(tb+m*4096+((g+u)&3)*4);P[u][0]+=__uint_as_float(w[m][u]<<16);P[u][1]+=__uint_as_float(w[m][u]&0xffff0000u);}}
-   red_slots(P,g);
-   float mean[4][2],Q[4][2]={};
-   #pragma unroll
-   for(int u=0;u<4;++u){mean[u][0]=P[u][0]/128.f;mean[u][1]=P[u][1]/128.f;}
-   #pragma unroll
-   for(int m=0;m<4;++m){
-    #pragma unroll
-    for(int u=0;u<4;++u){float a=__uint_as_float(w[m][u]<<16)-mean[u][0],b=__uint_as_float(w[m][u]&0xffff0000u)-mean[u][1];Q[u][0]+=a*a;Q[u][1]+=b*b;}}
-   red_slots(Q,g);
-   float inv[4][2];
-   #pragma unroll
-   for(int u=0;u<4;++u){inv[u][0]=rsqrtf(Q[u][0]/128.f+1e-5f);inv[u][1]=rsqrtf(Q[u][1]/128.f+1e-5f);}
-   if(lane==0){  // group 0: slot u = token pair u
-    #pragma unroll
-    for(int u=0;u<4;++u){mu[warp*8+2*u]=mean[u][0];rs[warp*8+2*u]=inv[u][0];mu[warp*8+2*u+1]=mean[u][1];rs[warp*8+2*u+1]=inv[u][1];}}
-   #pragma unroll
-   for(int m=0;m<4;++m){const float ga=p.gamma[lane+m*32],be=p.beta[lane+m*32];
-    #pragma unroll
-    for(int u=0;u<4;++u){const int t=warp*8+2*((g+u)&3);
-     *reinterpret_cast<bf*>(sm+NORM+lpos(t,g,cl,m))=__float2bfloat16_rn((__uint_as_float(w[m][u]<<16)-mean[u][0])*inv[u][0]*ga+be);
-     *reinterpret_cast<bf*>(sm+NORM+lpos(t+1,g,cl,m))=__float2bfloat16_rn((__uint_as_float(w[m][u]&0xffff0000u)-mean[u][1])*inv[u][1]*ga+be);}}
-  }
+  ln_cf_fwd(p,sm,sTRI,mu,rs,lane,warp,NORM);
   __syncthreads();fence_proxy_async();__syncthreads();
 #elif B1_LNI>1
   // B1_LNI independent rows (r, r + 8, ...) of this warp per pass: the same per-row arithmetic and shuffle order, the chains interleaved
@@ -249,32 +192,7 @@ template<bool FWD,bool BIAS=false,int PART=PART_PLAIN,bool RES=true> TMN_DEVI vo
 #endif
    __syncthreads();
 #if (B1_LNCF&2)
-   {const int g=lane>>3,cl=lane&7;
-    uint8_t* const tb=sTRI+lane*128+((warp^cl)<<4);
-    float mr[4][2],rr_[4][2];
-    #pragma unroll
-    for(int u=0;u<4;++u){const int t=warp*8+2*((g+u)&3);mr[u][0]=mu[t];mr[u][1]=mu[t+1];rr_[u][0]=rs[t];rr_[u][1]=rs[t+1];}
-    float P0[4][2]={},P1[4][2]={};
-    #pragma unroll
-    for(int m=0;m<4;++m){const float ga=p.gamma[lane+m*32];
-     #pragma unroll
-     for(int u=0;u<4;++u){const uint32_t w=*reinterpret_cast<const uint32_t*>(tb+m*4096+((g+u)&3)*4);const int t=warp*8+2*((g+u)&3);
-      #pragma unroll
-      for(int h=0;h<2;++h){float z=(__uint_as_float(h?(w&0xffff0000u):(w<<16))-mr[u][h])*rr_[u][h];
-       float grad=__bfloat162float(*reinterpret_cast<const bf*>(sm+DN+lpos(t+h,g,cl,m)));float v=grad*ga;
-       P0[u][h]+=v;P1[u][h]+=v*z;gg[m]+=grad*z;bb[m]+=grad;}}}
-    red_slots(P0,g);red_slots(P1,g);
-    #pragma unroll
-    for(int m=0;m<4;++m){const float ga=p.gamma[lane+m*32];
-     #pragma unroll
-     for(int u=0;u<4;++u){const uint32_t w=*reinterpret_cast<const uint32_t*>(tb+m*4096+((g+u)&3)*4);const int t=warp*8+2*((g+u)&3);
-      float x[2];
-      #pragma unroll
-      for(int h=0;h<2;++h){float z=(__uint_as_float(h?(w&0xffff0000u):(w<<16))-mr[u][h])*rr_[u][h];
-       float v=__bfloat162float(*reinterpret_cast<const bf*>(sm+DN+lpos(t+h,g,cl,m)))*ga;
-       x[h]=(v-P0[u][h]/128.f-z*(P1[u][h]/128.f))*rr_[u][h];}
-      *reinterpret_cast<__nv_bfloat162*>(tb+m*4096+((g+u)&3)*4)=__floats2bfloat162_rn(x[0],x[1]);}}
-   }
+   ln_cf_bwd(p,sm,sTRI,mu,rs,lane,warp,DN,gg,bb);
    __syncthreads();fence_proxy_async();__syncthreads();
 #elif B1_LNI>1
    for(int r0=warp;r0<64;r0+=8*B1_LNI){float z[B1_LNI][4],v[B1_LNI][4],grad[B1_LNI][4],s0[B1_LNI],s1[B1_LNI];

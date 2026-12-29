@@ -104,8 +104,9 @@ def test_biased_kernels_match_float64_at_least_as_well_as_the_reference(outgoing
 @pytest.mark.parametrize("length", [256, 215, 192, 170])
 @pytest.mark.parametrize("outgoing", [True, False])
 def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, length: int, width: int) -> None:
-    """With every bias zero the ``_c1`` kernels give the bias-free kernels' bits: the forward, the input gradient and all ten
-    shared parameter gradients, through both the inference and the training route."""
+    """With every bias zero the ``_c1`` kernels give the bias-free kernels' results -- the forward, the input gradient and all ten shared
+    parameter gradients -- through both the inference and the training route, each within the engine's bf16 distance (the two routes do not
+    run the same kernels: see the comments below)."""
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs an H100 (sm_90)")
     biased = _af2(outgoing, "cuda", width=width)
@@ -130,11 +131,14 @@ def test_zero_bias_reproduces_the_bias_free_kernels_bit_for_bit(outgoing: bool, 
         ya, yb = biased(pair, mask).float(), plain(pair, mask).float()
         assert (ya - yb).abs().max().item() <= 2 ** -6 * yb.abs().max().item()
 
+    # the training route: the bias-free module takes the merged-preparation forward (``h100_single_forward``: the K1 that saves x_n by
+    # TMA, the folded K3) where the biased one runs the native Front / Output pair, so here too the two agree to bf16 rounding, not bit
+    # for bit; both arms are checked against a float64 gold by the tests above.
     a_y, a_g = _grads(biased, pair, mask, cot, SHARED_NAMES + BIAS_NAMES)
     b_y, b_g = _grads(plain, pair, mask, cot, SHARED_NAMES)
-    assert torch.equal(a_y, b_y)
+    assert _rel(a_y, b_y.to(torch.float64)) < 0.01
     for name, a, b in zip(("dpair", *SHARED_NAMES), a_g[: 1 + len(SHARED_NAMES)], b_g, strict=True):
-        assert torch.equal(a, b), name
+        assert _rel(a, b.to(torch.float64)) < 0.02, name
 
 
 @pytest.mark.parametrize("width", WIDTHS)

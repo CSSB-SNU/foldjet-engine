@@ -24,6 +24,7 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`AttentionPairBias`](#attentionpairbias) | `pytorch`, `anthropic`, `cueq`, `cuda`, `triton` | Attention with pair bias. |
 | [`AugmentedAttentionPairBias`](#augmentedattentionpairbias) | `pytorch`, `triton` | Augmented attention with pair bias and adaptive conditioning (AlphaFold 3 Algorithm 24), with the residual. |
 | [`AugmentNoise`](#augmentnoise) | `pytorch`, `cuda`, `triton` | The pre-denoiser part of one EDM / AlphaFold 3 sampler step (Algorithm 18 lines 2-5, with the random draws made by the caller). |
+| [`BackboneFrameUpdate`](#backboneframeupdate) | `pytorch`, `cuda` | `backbone_update` as a module (no parameters): `forward(s, w, bias, rots, trans)` -> `(rots', trans')`. |
 | [`BackendModule`](#backendmodule) | `pytorch` | A module with one forward per backend (see the module docstring): `forward` calls `self._forward_<self.backend>`. |
 | [`BiasOnlyAttention`](#biasonlyattention) | `pytorch`, `triton` | Pair-bias attention without queries and keys, with adaptive conditioning (the bias-only token DiT's attention). |
 | [`BidirectionalTriangleAttention`](#bidirectionaltriangleattention) | `pytorch`, `cuda` | Triangular gated attention computing starting + ending in one block; returns `pair + update`. |
@@ -53,14 +54,13 @@ is stale). The contract every class follows (backends, `BackendUnsupported`, sel
 | [`Pairformer`](#pairformer) | `pytorch`, `anthropic`, `cuda`, `triton` | The Pairformer stack: `config.n_block` `PairformerBlock` in sequence. |
 | [`PairformerBlock`](#pairformerblock) | `pytorch`, `anthropic`, `cuda`, `triton` | One Pairformer block: triangle multiplication outgoing / incoming (or one bidirectional update), triangle attention starting / ending, the pair transition; with `config.d_single` the single track after it. |
 | [`PairformerConfig`](#pairformerconfig) | — | Pairformer hyper-parameters (AF3 defaults). |
-| [`BackboneFrameUpdate`](#backboneframeupdate) | `pytorch`, `cuda` | Genie 3 frame update (6-col Linear, quaternion, frame composition) in one kernel. |
-| [`PairGeometry`](#pairgeometry) | `pytorch`, `cuda` | Genie 3 pair-input geometry: frames, pair quaternion, distance bins. |
-| [`ReducedPairAttention`](#reducedpairattention) | `pytorch`, `cuda` | Genie 3 latent reduced IPA with pair bias and pair read-out in one kernel. |
+| [`PairGeometry`](#pairgeometry) | `pytorch`, `cuda` | `pair_geometry` as a module (no parameters): `forward(xl, frame_c, frame_l, frame_r, tmask)` -> `(rots, trans, bins, quat)`. |
 | [`PairPrologueCast`](#pairprologuecast) | `pytorch`, `cuda` | `pair_prologue_cast` as a module (no parameters): `forward(chain, left, right, want_cast=True)` -> `(new, cast)`. |
 | [`ParallelResidual`](#parallelresidual) | `pytorch`, `cuda`, `triton` | `parallel_residual` as a module (no parameters): `forward(x, y0, y1=None, y2=None, y3=None)` -> `x + sum_i (y_i - x)` over the given branches. `d` (the channel width) and `branches` (the branch count) shape the measurement inputs only. |
 | [`PoolAtoms`](#poolatoms) | `pytorch`, `anthropic`, `cuda`, `triton` | The atom encoder's pooling of atom features to tokens, in one pass. |
 | [`ProteinMPNN`](#proteinmpnn) | `pytorch`, `triton`, `cuda` | ProteinMPNN preserving the frozen reference mathematics. |
 | [`QKNormRotary`](#qknormrotary) | `pytorch`, `cuda` | The LayerNorms of the query and the key and their rotary embedding, straight from the packed projection of the ESM3 attention. |
+| [`ReducedPairAttention`](#reducedpairattention) | `pytorch`, `cuda` | `reduced_pair_attention` as a module (no parameters): `forward(q, kv, z, w, bias, mask)` -> `[B, N, H * (C + Cz)]`. |
 | [`RFD4AttentionBlock`](#rfd4attentionblock) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> s`. |
 | [`RFD4PairUpdate`](#rfd4pairupdate) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], mask [B, N] bool) -> z`: the hadamard single-to-pair write, both triangle multiplications and the pair transition. |
 | [`RFD4Trunk`](#rfd4trunk) | `pytorch`, `triton`, `cuda` | `forward(s [B, N, D], z [B, N, N, P], cond [B, N, C], mask [B, N] bool) -> (s, z)`: one trunk pass (see the module docstring). |
@@ -568,6 +568,17 @@ backend : str
     See :class:`BackendModule`. ``"cuda"``: the sm_90a kernels (``kernels/sampler_ops/cuda``, H100), as opaque ops. ``"triton"``: the
     portable Triton kernels (``kernels/sampler_ops/triton``), any CUDA card, bitwise reproducible. Both need fp32 CUDA tensors.
 ```
+
+## BackboneFrameUpdate
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+BackboneFrameUpdate(d_single: int = 384, *, backend: str = 'pytorch')
+forward(s, w, bias, rots, trans)
+```
+
+`backbone_update` as a module (no parameters): `forward(s, w, bias, rots, trans)` -> `(rots', trans')`.
 
 ## BackendModule
 
@@ -1367,18 +1378,6 @@ PairformerConfig(d_pair: int = 128, d_hidden_tri_multi: int = 128, d_hidden_tri_
 
 Pairformer hyper-parameters (AF3 defaults).
 
-## BackboneFrameUpdate
-
-Backends: `pytorch`, `cuda`. Version: 1.
-
-```python
-BackboneFrameUpdate(d_single: int = 384, *, backend: str = 'pytorch')
-forward(s, w, bias, rots, trans)
-```
-
-Genie 3's structure-layer frame update in one warp-per-token kernel: the 6-column Linear of `s`, the unit quaternion `(1, b, c, d)/sqrt(1+b^2+c^2+d^2)` and the composition with the
-frames `(rots, trans)` -> `(rots', trans')`. Inference only.
-
 ## PairGeometry
 
 Backends: `pytorch`, `cuda`. Version: 1.
@@ -1388,19 +1387,7 @@ PairGeometry(lo: float = 0.0, hi: float = 32.0, n_bins: int = 65, *, backend: st
 forward(xl, frame_c, frame_l, frame_r, tmask)
 ```
 
-Frenet frames of a noisy C-alpha trace, their quaternions (w >= 0), the pair quaternion `conj(q_j) q_i` and the distance bins -> `(rots, trans, bins, quat)`. Inference only.
-
-## ReducedPairAttention
-
-Backends: `pytorch`, `cuda`. Version: 1.
-
-```python
-ReducedPairAttention(n_head: int = 12, c_hidden: int = 16, c_pair: int = 128, *, backend: str = 'pytorch')
-forward(q, kv, z, w, bias, mask)
-```
-
-Genie 3's latent reduced IPA (queries/keys/values of the single stream, pair bias `z.w + bias`, softmax, value and pair read-out) in one kernel; `q`/`kv` may be slices of one merged
-projection. Output `[B, N, 1728]` = `[o (192) | o_pair (1536)]`. Inference only.
+`pair_geometry` as a module (no parameters): `forward(xl, frame_c, frame_l, frame_r, tmask)` -> `(rots, trans, bins, quat)`.
 
 ## PairPrologueCast
 
@@ -1510,6 +1497,17 @@ weights stay with the caller), `cos` / `sin` `[L, d_head]` fp32 (`rotary_tables`
 
 `pytorch`: the statements above (fp32 statistics, the LayerNorm result rounded to the activation dtype before the rotary). `cuda`
 (`kernels/esm3_trunk`, `esm3_fused.cu`): one launch for both, one warp per row; bf16 or fp32, fp32 weights, no autograd.
+
+## ReducedPairAttention
+
+Backends: `pytorch`, `cuda`. Version: 1.
+
+```python
+ReducedPairAttention(n_head: int = 12, c_hidden: int = 16, c_pair: int = 128, *, backend: str = 'pytorch')
+forward(q, kv, z, w, bias, mask)
+```
+
+`reduced_pair_attention` as a module (no parameters): `forward(q, kv, z, w, bias, mask)` -> `[B, N, H * (C + Cz)]`.
 
 ## RFD4AttentionBlock
 
