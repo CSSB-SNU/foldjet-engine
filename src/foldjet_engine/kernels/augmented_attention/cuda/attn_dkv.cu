@@ -61,6 +61,11 @@ constexpr int CONS_REGS = CONS_RAW > 232 ? 232 : CONS_RAW;
 #ifndef PERSIST
 #define PERSIST 1                // one CTA per SM (BLKSM) walks the jobs (0: a CTA a job)
 #endif
+#ifndef PDLW
+#define PDLW 0                   // 1: a programmatic dependent launch right after attn_dqb (cf 9c4de55c #1217 idea: everything independent
+#endif                           // of the kernel before runs before griddepcontrol.wait). This pass reads only what attn_dqb's own
+                                 // predecessors wrote and writes nothing attn_dqb touches, so its one wait is before it exits
+                                 // (the chain stays transitive); attn_dqb lets it launch at its start (attn_dqb PDLT)
 #ifndef RV4
 #define RV4 0                    // 1: v4 reds (a quad shuffle gives each thread 4 adjacent queries), 0: v2 (faster)
 #endif
@@ -102,6 +107,7 @@ constexpr int BN = 64, DH = DHP, QW = QWID, QM = 64 * NWG, DM = ROW_WIDTH;
 constexpr int NCW = NWG * APB_KS;                // consumer warpgroups
 static_assert(APB_KS == 1 || (DBC == 1 && !RV4), "query-block splits need the plain dbias writer");
 static_assert(!PERSIST || (APB_KS == 1 && DBC == 1), "the split sums and the dbias cluster exchange are per CTA");
+static_assert(!PDLW || (APB_KS == 1 && DBC == 1 && !DBIAS), "PDLW: the attn_dqb partner build (no dbias here, one split)");
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2F = 0.6931471805599453f;
 constexpr float IRSQDV = 1.0f / RSQDV;      // natural-unit builds multiply by this: a float
@@ -307,6 +313,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     }
     __syncwarp();
     if (DBC > 1) cluster_sync_all();
+    if (PDLW) asm volatile("griddepcontrol.wait;" ::: "memory");
     return;
   }
 
@@ -618,6 +625,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   }
   if (wt == 0) tma_store_wait_all();
   if (DBC > 1) { __syncwarp(); cluster_sync_all(); }
+  if (PDLW) asm volatile("griddepcontrol.wait;" ::: "memory");
 }
 
 // ------------------------------------------------------------------------------------------------ host
@@ -702,10 +710,12 @@ void attn_dkv(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   cfg.blockDim = dim3(128 * NCW + PTHR);
   cfg.dynamicSmemBytes = smem;
   cfg.stream = at::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute at[1];
+  cudaLaunchAttribute at[2];
   at[0].id = cudaLaunchAttributeClusterDimension;
   at[0].val.clusterDim.x = DBC; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
-  cfg.attrs = at; cfg.numAttrs = 1;
+  cfg.attrs = at; cfg.numAttrs = PDLW ? 2 : 1;
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
   TORCH_CHECK(cudaLaunchKernelEx(&cfg, kern, mq, mk, mv, mdo, mb, mdk, mdv, hasm ? kmask->data_ptr<float>() : nullptr,
                                  LSE.data_ptr<float>(), Dd.data_ptr<float>(), reinterpret_cast<float*>(DK.data_ptr()), reinterpret_cast<float*>(DV.data_ptr()),
                                  DBT.data_ptr<float>(), L, H, A, nt QKB_ARG QKB_KX_ARG) == cudaSuccess, "launch failed");

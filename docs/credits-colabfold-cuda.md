@@ -157,3 +157,14 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
   `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
   Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)
+
+## Token attention backward: dQ and dK / dV as a programmatic dependent pair (H100, concept only)
+
+- upstream idea: `af3/src/tok90.cuh` @ 9c4de55c (sokrypton/colabfold-cuda opus-55-opt-h100; commit by Arthur Zalevsky, #819 #1217): everything a kernel
+  does not need from the kernel before it (there: the hoisted bias tiles of several ring slots) is issued before `griddepcontrol.wait`
+- engine: `attn_dqb.cu` / `attn_dq.cu` `-DPDLT=1` let the next grid launch at their start; `attn_dkv.cu -DPDLW=1` (launched with the programmatic
+  attribute) reads only what the dQ pass's predecessors wrote and writes nothing the dQ pass touches, so its one wait is before it exits; the
+  launchers `augmented_attention.cuda.backward` / `apb_backward` and `integrations/token_dit_train.py` (`ATTN_PDL`). No device code is copied.
+- measured and not taken (scheduling-only forms of 9c4de55c / 4b8dd07f #1226 in `attn_fwd.cu`; patch kept outside the tree): the next bias tile
+  read under the P V product (spills: the forward keeps q in registers at 104 registers), per-warpgroup q barriers (neutral), K / V not waiting for
+  the parked q (2-3 % slower), the forward as a programmatic dependent with pre-wait bias tiles (neutral after cuBLAS)
