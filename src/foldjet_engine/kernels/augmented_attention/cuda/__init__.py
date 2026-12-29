@@ -613,8 +613,9 @@ def prebuild(target, rows):
             for e in empty:
                 ext("attn_dqb", (*fd, *e))
                 ext("attn_dkv", ("DBIAS=0", *fd, *e))
-                ext("attn_dqb", (*fd, *e, *BWD_PDL_DQB))  # the programmatic dependent pair (ATTN_PDL)
-                ext("attn_dkv", ("DBIAS=0", *fd, *e, *BWD_PDL_DKV))
+                if not e:  # the programmatic dependent pair (ATTN_PDL; A % 3 == 0, never the empty-token A = 5 builds)
+                    ext("attn_dqb", (*fd, *BWD_PDL_DQB))
+                    ext("attn_dkv", ("DBIAS=0", *fd, *BWD_PDL_DKV))
                 ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e))
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e))
@@ -632,9 +633,10 @@ def prebuild(target, rows):
                 if dh <= 48:  # (64-wide heads: token_dit_train._fuse90)
                     ext("attn_dqb", (*fd, *e, q))
                 ext("attn_dkv", ("DBIAS=0", *fd, *e, q))
-                if dh <= 48:  # the programmatic dependent pair (ATTN_PDL)
-                    ext("attn_dqb", (*fd, *e, *BWD_PDL_DQB, q))
-                ext("attn_dkv", ("DBIAS=0", *fd, *e, *BWD_PDL_DKV, q))
+                if not e:  # the programmatic dependent pair (ATTN_PDL; A % 3 == 0, never the empty-token A = 5 builds)
+                    if dh <= 48:
+                        ext("attn_dqb", (*fd, *BWD_PDL_DQB, q))
+                    ext("attn_dkv", ("DBIAS=0", *fd, *BWD_PDL_DKV, q))
                 ext("attn_dkv", ("DB_PER_SAMPLE=1", *fd, *e, q))
                 for nw in ldefs:
                     ext("attn_dq", (*nw, *dq_defs(nh, dh), *e, q))
