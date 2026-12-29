@@ -4,7 +4,9 @@
 Claims tested: (1) HACC 0 is the default and launches main's fp32 kernel; (2) HACC 1 / 2 / 3 stay within the engine's fixed bf16 standard
 (8e-3 of max|gold|) against fp64 on random inputs, a pair with outlier channels of 3000 and a mean, and an attention output with an outlier
 channel; (3) HACC 2 / 3 set the non-finite flag where the out-projection's update leaves fp16's range (and main's fp32 form does not), and
-leave it clear otherwise; (4) graph replay == eager."""
+leave it clear otherwise; (4) graph replay == eager; (5) HACC 1 below its length gate is main's kernel; (6) the B / C arms (``HACC_TG``,
+``HACC_GG``, ``*_cf_hacc.cu``) are off by default, keep PairformerBlock eval within the standard (or 1.25x main's own error) against fp64 and
+replay == eager."""
 
 import pytest
 import torch
@@ -48,8 +50,9 @@ def _gold(x, o, P):
     return (y + lin(a * torch.sigmoid(a) * lin(z, P["wb"]), P["ws"])).transpose(1, 2)
 
 
-def _call(monkeypatch, hw, x, o, folds):
+def _call(monkeypatch, hw, x, o, folds, gate=0):
     monkeypatch.setattr(pbc, "HACC", hw)
+    monkeypatch.setattr(pbc, "HACC_MIN_LENGTH", gate)  # 0: HACC 1 at every length (its default gate is L >= 384)
     flag = pbc.hacc_overflow_flag(x.device)
     flag.zero_()
     with torch.no_grad():
@@ -105,6 +108,7 @@ def test_graph_replay(monkeypatch, weights, hw):
     folds = _folds(weights)
     x, o = _inputs("random", 1, 192, 3)
     monkeypatch.setattr(pbc, "HACC", hw)
+    monkeypatch.setattr(pbc, "HACC_MIN_LENGTH", 0)
     with torch.no_grad():
         eager = pbc.tail_transition_cf(x, o, folds, 192)
         for _ in range(2):
@@ -122,3 +126,78 @@ def test_graph_replay(monkeypatch, weights, hw):
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, pbc.tail_transition_cf(x, o, folds, 192))
+
+
+def test_hacc1_length_gate(monkeypatch, weights):
+    """HACC 1 below its gate (default L >= 384, where it is slower) launches main's fp32 kernel."""
+    folds = _folds(weights)
+    x, o = _inputs("random", 1, 256, 5)
+    y, _ = _call(monkeypatch, 1, x, o, folds, gate=384)
+    assert torch.equal(y, pbc.ext_tail_transition_cf().tail_transition(x, o, *folds, 256, pbc.PDL))
+
+
+# B / C boundaries (pbc.HACC_TG: toutGin90K, pbc.HACC_GG: goutgGin90K), PairformerBlock eval against fp64
+
+
+@pytest.fixture(scope="module")
+def block():
+    torch.manual_seed(0)
+    m = PairformerBlock(PairformerConfig(model="af3", p_drop=0.25)).cuda().float()
+    C.randomize(m, torch.Generator(device="cuda").manual_seed(0))
+    m = C.cast(m, "master").set_backend("cuda").eval()
+    ref = PairformerBlock(m.config).cuda().double()
+    ref.load_state_dict({k: v.double() for k, v in m.state_dict().items()})
+    return m, ref.set_backend("pytorch").eval()
+
+
+def test_tg_gg_default_off():
+    env = __import__("os").environ
+    assert (pbc.HACC_TG == 0 or env.get("FOLDJET_ENGINE_CF_HACC_TG")) and (pbc.HACC_GG == 0 or env.get("FOLDJET_ENGINE_CF_HACC_GG"))
+
+
+@pytest.mark.parametrize("kind", ["random", "pair_outlier", "masked"])
+@pytest.mark.parametrize("tg,gg", [(1, 0), (0, 1), (1, 1)])
+def test_tg_gg_within_the_standard(monkeypatch, block, kind, tg, gg):
+    from foldjet_engine.modules.primitives import key_mask
+
+    m, ref = block
+    length = 256  # B runs only where the multiplication takes its any-L route (L 256 here, not L 128)
+    for seed in range(3):
+        x, _ = _inputs("pair_outlier" if kind == "pair_outlier" else "random", 1, length, 10 + seed)
+        k = None
+        if kind == "masked":
+            k = key_mask(1, length, device="cuda").clone()
+            k[:, length - length // 7 :] = False
+        with torch.no_grad():
+            gold = ref(x.double(), k)
+            monkeypatch.setattr(pbc, "HACC_TG", 0)
+            monkeypatch.setattr(pbc, "HACC_GG", 0)
+            y0 = m(x, k)
+            monkeypatch.setattr(pbc, "HACC_TG", tg)
+            monkeypatch.setattr(pbc, "HACC_GG", gg)
+            y = m(x, k)
+        e0 = ((y0.double() - gold).abs().max() / gold.abs().max()).item()
+        e = ((y.double() - gold).abs().max() / gold.abs().max()).item()
+        assert torch.isfinite(y).all() and e <= max(8e-3, 1.25 * e0), (seed, e, e0)
+
+
+def test_tg_gg_graph_replay(monkeypatch, block):
+    m, _ = block
+    monkeypatch.setattr(pbc, "HACC_TG", 1)
+    monkeypatch.setattr(pbc, "HACC_GG", 1)
+    x, _ = _inputs("random", 1, 256, 20)
+    with torch.no_grad():
+        eager = m(x, None)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                m(x, None)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out = m(x, None)
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)

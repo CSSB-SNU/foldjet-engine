@@ -845,3 +845,4 @@ pair_block_tail_front_sm90,pair_block,PairformerBlock,forward_infer,1
 pair_block_trimul_tail_front_sm90_cf,pair_block,PairformerBlock,forward_infer,1
 pair_block_tail_front_sm90_cf,pair_block,PairformerBlock,forward_infer,1
 pair_block_tail_transition_sm90_cf,pair_block,PairformerBlock,forward_infer,1
+pair_block_tail_transition_sm90_cf_hacc,pair_block,PairformerBlock,forward_infer,1

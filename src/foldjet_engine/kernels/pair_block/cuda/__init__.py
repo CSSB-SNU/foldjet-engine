@@ -134,12 +134,28 @@ def ext_tail_transition_cf():
 #: HACC_W2) with cf's non-finite flag (:func:`hacc_overflow_flag`; cf reruns without HACC when it is set, the engine does not), 3 = 2 with
 #: cf's AB128 (Wa | Wb as one m64n128 fp16 chain: cf level 1's launch). 0 = the fp32 form.
 HACC = int(os.environ.get("FOLDJET_ENGINE_CF_HACC", "0") or 0)
+#: HACC 1 only where it is faster than the fp32 form (kernel and PairformerBlock, H100: from L 384; slower at L 128-320); 2 and 3 have no gate
+HACC_MIN_LENGTH = int(os.environ.get("FOLDJET_ENGINE_CF_HACC_MIN_LENGTH", "384") or 384)
+#: OPT-IN, default 0: cf's level-2 HACC arms of the other two boundaries, toutGin90K (B, :func:`trimul_tail_front`) and goutgGin90K (C,
+#: :func:`tail_front_cf`): their gate, out-projection, q / k / v and bias products accumulated in fp16 (``*_cf_hacc.cu``)
+HACC_TG = int(os.environ.get("FOLDJET_ENGINE_CF_HACC_TG", "0") or 0)
+HACC_GG = int(os.environ.get("FOLDJET_ENGINE_CF_HACC_GG", "0") or 0)
 _HACC_OVF: dict = {}
 
 
 @functools.lru_cache(maxsize=None)
 def ext_tail_transition_cf_hacc():
     return _load("pair_block_tail_transition_sm90_cf_hacc_v1", "tail_transition_sm90_cf_hacc.cu", f"-I{_pdl.INCLUDE}")
+
+
+@functools.lru_cache(maxsize=None)
+def ext_trimul_tail_front_cf_hacc():
+    return _load("pair_block_trimul_tail_front_sm90_cf_hacc_v1", "trimul_tail_front_sm90_cf_hacc.cu", f"-I{_pdl.INCLUDE}")
+
+
+@functools.lru_cache(maxsize=None)
+def ext_tail_front_cf_hacc():
+    return _load("pair_block_tail_front_sm90_cf_hacc_v1", "tail_front_sm90_cf_hacc.cu", f"-I{_pdl.INCLUDE}")
 
 
 def hacc_overflow_flag(device) -> torch.Tensor:
@@ -221,11 +237,15 @@ def tail_transition_folds(tail: list[torch.Tensor], trans: list[torch.Tensor]):
 def trimul_tail_front(x, tri, folds, mask, scale: float):
     """The triangle multiplication's tail and the starting node's front: ``(y, q, k, v, sbias)`` for the update's input ``x`` [B, L, L, 128] and the
     contraction ``tri`` [128, B L, L]; ``folds`` from :func:`trimul_folds`.  ``y`` is a new tensor; ``sbias`` [B, 4, L, L] with the key mask."""
+    if HACC_TG:
+        return ext_trimul_tail_front_cf_hacc().trimul_tail_front(x, tri, *folds, mask, float(scale), PDL)
     return ext_trimul_tail_front().trimul_tail_front(x, tri, *folds, mask, float(scale), PDL)
 
 
 def tail_front_cf(x, o, folds, mask, length: int, scale: float, flip: bool):
     """:func:`tail_front` in cf's form (LayerNorm eps 1e-5): ``folds`` from :func:`tail_front_folds`; ``y`` overwrites ``o``."""
+    if HACC_GG:
+        return ext_tail_front_cf_hacc().tail_front(x, o, *folds, mask, int(length), float(scale), bool(flip), PDL)
     return ext_tail_front_cf().tail_front(x, o, *folds, mask, int(length), float(scale), bool(flip), PDL)
 
 
@@ -248,7 +268,7 @@ def _ring_ab(ring: torch.Tensor) -> torch.Tensor:
 
 def tail_transition_cf(x, o, folds, length: int):
     """:func:`tail_transition` in cf's form (both LayerNorm eps 1e-5): ``folds`` from :func:`tail_transition_folds`; a new tensor."""
-    if HACC:
+    if HACC and (HACC != 1 or length >= HACC_MIN_LENGTH):
         if HACC == 3:
             folds = (*folds[:2], _ring_ab(folds[2]))
         return ext_tail_transition_cf_hacc().tail_transition(x, o, *folds, int(length), int(HACC), hacc_overflow_flag(x.device), PDL)
@@ -264,3 +284,4 @@ def prebuild(target, rows):
         yield ext_trimul_tail_front
         yield ext_tail_front_cf
         yield ext_tail_transition_cf
+        yield ext_tail_transition_cf_hacc
