@@ -30,6 +30,7 @@ NOT_WEIGHT_DERIVED = {
     "kernels/integrations/local_dit_esm_b200.py:_ESM_BCOND32": "B200 constant ESM conditioning rows per device",
     "kernels/integrations/pwa_sm100.py:_CTR": "B200 PWA grid counters per (device, size)",
     "kernels/integrations/trimul_h100.py:_D128_FORMS": "H100 row-padded D128 pair mask / dropout-scale forms per (device, length, Lp, rows), not weight derived (an unmasked pair only, filled outside a capture)",
+    "kernels/pair_block/cuda/__init__.py:_HACC_OVF": "the opt-in cf HACC boundary kernels' overflow flag, one int32 word per device (zeroed per call), not weight derived",
     "kernels/integrations/pwa_wide.py:_ZERO32": "H100 PWA zero fp32 tensors per (shape, device), not weight derived (filled outside a capture, at most 64)",
     "kernels/integrations/attention_pair_bias_b200.py:_FORKS": "H100 APB fp32 inference side streams per (device, index)",
     "kernels/integrations/pwa_lt.py:_caps": "is-H100 per device index (a device constant)",
