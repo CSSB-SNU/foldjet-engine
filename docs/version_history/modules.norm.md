@@ -5,6 +5,10 @@ Each entry: `- **N** (date): text`.
 
 ## LayerNorm
 
+### triton (2026-12-29)
+
+- **2** (all cards without a key of their own; per-card triton keys +1): the Triton LayerNorm statistics (`layernorm_linear/triton/stats`, `te_style`, `adaln/triton` inference / training / ln_strided, `layernorm/triton/transpose`) sum x minus the first tile's mean (variance clamped at 0), single-tile rows exact two-pass (colabfold-cuda da15199c; GREEN vs fp64 on large-mean rows that were NaN or wrong; bits change on every row). H100 launch tables re-pretuned.
+
 ### version
 
 - **1**: current value (no dated entry recorded).

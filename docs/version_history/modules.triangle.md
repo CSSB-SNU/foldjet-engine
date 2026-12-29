@@ -355,6 +355,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ## TriangleMultiplication
 
+### triton (2026-12-29)
+
+- **2** (all cards without a key of their own; per-card triton keys +1): the Triton LayerNorm statistics (`layernorm_linear/triton/stats`, `te_style`, `adaln/triton` inference / training / ln_strided, `layernorm/triton/transpose`) sum x minus the first tile's mean (variance clamped at 0), single-tile rows exact two-pass (colabfold-cuda da15199c; GREEN vs fp64 on large-mean rows that were NaN or wrong; bits change on every row). H100 launch tables re-pretuned.
+
 ### Unattributed notes
 
 - (2026-11-10): rewired to the model kits
@@ -507,6 +511,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 
 ## TriangleMultiplicationRF3
 
+### triton (2026-12-29)
+
+- **2** (all cards without a key of their own; per-card triton keys +1): the Triton LayerNorm statistics (`layernorm_linear/triton/stats`, `te_style`, `adaln/triton` inference / training / ln_strided, `layernorm/triton/transpose`) sum x minus the first tile's mean (variance clamped at 0), single-tile rows exact two-pass (colabfold-cuda da15199c; GREEN vs fp64 on large-mean rows that were NaN or wrong; bits change on every row). H100 launch tables re-pretuned.
+
 ### Unattributed notes
 
 - (2026-11-10): sm_80 paths
@@ -601,6 +609,10 @@ unnumbered notes of the original comments, kept as they were written. "See Trian
 - **78** (2026-11-18, n2-trimul, inference): see TriangleMultiplication
 
 ## BidirectionalTriangleMultiplication
+
+### triton (2026-12-29)
+
+- **2** (all cards without a key of their own; per-card triton keys +1): the Triton LayerNorm statistics (`layernorm_linear/triton/stats`, `te_style`, `adaln/triton` inference / training / ln_strided, `layernorm/triton/transpose`) sum x minus the first tile's mean (variance clamped at 0), single-tile rows exact two-pass (colabfold-cuda da15199c; GREEN vs fp64 on large-mean rows that were NaN or wrong; bits change on every row). H100 launch tables re-pretuned.
 
 ### Unattributed notes
 

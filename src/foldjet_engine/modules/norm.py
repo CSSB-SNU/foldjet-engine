@@ -240,6 +240,7 @@ class LayerNorm(_Fp32ParamsMixin, BackendModule, nn.LayerNorm):
 
     backends = ("pytorch", "anthropic", "cueq", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 2,  # 2 (2026-12-29): the Triton LayerNorm one-pass statistics shifted by the first tile's mean, single-tile rows two-pass (cf da15199c; outputs change)
         "anthropic": 2,
         "cuda:h100_sm90": 5,  # the lean direct3 forward, 1024-thread dw / db reduce
         "cuda:a100_sm80": 4,  # the sm80 row backward without register spills, rows walked last to first

@@ -69,14 +69,15 @@ class Transition(BackendModule, MasterWeights):
 
     backends = ("pytorch", "anthropic", "cuda", "triton")
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 2,  # 2 (2026-12-29): the Triton LayerNorm one-pass statistics shifted by the first tile's mean, single-tile rows two-pass (cf da15199c; outputs change)
         "anthropic": 3,
         "anthropic:a100_sm80": 4,  # the pair_c256_n4 exclusion is capability 9.0 only (A100: the provider cell serves)
         "cuda:h100_sm90": 12,  # inference: D 256 forward on 96-row tiles and the hidden-split D 512 fp32 expand where 128-row blocks leave a part-filled last wave (192^2 rows)
         "cuda:a100_sm80": 10,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 wide-chain training: bf16 d_xn GEMM into a bf16-reading ln_bwd on the high-priority stream
-        "triton:a100_sm80": 2,
+        "triton:a100_sm80": 3,  # 3: as "triton" 2
         "cuda:5090_sm120": 12,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); cuda:a100_sm80 9's backward streams; folded-LayerNorm inference tile choice by rows
         "cuda:b200_sm100": 67,  # fp32 with TF32 off runs on the IEEE fp32 CUDA chain (kernels/ieee_f32)
-        "triton:b200_sm100": 22,
+        "triton:b200_sm100": 23,  # 23: as "triton" 2
         "cuda:a5000_sm86": 4,  # as 3; fp32 training at few rows (token-single, up to 4096 rows, rows a multiple of 32): the forward saves a / b and h, the backward skips the a / b recompute and the transposing copies (as a6000_sm86 6); as 2; no stats side stream; the LayerNorm folded into the dual GEMM from D 256 (late-fold kernel, transition_dual_sm86.cu: row and column terms loaded after the mainloop)
         "cuda:a6000_sm86": 6,  # as 5; fp32 training at few rows (token-single, up to 4096 rows, rows a multiple of 32): the forward saves a / b (fp32) and h, the dh GEMM is the only GEMM of the gate backward, the weight-gradient GEMMs read the saves without transposing copies (bit-identical outputs; D 768 / n 2 L384 0.2775 -> 0.220 ms, Triton 0.252); as 4 (the saved-activation backward on one stream from 262144 rows); as 3; no stats side stream; late-fold dual GEMM from D 256 on every call above 1024 rows (D 256 / n 2 bf16 eval at L 384 and above within 2 % of Triton)
     }

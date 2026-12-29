@@ -1057,10 +1057,11 @@ class TokenDiTMiniWorldBiasOnly(BackendModule):
     # L 8192 and B > 1 folds; cuda:a100_sm80 6: the training pair-bias backward on TF32 tensor cores; cuda:5090_sm120 8: as the A100,
     # plus the cached out-projection casts of fp32 masters (sm_80 token attention); cuda:b200_sm100 4: the exact fp32 logits on the B200
     backend_versions: ClassVar[dict[str, int]] = {
+        "triton": 2,  # 2 (2026-12-29): the Triton LayerNorm one-pass statistics shifted by the first tile's mean, single-tile rows two-pass (cf da15199c; outputs change)
         "cuda:a100_sm80": 9,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef); bf16 inference: the expand GEMM with the SwiGLU, the squeeze / to_out GEMMs with the gated residual (gemm_epi_sm80); the AdaLN / transition row passes' sigmoid as ex2 + rcp, the attention core on 64-key tiles
         "cuda:h100_sm90": 11,  # the sigmoid / SiLU of the row and epilogue passes as ex2 + rcp (__fdividef)
         "cuda:5090_sm120": 11,  # bf16 inference at the odd multiples of 64 tokens (64-query core, measured GEMM tiles at 5 samples)
-        "triton:5090_sm120": 2,
+        "triton:5090_sm120": 3,  # 3: as "triton" 2
         "cuda:b200_sm100": 4,
     }
 
