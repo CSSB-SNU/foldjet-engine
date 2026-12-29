@@ -129,3 +129,21 @@ def test_adaln_cond_affine_and_stats(kind, n, seed):
     _check(aff, _ln64(cond), F.layer_norm(cond, (n,), eps=EPS))
     _, rstd, c1 = _cond_affine_stats(cond, lnw, EPS, x, EPS, shape_key=atom_key(M))
     _check(rstd, _rstd64(x), torch.rsqrt(x.var(-1, unbiased=False) + EPS))
+
+
+@pytest.mark.parametrize("block_k,block_m1", [(512, 1), (512, 4), (1024, 1)])
+@pytest.mark.parametrize("kind,n,seed", CASES)
+def test_stats_triton_covering(kind, n, seed, block_k, block_m1):
+    """The single-tile branch (BLOCK_K >= K: the whole row register-resident, exact two-pass), launched with the tile forced."""
+    import triton
+
+    from foldjet_engine.kernels.layernorm_linear.triton.stats import _stats_kernel
+
+    x = _rows(kind, n, seed)
+    rstd = torch.empty(M, device="cuda", dtype=torch.float32)
+    c1 = torch.empty_like(rstd)
+    _stats_kernel.fn[(triton.cdiv(M, block_m1),)](
+        x, rstd, c1, M, n, EPS, x.stride(0), x.stride(1), BLOCK_M1=block_m1, BLOCK_K=block_k, shape_key=0, num_warps=4
+    )
+    _check(rstd, _rstd64(x), torch.rsqrt(x.var(-1, unbiased=False) + EPS))
+    _check(c1, (x.double().mean(-1) * _rstd64(x)), x.mean(-1) * torch.rsqrt(x.var(-1, unbiased=False) + EPS))
