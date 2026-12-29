@@ -58,6 +58,7 @@ torch::Tensor triattn_stream(torch::Tensor q, torch::Tensor k, torch::Tensor v, 
   const int qt = (int)(S / 64), nPair = (3 - qt % 3) % 3, nTrip = (qt - 2 * nPair) / 3;
   p.items = (nTrip + nPair) * (int)(rows / 4) * (int)H;
   fillTailBal(p, sms, 2, nTrip + nPair, nTrip);
+  TORCH_CHECK(fillItemDiv(p, sms, nTrip + nPair, nTrip, nPair), "triattn_stream: the item count is past the reciprocal item decode's range");
   static const bool ready = [] {
     for (auto kernel : {triattn_stream_cf_sm90<false>, triattn_stream_cf_sm90<true>, triattn_stream_cf_sm90<false, true>, triattn_stream_cf_sm90<true, true>})
       C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));

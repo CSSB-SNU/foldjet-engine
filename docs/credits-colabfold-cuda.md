@@ -157,3 +157,20 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
 - contributors of the upstream files' history: sokrypton (tout90 73, goutggin90 62, gout90 66, trans90 20 commits), Zhen Cao (gout90 1);
   `Co-authored-by` trailers: BIO-RAT, Travis Pinney, Alex Naka, Stanislav S Moroz, Danial Gharaie, CZ / zhencao2006 / Zhen Cao, Sanjyot Shenoy,
   Ramith Hettiarachchi, SanggeunParrk, and the AI agents named in the trailers (Claude, Fable, ChatGPT, Gemini)
+
+## TriangleAttention cores: work-item decode without integer division (H100, batch 6)
+
+- upstream: `af3/src/flash90.cuh` @ 560f103a72d552ab5fd9cfd0aa9da2a266d7ce83 (#1213: `fillItemDiv`, the reciprocal `itemAt` of `streamRows16_4x3K`):
+  floor(x / d) = umulhi(x + 1, floor((2^32 - 1) / d)) with host-checked domains, the rotation mode moved to the host
+- engine: `triangle_attention/cuda/h100_sources/triattn_stream_cf.cuh` (`fillItemDiv`, `udiv`, `itemAt`; glue `triattn_stream_cf_sm90.cu`) restated on this
+  file's own item order and tail map; `triattn_sm90.cu` (the training forward core's task `decode`, `TA_UDIV`) and `triattn_bwd_sm90.cu` (the task decodes of
+  the dK / dV and dQ kernels, reciprocals taken at kernel start), the technique only. Bit-identical outputs
+- contributors: sokrypton <so3@mit.edu> (commit), `Co-authored-by` DANIAL (Danial Gharaie, Danialgharaie); the commit names ChatGPT for #1213
+
+## TriangleAttention training forward core: next-bias prefetch during PV (idea only, no code copied)
+
+- upstream: `af3/src/tok90.cuh` @ 4b8dd07ffc322652c18e340441eca5d3dbca00a5 (#1226: right after the PV wgmma is issued, wait for the next bias tile and read
+  its first packed words; widen them after the product)
+- engine: `triangle_attention/cuda/h100_sources/triattn_sm90.cu` (`bias_pre`, `TA_BPRE`): the next sub-step's first 4 of 8 bias ldmatrix loads are issued
+  behind this sub-step's PV; the G phase widens them. Bit-identical outputs
+- contributors: sokrypton <so3@mit.edu> (commit)
