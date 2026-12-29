@@ -214,7 +214,10 @@ __all__ = [
     "apply_init",
     "backbone_update",
     "describe_init",
+    "describe_modules",
     "from_shared_pair",
+    "get_module",
+    "list_modules",
     "load_af2_msa_attention_state_dict",
     "load_af2_multimer_state_dict",
     "load_rfd4_trunk_state_dict",
@@ -226,3 +229,37 @@ __all__ = [
     "stream_add_cast",
     "template_pair_input",
 ]
+
+
+def describe_modules() -> dict[str, tuple[str, ...]]:
+    """Return ``{class_name: backends_tuple}`` for every exported :class:`BackendModule`."""
+    out: dict[str, tuple[str, ...]] = {}
+    ns = globals()
+    for name in sorted(__all__):
+        obj = ns.get(name)
+        if isinstance(obj, type) and issubclass(obj, BackendModule) and obj is not BackendModule:
+            out[name] = tuple(obj.backends)
+    return out
+
+
+def list_modules(backend: str | None = None) -> tuple[str, ...]:
+    """Return exported :class:`BackendModule` names, optionally filtered by ``backend``."""
+    table = describe_modules()
+    if backend is None:
+        return tuple(table)
+    return tuple(name for name, backends in table.items() if backend in backends)
+
+
+def get_module(name: str) -> type[BackendModule]:
+    """Look up an exported :class:`BackendModule` class by name, suggesting close matches on typos."""
+    ns = globals()
+    obj = ns.get(name)
+    if isinstance(obj, type) and issubclass(obj, BackendModule) and obj is not BackendModule:
+        return obj
+    import difflib
+
+    known = list(describe_modules())
+    close = difflib.get_close_matches(name, known, n=3, cutoff=0.5)
+    hint = f" Did you mean: {', '.join(close)}?" if close else ""
+    msg = f"Unknown foldjet_engine module {name!r}.{hint} Call foldjet_engine.modules.list_modules() to see all {len(known)} modules."
+    raise KeyError(msg)

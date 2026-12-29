@@ -104,8 +104,10 @@ pip install --no-deps nvidia-cutlass==4.2.0.0 nvidia-mathdx==25.6.0   # into the
 export CUTLASS_PATH=/path/to/cutlass-v4.2.0                  # or point at a checkout
 ```
 
-`python -m foldjet_engine.kernels._headers show` prints what is found. `FOLDJET_ENGINE_NO_DOWNLOAD=1` forbids the download (a
-build that needs missing headers then fails with the options above).
+`foldjet-engine doctor` (or `python -m foldjet_engine.doctor`) checks the detected GPU, prebuilt kernel wheels, JIT toolchain,
+and available backends; `foldjet-engine headers` prints what CUTLASS / MathDx headers are found (`--fetch` downloads them into
+the local header cache), and `foldjet-engine wheels` lists every prebuilt bundle and its install/cache state.
+`FOLDJET_ENGINE_NO_DOWNLOAD=1` forbids the download (a build that needs missing headers then fails with the options above).
 
 ## Environment variables
 

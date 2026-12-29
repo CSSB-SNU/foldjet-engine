@@ -44,6 +44,9 @@ Documentation = "https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/READM
 Source = "https://github.com/CSSB-SNU/foldjet-engine"
 Changelog = "https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/README.md"
 
+[project.scripts]
+foldjet-engine = "foldjet_engine.doctor:main"
+
 [project.optional-dependencies]
 # External baselines (backends "cueq" / "anthropic" connect to them; never required by the engine's own backends).
 #   (the transformers fork Anthropic's esmfold2 kit needs -- its ef2_msa / ef2_w4 levers import transformers.models.esmfold2 -- is a git

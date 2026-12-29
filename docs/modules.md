@@ -274,7 +274,7 @@ versions that backend on one card only and wins over the plain `"<backend>"` key
 
 ## Downstream requests the classes do not take (decisions)
 
-FoldJet's engine requests (its `docs/ENGINE-REQUESTS.md`) that are answered by a statement rather than a class:
+FoldJet's engine requests (in the FoldJet repository's `ENGINE-REQUESTS.md`) that are answered by a statement rather than a class:
 
 | request | decision |
 |---|---|

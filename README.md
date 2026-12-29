@@ -23,6 +23,7 @@ for the names that are still environment variables; the development switches are
 pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cu129
 pip install foldjet-engine                  # the kernels of your GPU are downloaded on first use (34-106 MB, once)
 # or with them: pip install "foldjet-engine[h100]"   (a100, rtx5090, b200; all = the four, for images and offline machines)
+foldjet-engine doctor                       # check GPU, prebuilt kernel wheels, headers, and ready backends
 ```
 
 Python >= 3.10, PyTorch >= 2.8, Triton >= 3.3, Linux x86-64. On CPython 3.12 with torch 2.13 / CUDA 12.9 the four cards below have prebuilt
