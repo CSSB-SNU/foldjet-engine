@@ -672,3 +672,9 @@ define `CF_EXPF`); unset or 0: the exact cores (bit-identical to 64ad92e6e, chec
 Core alone (L 384 - 1024, 3 jobs): 24 / 28 0.80 - 0.84, 25 0.87 - 0.90, 2 0.93 - 0.95, 14 0.94 - 0.96, 1 0.98. Modules (d_pair 128, eval): TriangleAttention(AF3)
 L 512 / 1024 with 25: -5.5 / -7.8 %, with 24: -9.6 / -13 %; PairformerBlock L 512 / 768 with 25: -4.0 / -5.0 %, with 24: -6.4 / -8.3 %. Inference only (fp16
 arguments to the exponential; training keeps fp32 logits and softmax). Report: cf-bringin/c3/reports/e1.md.
+Follow-up (e1): module accuracy against fp64 with the harness rule (TriangleAttention / AF3 every d_pair at L 128 - 512 (d_pair 64 / 128 to 768), PairformerBlock
+L 128 - 512; harness inputs, wide4 / wide8 weights, V outlier channels, padded masks; 3 seeds): form 25 has the exact cores' lights on every TriangleAttention case
+(GREEN / YELLOW / RED counts equal, worst error x1.6 of the exact core's); PairformerBlock, whose exact core already sits at its tolerance, 5 cases GREEN -> YELLOW
+and 3 YELLOW -> GREEN of 240. Gate `CF_EXPF_GATED_STREAM_MAXL` = 320: the gated calls on core_stream up to L 320 keep the exact exponentials (form 25 was
+0 - 6 % slower there in the module). d_pair-128 path and PairformerBlock (protenix) L 128 - 1536: 0.90 - 0.99 of the exact; 16- and 64-channel heads are not
+on the cf cores (unchanged).

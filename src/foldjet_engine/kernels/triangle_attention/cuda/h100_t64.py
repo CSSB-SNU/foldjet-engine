@@ -276,6 +276,19 @@ def cf_expf() -> int:
     return v
 
 
+#: the gated (width-generic) calls on core_stream up to this length keep the exact exponentials: form 25 was measured 0 - 6 % SLOWER there in the module
+#: (L 128 / 192 / 320, d_pair 256 - 512 and 64 x 4 heads; e1), though faster on the core alone with random inputs
+CF_EXPF_GATED_STREAM_MAXL = 320
+
+
+def cf_expf_for(length: int, batch: int, heads: int, gated: bool) -> int:
+    """The CF_EXPF form for one call: ``cf_expf()``, or 0 where it was measured slower (``CF_EXPF_GATED_STREAM_MAXL``)."""
+    e = cf_expf()
+    if e and gated and length <= CF_EXPF_GATED_STREAM_MAXL and cf_route(length, batch, heads, gated) == "stream":
+        return 0
+    return e
+
+
 def cf_route(length: int, batch: int, heads: int, gated: bool = False) -> str | None:
     """'short' (``core_short``), 'stream' (``core_stream``) or None (the fp16 cores) for a 32-channel-head inference call, as measured.  ``gated``: the gate in
     the core's epilogue (the width-generic path and the wide front, 2 - 16 heads)."""
@@ -310,7 +323,7 @@ def _stream(q, k, v, sbias, scale, want_lse, gate, want_out, key_args, bias_tran
     if not sbias.is_contiguous():
         return None
     args = (q, k, v, sbias, scale, key_args.get("key_mask"), bias_transposed)
-    expf = cf_expf()
+    expf = cf_expf_for(L, B, H, gated)
     if cf_route(L, B, H, gated) == "short":
         o = (core_short(expf) if expf else core_short()).triattn_short(*args, gate=gate)
     else:

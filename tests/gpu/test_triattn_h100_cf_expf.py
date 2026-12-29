@@ -99,3 +99,16 @@ def test_switch_default_off_and_dispatch(monkeypatch) -> None:
     monkeypatch.setenv("FJE_TRIATTN_CF_EXPF", "7")
     with pytest.raises(ValueError):
         t64.cf_expf()
+
+
+def test_length_gate(monkeypatch) -> None:
+    from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
+    monkeypatch.setenv("FJE_TRIATTN_CF_EXPF", "25")
+    assert t64.cf_expf_for(320, 1, 8, True) == 0  # gated, core_stream, measured slower
+    assert t64.cf_expf_for(128, 1, 8, True) == 0
+    assert t64.cf_expf_for(256, 1, 8, True) == 25  # gated, core_short
+    assert t64.cf_expf_for(384, 1, 8, True) == 25
+    assert t64.cf_expf_for(320, 1, 4, False) == 25  # the d_pair-128 path
+    monkeypatch.setenv("FJE_TRIATTN_CF_EXPF", "0")
+    assert t64.cf_expf_for(384, 1, 8, True) == 0
