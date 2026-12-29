@@ -1,8 +1,14 @@
 """old-128 route vs native-64 routes, same process, warm CUDA graph, interleaved rounds, minimum.
 usage: python table.py DH L...   routes: old128 (production core_h16 at 128-multiples, the tail-tile base core with padded bias at odd 64-multiples),
 w64c2 / w64c3 (native 64-query / 64-key core, 2 / 3 consumer warpgroups, no padding), o64 (odd lengths only: 128-query layout + 64-key tail pipeline + four-row tail tasks)."""
-import os, sys, time, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64, h100_sm90 as hs
+import os
+import sys
+import time
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 dev = "cuda"
 dh = int(sys.argv[1])
@@ -38,8 +44,8 @@ for L in map(int, sys.argv[2:]):
         with torch.cuda.graph(g):
             fns[n]()
         graphs[n] = g
-    best = {n: 1e9 for n in names}
-    for rd in range(9):
+    best = dict.fromkeys(names, 1000000000.0)
+    for _rd in range(9):
         for n in names:
             t = time.perf_counter()
             for _ in range(30):

@@ -9,9 +9,9 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ligand_bench import graph_time  # noqa: E402
+from ligand_bench import graph_time
 
-from foldjet_engine.modules.mpnn import ligand as lg  # noqa: E402
+from foldjet_engine.modules.mpnn import ligand as lg
 
 L = int(sys.argv[1])
 M = int(sys.argv[2]) if len(sys.argv) > 2 else 25
@@ -59,11 +59,11 @@ for name, (fn, tensors) in {
     "pair features": pair_case(),
     "node features": node_case(),
 }.items():
-    def fwd():
+    def fwd(fn=fn):
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             return fn()
 
-    def both():
+    def both(fn=fn):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = fn()
         out.float().sum().backward()

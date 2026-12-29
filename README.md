@@ -12,7 +12,9 @@ what each module must serve (requirements tables), measures accuracy against a f
 from human-managed version numbers, which results are current (the judge).
 
 Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): `import miniworld_engine` and the `MINIWORLD_*` variables still work,
-with a warning ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)).
+with a warning ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)) —
+for the names that are still environment variables; the development switches are no longer read from the environment at all
+(`foldjet_engine._switches`, [switch reference](docs/env_switches.md)).
 
 ## Install
 

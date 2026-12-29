@@ -1,6 +1,11 @@
 """time of a full tile vs a tail tile of pwa_fwd_odd (one tile kind only, round robin; low and full contention). usage: python tiles.py OUT.jsonl"""
-import json, sys, torch
+import json
+import sys
+
+import torch
+
 from foldjet_engine.kernels.integrations import pwa_train as P
+
 fo = P._build("miniworld_pwa_fwd_odd", "pwa_fwd_odd.cu")
 H, C, D, dev = 8, 32, 64, "cuda"
 out = open(sys.argv[1], "a")
@@ -22,5 +27,5 @@ for N in (192, 320, 448):
         for sched, nt, name in ((12, F, "full"), (22, TL, "tail")):
             us = t(lambda: fo.pwa_fwd_odd(w16, v, y, wg, wo, m, 3, sched, True, True, ctas))
             per_cta = -(-nt // ctas)
-            rec = dict(N=N, ctas=ctas, kind=name, tiles=nt, per_cta=per_cta, us=us, us_per_tile=round(us / per_cta, 2))
+            rec = {"N": N, "ctas": ctas, "kind": name, "tiles": nt, "per_cta": per_cta, "us": us, "us_per_tile": round(us / per_cta, 2)}
             out.write(json.dumps(rec) + "\n"); out.flush(); print(rec, flush=True)

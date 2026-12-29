@@ -1,10 +1,8 @@
-# ruff: noqa: T201
 """Module-level harness of the ef2inv trunk TriMul: frozen weights, pair [1, R, R, 256] bf16 requiring grad, row-padded unpadded form
 (``trimul_h100.update_rowpadded``), forward + input-gradient backward. MODE=time (CUDA-graph ms, alternating arms via env), prof (torch
 profiler kernel table, eager), ncu (cudaProfilerStart/Stop around one iteration), acc (rms / max vs fp64)."""
 import os
 import statistics
-import time
 
 import torch
 
@@ -55,7 +53,6 @@ def main():
     m, pair, cot, keep, lp = build()
     print(f"L={L} lp={lp} rows={L + L % 2}", flush=True)
     if MODE in ("prof", "ncu", "acc", "bit"):   # flags of the first ARM (name:flag=1,...) apply to the single-arm modes
-        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
 
         for fl in filter(None, (os.environ.get("ARMS", ":").split(";")[0].partition(":")[2]).replace("+", ",").split(",")):
             k, v = fl.split("=")
@@ -112,8 +109,6 @@ def main():
             print(f"BIT L={L} y_equal {torch.equal(ry, y.cpu())} dx_equal {torch.equal(rdx, dx.cpu())}")
         return
     if MODE == "eq":   # ARMS: y / dx of every arm against the first arm (bit equality + max abs diff)
-        from foldjet_engine.kernels.integrations import trimul_h100 as TH
-        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
 
         outs = {}
         for arm in [a for a in os.environ.get("ARMS", "default:").split(";") if a]:
@@ -129,8 +124,6 @@ def main():
     # time: CUDA graphs of K iterations, one per ARM (env ARMS="name:flag=0,flag=1;name2:..."; flags set on h100_b200style / trimul_h100
     # at capture time), replayed alternately in this process
     from foldjet_engine.capture import static_weights
-    from foldjet_engine.kernels.integrations import trimul_h100 as TH
-    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style as HB
 
     arms = [a for a in os.environ.get("ARMS", "default:").split(";") if a]
     K = 20

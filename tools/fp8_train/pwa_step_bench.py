@@ -16,7 +16,7 @@ specs = sys.argv[1:]
 OUT = os.environ.get("PWA_BENCH_OUT", "pwa_step_bench") + ".jsonl"
 DONE = set()
 if os.path.exists(OUT):
-    for line in open(OUT):  # noqa: SIM115
+    for line in open(OUT):
         DONE.add(json.loads(line)["case"])
 DEADLINE = int(os.environ.get("DEADLINE", time.time() + 500)) - 40
 dev = "cuda"

@@ -10,9 +10,9 @@ import torch
 from torch.profiler import ProfilerActivity, profile
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from triattn_train_ab import build, inputs, make_step  # noqa: E402
+from triattn_train_ab import build, inputs, make_step
 
-from foldjet_engine.kernels.triangle_attention.cuda import h100_up64 as up  # noqa: E402,F401
+from foldjet_engine.kernels.triangle_attention.cuda import h100_up64 as up  # noqa: F401
 
 p = argparse.ArgumentParser()
 p.add_argument("--flavour", default="boltz")

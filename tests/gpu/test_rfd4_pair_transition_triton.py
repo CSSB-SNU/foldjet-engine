@@ -21,7 +21,7 @@ def upstream(z, m, gamma, beta, w1, b1, w2, b2):
 
 def case(seed, n, batch=1):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    rnd = lambda *s: torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    rnd = lambda *s: torch.randn(*s, device="cuda", generator=g)
     params = [1 + 0.1 * rnd(D), 0.1 * rnd(D), rnd(HID, D) / D**0.5, 0.1 * rnd(HID), rnd(D, HID) / HID**0.5, 0.1 * rnd(D)]
     mask = torch.arange(n, device="cuda") < n - n // 8
     m = (mask[:, None] & mask[None, :]).expand(batch, n, n).float()
@@ -39,7 +39,7 @@ def run(fn, z, m, params, dy, dtype, grad):
     if grad:
         y.backward(dy.to(y.dtype))
         out["dz"] = x.grad
-        out.update({k: p.grad for k, p in zip(("dgamma", "dbeta", "dw1", "db1", "dw2", "db2"), ps)})
+        out.update({k: p.grad for k, p in zip(("dgamma", "dbeta", "dw1", "db1", "dw2", "db2"), ps, strict=False)})
     return {k: v.double() for k, v in out.items()}
 
 

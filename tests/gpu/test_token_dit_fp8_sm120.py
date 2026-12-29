@@ -89,7 +89,7 @@ def f8():
 
 def _on(F, places):
     F.PLACES, F.MIN_ROWS = F._parse(places), 0
-    F.STATS.update({k: 0 for k in F.STATS})
+    F.STATS.update(dict.fromkeys(F.STATS, 0))
 
 
 @pytest.mark.parametrize("module", CLASSES)
@@ -148,7 +148,7 @@ def test_default_untouched_and_gate(f8, module):
     f8.PLACES = frozenset()
     assert torch.equal(rig.run(), y0)
     f8.PLACES, f8.MIN_ROWS = f8._parse("all"), 641
-    f8.STATS.update({k: 0 for k in f8.STATS})
+    f8.STATS.update(dict.fromkeys(f8.STATS, 0))
     assert torch.equal(rig.run(), y0)
     assert f8.STATS["calls"] == 0 and f8.STATS["declined"] >= 1, f8.STATS
 
@@ -183,13 +183,13 @@ def test_safe_preset_and_route_stats(f8):
     snap = fp8._snapshot()
     try:
         fp8.enable("safe")
-        assert f8.PLACES == frozenset({"expand"}) and fp8.status()["token_dit"] == ["expand"]
+        assert frozenset({"expand"}) == f8.PLACES and fp8.status()["token_dit"] == ["expand"]
         f8.MIN_ROWS = 0
         fp8.reset_route_stats()
         Rig(_case("TokenDiTProtenix", 256)).run()
         st = fp8.route_stats()["token_dit"]
         assert st["calls"] >= 1 and st["expand"] >= 1, st
         fp8.disable()
-        assert f8.PLACES == frozenset()
+        assert frozenset() == f8.PLACES
     finally:
         fp8._restore(snap)

@@ -11,15 +11,14 @@ dA = b dO^T, dB = a dO (two batched GEMMs); the projection / LayerNorm backward 
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
-import os
 from pathlib import Path
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels._compile import opaque
 
 G, K, P, CM = 8, 8, 512, 64

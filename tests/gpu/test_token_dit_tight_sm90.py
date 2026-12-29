@@ -96,7 +96,7 @@ def test_tight_extent_equals_bucket_padded_call(dtype: str, act: torch.dtype, re
     bucket = -(-real // 64) * 64
     cuda = copy.deepcopy(base).set_backend("cuda")
     inp = _inputs(cuda, tight, act)
-    for k, v in inp.items():
+    for v in inp.values():
         if isinstance(v, torch.Tensor) and v.dtype is torch.bool:
             v[..., real:] = False
     padded = _pad(inp, tight, bucket)

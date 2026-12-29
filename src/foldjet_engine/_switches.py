@@ -497,7 +497,7 @@ def get(name: str, default: str | None = None) -> str | None:
     return ENV.get(name, default)
 
 
-def set(name: str, value: object | None) -> None:  # noqa: A001
+def set(name: str, value: object | None) -> None:
     """Set a switch (``None``: back to its default)."""
     if value is None:
         ENV._v.pop(name, None)

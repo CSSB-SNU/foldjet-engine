@@ -1,6 +1,12 @@
 """us per pair row of old128 / n64 / n64d at L with a varying number of pair rows N (wave quantization: the task count is B*H*ceil(N/3)*(L/128) for n64d)."""
-import sys, time, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64, h100_sm90 as hs
+import sys
+import time
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 L = int(sys.argv[1]); dh = 32
 old = hs.core_h16(); old_o = t64.core_h16(); n64 = t64.core_n64(); n64d = t64.core_n64d()
 odd = L % 128 == 64

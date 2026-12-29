@@ -32,12 +32,12 @@ def _original(pdb: str, checkpoint: str):
 
 def _ours_inputs(features, order, dtype=torch.float32):
     length = features["S"].shape[1]
-    return dict(
-        backbone=features["X"].to(dtype), sequence=features["S"].long(), residue_mask=features["mask"].bool(),
-        residue_index=features["R_idx"].long(), chain_index=features["chain_labels"].long(), decoding_order=order.long(),
-        patch_index=torch.arange(length, device=order.device)[None].contiguous(), ligand_coordinates=features["Y"].to(dtype),
-        ligand_types=features["Y_t"].long(), ligand_mask=features["Y_m"].to(dtype),
-    )
+    return {
+        "backbone": features["X"].to(dtype), "sequence": features["S"].long(), "residue_mask": features["mask"].bool(),
+        "residue_index": features["R_idx"].long(), "chain_index": features["chain_labels"].long(), "decoding_order": order.long(),
+        "patch_index": torch.arange(length, device=order.device)[None].contiguous(), "ligand_coordinates": features["Y"].to(dtype),
+        "ligand_types": features["Y_t"].long(), "ligand_mask": features["Y_m"].to(dtype),
+    }
 
 
 @needs_original
@@ -197,9 +197,9 @@ def test_message_backward_kernel(atoms, groups, context, monkeypatch):
 
     g = torch.Generator(device="cuda")
     g.manual_seed(1)
-    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)
     edge_w = 384 if context else 256
-    values = dict(x1=r(groups, atoms, 128), base=r(groups, 128), w1=r(128, edge_w, sc=0.05), w2=r(128, 128, sc=0.05), b2=r(128))
+    values = {"x1": r(groups, atoms, 128), "base": r(groups, 128), "w1": r(128, edge_w, sc=0.05), "w2": r(128, 128, sc=0.05), "b2": r(128)}
     if context:
         values["x2"] = r(groups, atoms, 128)
     mask = (torch.rand(groups, atoms, device="cuda", generator=g) < 0.8).float()
@@ -218,7 +218,7 @@ def test_message_backward_kernel(atoms, groups, context, monkeypatch):
         lambda t: lg._message_reduce_reference(t["x1"], t.get("x2"), t["base"], mask.double(), t["w1"], t["w2"], t["b2"], 30.0), torch.float64, False
     )
     reference["w1"][:, :128] = 0.0  # the node-side block's gradient is not the Function's (it enters through ``base``)
-    run = lambda: grads_of(  # noqa: E731
+    run = lambda: grads_of(
         lambda t: lg._LigandMessageReduce.apply(t["x1"].bfloat16(), t.get("x2") if "x2" not in t else t["x2"].bfloat16(), t["base"], mask, t["w1"], t["w2"], t["b2"], 30.0),
         torch.float32, True,
     )
@@ -234,9 +234,9 @@ def test_pair_backward_kernel(atoms, residues, consumers, monkeypatch):
 
     g = torch.Generator(device="cuda")
     g.manual_seed(2)
-    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    r = lambda *s, sc=0.5: sc * torch.randn(*s, device="cuda", generator=g)
     coords = 4.0 * r(1, residues, atoms, 3)
-    values = dict(w_pair=r(128, 16, sc=0.3), gamma=1.0 + r(128, sc=0.1), beta=r(128, sc=0.1), w_y=r(128, 128, sc=0.05), b_y=r(128))
+    values = {"w_pair": r(128, 16, sc=0.3), "gamma": 1.0 + r(128, sc=0.1), "beta": r(128, sc=0.1), "w_y": r(128, 128, sc=0.05), "b_y": r(128)}
     cotangent = r(1, residues, atoms, atoms, 128)
 
     def grads_of(function, dtype, autocast):
@@ -250,7 +250,7 @@ def test_pair_backward_kernel(atoms, residues, consumers, monkeypatch):
     reference = grads_of(
         lambda t: sum(weights) * lg._pair_features_reference(coords.double(), t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5), torch.float64, False
     )
-    run = lambda: grads_of(  # noqa: E731
+    run = lambda: grads_of(
         lambda t: _weighted_sum(lg._LigandPairFeatures.apply(coords, t["w_pair"], t["gamma"], t["beta"], t["w_y"], t["b_y"], 1e-5, consumers), weights), torch.float32, True
     )
     _check_kernel_backward(run, reference, list(values), monkeypatch)

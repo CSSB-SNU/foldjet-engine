@@ -22,13 +22,11 @@ dO_e V_e^T (fp32) -> the softmax gradients -> dW = dC y, dy_ln = dC^T W (fp32) -
 # history: docs/version_history/kernels.integrations.bidir_triattn_h100.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
-
-import os
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import shared_forms as _shared
 
 #: pair widths the glue LayerNorm takes (C % 8 == 0, C <= 512)
@@ -166,8 +164,7 @@ def _ln_bwd(g, bo, dyln, x, dy, lnw, mean, rstd, L):
 
         dx, part = b200_bidir.lnb().ln_bwd128(dyln, x, dy, lnw.float().contiguous(), mean, rstd, L, False, 2, False)
         return dx, b200_bidir.lnb().colsum256(part)  # one launch (the shared colsum: two)
-    else:
-        dx, part = g.ln_bwd(dyln, x, dy, lnw.float().contiguous(), mean, rstd, L, False)
+    dx, part = g.ln_bwd(dyln, x, dy, lnw.float().contiguous(), mean, rstd, L, False)
     return dx, (bo.bo_colsum(part) if bo is not None else part.sum(0))  # B200: one deterministic launch (torch: a slow tall reduce)
 
 

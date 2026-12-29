@@ -5,10 +5,9 @@ columns (K = 256, the LayerNorm shift in the GEMM bias), the persistent TokenPai
 import copy
 
 import pytest
-
-from foldjet_engine import _switches as _sw
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.measure import config as C
 from foldjet_engine.modules import TokenPairInit, TriangleAttentionAF3, TriangleAttentionChai1
 

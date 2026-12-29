@@ -1,6 +1,10 @@
 """hang isolation: python dbg.py DEFS(;-separated) S  -- one w64 launch, watchdog named hang, error vs fp64 if it returns"""
-import sys, torch
+import sys
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 m = t64.core_w64(tuple(x for x in sys.argv[1].split(";") if x))
 S = int(sys.argv[2]); B, H, dh = 1, 4, 32
 torch.manual_seed(0)

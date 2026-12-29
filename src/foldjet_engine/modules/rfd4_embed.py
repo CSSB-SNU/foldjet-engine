@@ -109,7 +109,7 @@ def why_not(builder: torch.nn.Module) -> str | None:
     return None
 
 
-def _cond_times(builder: torch.nn.Module, batch_nn: dict):  # noqa: ANN202
+def _cond_times(builder: torch.nn.Module, batch_nn: dict):
     """The per-example conditioning as the kernels' ``CondTimes`` (time embeddings only, RMSNorms with weights, fp32 parameters), else
     None (upstream's modules then make gamma and beta)."""
     import math
@@ -156,7 +156,7 @@ def connect(builder: torch.nn.Module) -> bool:
     ops = _ops()
 
     def fallback(batch_nn: dict, reason: str) -> torch.Tensor:
-        builder._foldjet_fallback = reason  # noqa: SLF001
+        builder._foldjet_fallback = reason
         return upstream(batch_nn)
 
     def forward(batch_nn: dict) -> torch.Tensor:
@@ -175,7 +175,7 @@ def connect(builder: torch.nn.Module) -> bool:
             return fallback(batch_nn, f"pair feature {features}")
         cond = _cond_times(builder, batch_nn)
         if cond is not None:
-            builder._foldjet_fallback = None  # noqa: SLF001
+            builder._foldjet_fallback = None
             cf = builder.cond_factory
             params = [cf.linear_out.weight, cf.ln_out.weight, ada.norm_cond.weight, ada.to_gamma[0].weight, ada.to_gamma[0].bias,
                       ada.to_beta.weight]
@@ -184,9 +184,9 @@ def connect(builder: torch.nn.Module) -> bool:
         gamma, beta = ada.to_gamma(normed), ada.to_beta(normed)
         if gamma.dim() != 2 or gamma.dtype != torch.bfloat16 or beta.dtype != torch.bfloat16:
             return fallback(batch_nn, f"gamma {tuple(gamma.shape)} {gamma.dtype} / beta {beta.dtype}")
-        builder._foldjet_fallback = None  # noqa: SLF001
+        builder._foldjet_fallback = None
         return ops.pair_embed(weight, factory.ln_out.weight, gamma, beta, mask, features, _eps(factory.ln_out), _eps(ada.norm))
 
     builder.forward = forward
-    builder._foldjet_upstream_forward = upstream  # noqa: SLF001
+    builder._foldjet_upstream_forward = upstream
     return True

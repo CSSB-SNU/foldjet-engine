@@ -12,15 +12,14 @@ run eagerly inside the ops (also under a CUDA-graph capture), and the autograd f
 # history: docs/version_history/kernels.integrations.triattn_h100_sm90.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import itertools
-import os
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import device_constant, opaque
 

@@ -1,8 +1,13 @@
 """Kernel table + graph time of one token DiT module (eval, cuda, A samples) at several lengths; run it under either tree (PYTHONPATH).
 usage: python prof_b2.py CLASS DTYPE L1,L2 [A] [shared]   e.g. TokenDiTBoltz2 master 64,192 5"""
-import sys, json, torch
-from foldjet_engine.measure import config as C, speed as S
-from torch.profiler import profile, ProfilerActivity
+import sys
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+from foldjet_engine.measure import config as C
+from foldjet_engine.measure import speed as S
+
 cls, dtype, lens = sys.argv[1], sys.argv[2], [int(x) for x in sys.argv[3].split(",")]
 A = int(sys.argv[4]) if len(sys.argv) > 4 else 5
 stream = "token_single_shared_cond" if len(sys.argv) > 5 else "token_single"

@@ -5,8 +5,8 @@ from foldjet_engine.modules.apnovo.model import (
     APNovoDenoiser,
     DenoiserInput,
     DenoiserOutput,
-    flax_names,
     compile_blocks,
+    flax_names,
     load_flax_params,
 )
 

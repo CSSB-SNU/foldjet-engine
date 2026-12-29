@@ -40,24 +40,24 @@ def _inputs(nodes, neighbors, seed, dtype):
     mask = (torch.rand(rows, device="cuda", generator=g) > 0.1).float()
     past = mask * (torch.rand(rows, device="cuda", generator=g) > 0.5)
     node = lambda: rand(1, nodes, WIDTH)
-    return dict(
-        x=node(),
-        s=node(),
-        x_enc=node(),
-        query=node().to(torch.bfloat16),
-        table=node().to(torch.bfloat16),
-        edge=rand(1, nodes, neighbors, WIDTH).to(torch.bfloat16),
-        index=torch.randint(0, nodes, (1, nodes, neighbors), device="cuda", generator=g),
-        weight=rand(WIDTH, 4 * WIDTH, scale=0.06).to(dtype),
-        packed=rand(WIDTH, 3 * WIDTH, scale=0.06).to(dtype),  # the edge block is a slice of row stride 384
-        bias=rand(WIDTH, scale=0.1).to(dtype),
-        w2=rand(WIDTH, WIDTH, scale=0.06).to(dtype),
-        b2=rand(WIDTH, scale=0.1).to(dtype),
-        mask=mask,
-        past=past,
-        future=mask - past,
-        cotangent=rand(1, nodes, WIDTH, scale=1e-2),
-    )
+    return {
+        "x": node(),
+        "s": node(),
+        "x_enc": node(),
+        "query": node().to(torch.bfloat16),
+        "table": node().to(torch.bfloat16),
+        "edge": rand(1, nodes, neighbors, WIDTH).to(torch.bfloat16),
+        "index": torch.randint(0, nodes, (1, nodes, neighbors), device="cuda", generator=g),
+        "weight": rand(WIDTH, 4 * WIDTH, scale=0.06).to(dtype),
+        "packed": rand(WIDTH, 3 * WIDTH, scale=0.06).to(dtype),  # the edge block is a slice of row stride 384
+        "bias": rand(WIDTH, scale=0.1).to(dtype),
+        "w2": rand(WIDTH, WIDTH, scale=0.06).to(dtype),
+        "b2": rand(WIDTH, scale=0.1).to(dtype),
+        "mask": mask,
+        "past": past,
+        "future": mask - past,
+        "cotangent": rand(1, nodes, WIDTH, scale=1e-2),
+    }
 
 
 def _leaves(x, names, dtype=None):

@@ -30,7 +30,6 @@ the mode is part of every cache key that holds a P or a bias, so switching at ru
 from __future__ import annotations
 
 import contextlib
-import os
 from collections.abc import Iterator
 
 import torch

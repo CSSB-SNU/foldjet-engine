@@ -56,15 +56,15 @@ def test_heads(rows, d):
     w64 = [w.detach().double().requires_grad_(True) for w in ws]
     W64 = [w.detach().double().requires_grad_(True) for w in Ws]
     o64 = run(s64, w64, W64, torch.float64, False)
-    sum((o * gg.double()).sum() for o, gg in zip(o64, gs)).backward()
+    sum((o * gg.double()).sum() for o, gg in zip(o64, gs, strict=False)).backward()
     sr = s.clone().requires_grad_(True)
     wr = [w.detach().clone().requires_grad_(True) for w in ws]
     Wr = [w.detach().clone().requires_grad_(True) for w in Ws]
     orr = run(sr, wr, Wr, None, True)
-    sum((o.float() * gg).sum() for o, gg in zip(orr, gs)).backward()
+    sum((o.float() * gg).sum() for o, gg in zip(orr, gs, strict=False)).backward()
     se = s.clone().requires_grad_(True)
     oe = ops.heads(se, eps, ws, Ws, 2)
-    sum((o.float() * gg).sum() for o, gg in zip(oe, gs)).backward()
+    sum((o.float() * gg).sum() for o, gg in zip(oe, gs, strict=False)).backward()
     for k in range(3):
         _check(f"y{k}", oe[k], orr[k], o64[k].detach())
         _check(f"dW{k}", Ws[k].grad, Wr[k].grad, W64[k].grad)
@@ -198,7 +198,7 @@ def test_losses():
     sum((ref[k] * gg.double()).sum() for k, gg in grads.items()).backward()
     # engine
     leaves = [x.clone().requires_grad_(True) for x in (v_ca, v_ll, logit, ins)]
-    fl = lambda x: x.float().contiguous()  # noqa: E731
+    fl = lambda x: x.float().contiguous()
     dense = [fl(b["xt"]["bb_ca"]), fl(b["x1"]["bb_ca"]), fl(b["xt"]["local_latents"]), fl(b["x1"]["local_latents"]),
              fl(b["t"]["bb_ca"]), fl(b["t"]["local_latents"]), b["pad"], b["icc"].contiguous(), b["sll"].contiguous(),
              b["res"].contiguous(), fl(b["lw"]), b["target"], b["seqc"].contiguous(), b["tet"]]
@@ -211,6 +211,6 @@ def test_losses():
     for k, v in eng.items():
         torch.testing.assert_close(v.double(), ref[k].detach(), rtol=2e-4, atol=1e-5, msg=k)
     sum((eng[k] * gg).sum() for k, gg in grads.items()).backward()
-    for name, le, l64 in zip(("v_ca", "v_ll", "logit", "ins"), leaves, leaves64):
-        er, em = _err(le.grad, l64.grad)
+    for name, le, l64 in zip(("v_ca", "v_ll", "logit", "ins"), leaves, leaves64, strict=False):
+        er, _em = _err(le.grad, l64.grad)
         assert er < 1e-2, f"d{name}: rms {er:.3e} (bf16 gradients)"

@@ -139,7 +139,7 @@ def test_error_vs_fp64(P, d: int, c: int, cz: int, s: int, n: int) -> None:
         dlt = y.double() - y64
         return (dlt.pow(2).mean().sqrt() / (y64 - x).pow(2).mean().sqrt()).item(), (dlt.abs().max() / y64.abs().max()).item()
 
-    (u0, j0), (u1, j1) = errs(y0), errs(y1)
+    (u0, _j0), (u1, j1) = errs(y0), errs(y1)
     assert j1 < 8e-3  # the engine tolerance (H100 routes: judge 0.30-0.38 %)
     assert u1 < 0.06 and u1 < 2.5 * u0  # H100: FP8 update rms 2.8-3.6 % against the bf16 2.0-3.1 %
     assert P.overflow_peak() <= 448.0

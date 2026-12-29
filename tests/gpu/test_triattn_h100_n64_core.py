@@ -4,9 +4,9 @@ source in the same process (the native error must not exceed the base's by more 
 dispatch (``fwd_odd`` / ``infer_route``)."""
 
 import pytest
+import torch
 
 from foldjet_engine import _switches as _sw
-import torch
 
 pytestmark = [pytest.mark.gpu, pytest.mark.h100]
 

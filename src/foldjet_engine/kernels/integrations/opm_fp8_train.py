@@ -21,14 +21,13 @@ switch off, runs the default ``opm_train`` path unchanged.
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 import weakref
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 
 E4M3_MAX = 448.0
 E5M2_MAX = 57344.0

@@ -1,13 +1,11 @@
 """CPU-side checks of the B200 e4m3-plane TriMul route (``b200_fp8``): import
 without a GPU, the scale arithmetic, the in-place refresh / rescale contract."""
-from foldjet_engine import _switches as _sw
-
 import math
-import os
 
 import pytest
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels.trimul_inproj.cuda import b200_fp8 as F8
 
 

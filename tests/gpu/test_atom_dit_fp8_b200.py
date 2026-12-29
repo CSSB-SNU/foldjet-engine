@@ -28,7 +28,8 @@ def _case(tmp_path, module, L, S=5, mode="eval", dtype="master"):
 
 class Rig:
     def __init__(self, case):
-        from foldjet_engine.measure import config as C, speed as S
+        from foldjet_engine.measure import config as C
+        from foldjet_engine.measure import speed as S
 
         dev = torch.device("cuda")
         self.m = copy.deepcopy(C.build(case, device=dev))

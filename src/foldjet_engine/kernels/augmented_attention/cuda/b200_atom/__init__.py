@@ -576,7 +576,6 @@ def post_fwd(a, o, g, mod, Wo, Wu, Wd, save=False, eps=1e-5, *, packed_hopper=Fa
         name += "_a1"
     # (round 3 part 10, MW_LD10_PG) at most two tiles a CTA when they fit: the two warpgroups each take one, and half as many CTAs wait for
     # an SM the attention frees (the trace: post CTAs that start after the attention's end spend ~3.5 us in setup + weight staging)
-    import os
 
     # (measured: 2048 atoms 43.0 -> 38.9-41.0 us on Protenix / RoseTTAFold3 / Boltz-2; at <= 64 tiles level or slower -- ESMFold2Pair 1024
     # 38.9 -> 41.0 -- so only above half the SMs)

@@ -23,17 +23,16 @@ below it the bf16 default runs unchanged).
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
 import math
-import os
 import weakref
 from pathlib import Path
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.fp8 import env as _fp8_env
 
 E4M3_MAX = 448.0

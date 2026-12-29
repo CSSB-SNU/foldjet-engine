@@ -1,5 +1,10 @@
-import sys, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64, h100_sm90 as hs
+import sys
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 which, L = sys.argv[1], int(sys.argv[2])
 torch.manual_seed(0)
 q, k, v = (torch.randn(1, L, L, 4, 32, device="cuda").half() for _ in range(3))

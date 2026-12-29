@@ -28,7 +28,7 @@ def _kernel(monkeypatch, entries):
     )
     monkeypatch.setattr(lc, "table", lambda family, gpu: {"op": entries})
     monkeypatch.setattr(lc, "gpu_key", lambda device=None: GPU)
-    k = lc.Configured(fn, "op", ["shape_key"], dict(BLOCK=DEFAULT, num_warps=4, num_stages=2))
+    k = lc.Configured(fn, "op", ["shape_key"], {"BLOCK": DEFAULT, "num_warps": 4, "num_stages": 2})
 
     def block(rows, key):
         k[(1,)](torch.empty(0), rows, key)

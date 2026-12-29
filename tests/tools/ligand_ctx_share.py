@@ -9,7 +9,7 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ligand_bench import build, graph_time, synthetic  # noqa: E402
+from ligand_bench import build, graph_time, synthetic
 
 L = int(sys.argv[1])
 variant = (sys.argv[2] if len(sys.argv) > 2 else "ours_triton_bf16").replace("_", " ")

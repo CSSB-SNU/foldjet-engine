@@ -1,6 +1,11 @@
 """warm CUDA-graph time of front / core / tail / module of the d_pair-128 H100 eval path.  usage: python parts.py L..."""
-import sys, time, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64, h100_sm90 as hs
+import sys
+import time
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 
 def bench(fn, n=40, rounds=5):

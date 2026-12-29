@@ -133,7 +133,7 @@ def test_trimul_trains_at_215_through_the_padded_route(d_pair: int) -> None:
             p.copy_(m.get_parameter(n).double())
     _, _, gr64 = _grads(ref64, pair.double(), cot.double(), mask)
     for k in gp:
-        rms = lambda a, b: float((a.double() - b.double()).pow(2).mean().sqrt())  # noqa: E731
+        rms = lambda a, b: float((a.double() - b.double()).pow(2).mean().sqrt())
         scale = float(gr64[k].pow(2).mean().sqrt())
         assert rms(gp[k], gr64[k]) <= 1.1 * rms(gpp[k], gr64[k]) + 1e-3 * scale, k
         assert _err(gp[k], gpp[k]) <= 1e-3 * float(gr64[k].abs().max()), k

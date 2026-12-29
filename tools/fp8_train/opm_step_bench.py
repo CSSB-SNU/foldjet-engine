@@ -105,11 +105,11 @@ if __name__ == "__main__":
     deadline = float(os.environ.get("DEADLINE", "1e12"))
     done = set()
     if os.path.exists(out):
-        for ln in open(out):  # noqa: SIM115
+        for ln in open(out):
             if ln.startswith("{"):
                 d = json.loads(ln)
                 done.add((d["L"], d["S"], d["cm"], d["cz"], d["after"]))
-    for ln in open(sys.argv[1]):  # noqa: SIM115
+    for ln in open(sys.argv[1]):
         if not ln.strip() or ln.startswith("#"):
             continue
         L, S, cm, cz, after = (int(t) for t in ln.split())

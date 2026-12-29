@@ -35,7 +35,7 @@ def test_fp32_pair_stream_is_as_accurate_as_an_fp32_residual(length: int) -> Non
     ref64 = PairformerBlock(cfg).cuda().eval().double()
     ref64.load_state_dict({k: v.double() for k, v in ref.state_dict().items()}, strict=False)
     with torch.no_grad():
-        want_pair, want_single = ref64(pair.double(), mask, single.double())
+        want_pair, _want_single = ref64(pair.double(), mask, single.double())
         reason = block.unsupported(pair, mask, single)
         if torch.cuda.get_device_capability() != (9, 0):
             assert reason is not None  # the stream is the H100's
@@ -45,7 +45,7 @@ def test_fp32_pair_stream_is_as_accurate_as_an_fp32_residual(length: int) -> Non
         old_pair, _ = block(pair.bfloat16(), mask, single)
     assert got_pair.dtype == torch.float32 and got_single.dtype == torch.float32
     w = (mask[:, :, None] & mask[:, None, :])[..., None]
-    err = lambda t: _rms(torch.where(w, t, 0.0), torch.where(w, want_pair, 0.0))  # noqa: E731
+    err = lambda t: _rms(torch.where(w, t, 0.0), torch.where(w, want_pair, 0.0))
     new, old = err(got_pair), err(old_pair)
     assert new < 0.25 * old, (new, old)  # the bf16 pair rounds a rms-20 stream five times a block
     assert new / want_pair.pow(2).mean().sqrt().item() < 2e-3

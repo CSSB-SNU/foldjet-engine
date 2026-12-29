@@ -32,7 +32,7 @@ def test_pre_f8(M, scale, offset):
     ref = _pre_ref(a, mod, W, bq)
     base = R.pre_fwd(a, mod, W, bq)[:4]
     got = f8.pre_fwd(a, mod, W, bq)
-    for r, b, f in zip(ref, base, got):
+    for r, b, f in zip(ref, base, got, strict=False):
         sc = r.pow(2).mean().sqrt()
         eb = float((b.double() - r).pow(2).mean().sqrt() / sc)
         ef = float((f.double() - r).pow(2).mean().sqrt() / sc)
@@ -58,7 +58,7 @@ def test_post_f8(M, scale):
     Wo = (torch.randn(128, 128, device=dev) / 128**0.5).bfloat16()
     Wu = (torch.randn(512, 128, device=dev) / 128**0.5).bfloat16()
     Wd = (torch.randn(128, 256, device=dev) / 256**0.5).bfloat16()
-    d = lambda t: t.double()  # noqa: E731
+    d = lambda t: t.double()
     u = (d(g) * d(o)) @ d(Wo).T
     a2 = d(a) + d(mod[:, 256:384]) * u
     x2 = (a2 - a2.mean(1, keepdim=True)) / (a2.var(1, unbiased=False, keepdim=True) + 1e-5).sqrt() * d(mod[:, 384:512]) + d(mod[:, 512:640])
@@ -93,7 +93,7 @@ def test_post_f8_up_gate(M, scale):
     Wu = (torch.randn(512, 128, device=dev) / 128**0.5).bfloat16()
     Wd = (torch.randn(128, 256, device=dev) / 256**0.5).bfloat16()
     Wup = (torch.randn(256, 128, device=dev) / 128**0.5).bfloat16()
-    d = lambda t: t.double()  # noqa: E731
+    d = lambda t: t.double()
     u = (d(g) * d(o)) @ d(Wo).T
     a2 = d(a) + d(mod[:, 256:384]) * u
     x2 = (a2 - a2.mean(1, keepdim=True)) / (a2.var(1, unbiased=False, keepdim=True) + 1e-5).sqrt() * d(mod[:, 384:512]) + d(mod[:, 512:640])

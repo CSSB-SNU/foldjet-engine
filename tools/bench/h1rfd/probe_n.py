@@ -1,9 +1,11 @@
 """probe_n.py N:R ...: does each non-attention trunk piece take extent N (pair update, pair bias), and its CUDA-graph time vs the 64-multiple around it."""
 import os
 import sys
+
 import torch
-from foldjet_engine.modules.rfd4 import RFD4PairUpdate
+
 from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import shared_bias
+from foldjet_engine.modules.rfd4 import RFD4PairUpdate
 
 dev = "cuda"
 torch.manual_seed(0)
@@ -50,9 +52,9 @@ for spec in sys.argv[1:]:
         print(spec, "pair update supports:", pu._supports_cuda(s, z, mask), flush=True)
         try:
             print(f"PAIRUPD {spec} {timeit(lambda: pu(s, z, mask)):.3f} ms", flush=True)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             print(f"PAIRUPD {spec} FAILED {type(e).__name__}: {str(e)[:200]}", flush=True)
         try:
             print(f"BIAS {spec} {timeit(lambda: shared_bias(z, mask, 1e-5, [(w, W), (w, W)], False)):.3f} ms", flush=True)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             print(f"BIAS {spec} FAILED {type(e).__name__}: {str(e)[:200]}", flush=True)

@@ -1,6 +1,12 @@
 """time one core: usage python speed.py base|o64 DH L...   (env O64_DEFS=A;B for o64)"""
-import os, sys, time, torch
+import os
+import sys
+import time
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 which, dh = sys.argv[1], int(sys.argv[2])
 dev = "cuda"
 if which == "base":
@@ -19,7 +25,7 @@ for L in map(int, sys.argv[3:]):
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g): f()
     best = 1e9
-    for rd in range(9):
+    for _rd in range(9):
         t = time.perf_counter()
         for _ in range(30): g.replay()
         torch.cuda.synchronize()

@@ -30,8 +30,7 @@ from typing import Any
 
 import torch
 
-from foldjet_engine.kernels import _capture
-from foldjet_engine.kernels import _cast_cuda
+from foldjet_engine.kernels import _capture, _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 
 CM, CH, CZ = 64, 32, 128
@@ -185,11 +184,11 @@ def _product_and_counts(a2: torch.Tensor, bt: torch.Tensor, bits: torch.Tensor, 
     """O = A2 . BT^T (cuBLAS NT) and the count table; the table on a side stream when `_NORM_SIDE`. ``f8``: the opt-in e4m3 product
     (``opm_fp8_b200``, docs/b200/fp8.md) in place of the bf16 cuBLAS one."""
     if f8 is not None:
-        from . import opm_fp8_b200 as _f8b
+        from integrations import opm_fp8_b200 as _f8b
 
-        mm = lambda: _f8b.product(f8, a2, bt, pre8)  # noqa: E731
+        mm = lambda: _f8b.product(f8, a2, bt, pre8)
     else:
-        mm = lambda: torch.matmul(a2, bt.t())  # noqa: E731
+        mm = lambda: torch.matmul(a2, bt.t())
     if not _NORM_SIDE[0]:
         return mm(), _counts(bits, dmin, doff)
     main = torch.cuda.current_stream(a2.device)
@@ -221,7 +220,7 @@ def _params(args: list[torch.Tensor]) -> list[torch.Tensor]:
 
 
 def _F8_ON() -> bool:
-    from . import opm_fp8 as _h
+    from integrations import opm_fp8 as _h
 
     return _h.POLICY == "bound"
 
@@ -247,7 +246,7 @@ def _forward(args: list[torch.Tensor], eps: float, after: bool, dmin: float, dof
     lnw_, lnb_ = lnw.detach().contiguous(), lnb.detach().contiguous()
     f8 = None
     if not save and _F8_ON():  # opt-in e4m3 product (FOLDJET_ENGINE_OPM_FP8=bound)
-        from . import opm_fp8_b200 as _f8b
+        from integrations import opm_fp8_b200 as _f8b
 
         f8 = _f8b.serves(args, n, m.shape[0], save)
     wext = None
@@ -316,7 +315,7 @@ def _fused_forward(args: list[torch.Tensor], eps: float, after: bool) -> torch.T
     lnw_, lnb_ = lnw.detach().contiguous(), lnb.detach().contiguous()
     f8 = None
     if _F8_ON():  # opt-in e4m3 product inside the fused kernel (opm_fp8_b200.serves_fused, docs/b200/fp8.md)
-        from . import opm_fp8_b200 as _f8b
+        from integrations import opm_fp8_b200 as _f8b
 
         f8 = _f8b.serves_fused(args, n, m.shape[0])
     if has_pb:

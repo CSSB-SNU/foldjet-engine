@@ -1,8 +1,14 @@
 """Ablation micro-bench of pwa_fwd_odd (exp_odd.cu with -D flags), same process, S=384. usage: python exp.py OUT.jsonl Ns VARIANTS (e.g. 192,320,448 base,W,V,EPI1,EPI2)"""
-import json, os, sys, torch
+import json
+import os
+import sys
 from pathlib import Path
+
+import torch
+
 from foldjet_engine.kernels._nvcc import load_extension
 from foldjet_engine.kernels.integrations import pwa_train as P
+
 HERE = Path(__file__).resolve().parent
 CSRC = HERE.parents[1] / "src/foldjet_engine/kernels/integrations/csrc"
 FLAGS = {"base": [], "W": ["-DABL_W"], "V": ["-DABL_V"], "WV": ["-DABL_W", "-DABL_V"], "EPI1": ["-DABL_EPI=1"], "EPI2": ["-DABL_EPI=2"],
@@ -29,7 +35,7 @@ if __name__ == "__main__":
     prod = P._build("miniworld_pwa_fwd_odd", "pwa_fwd_odd.cu"); f3 = P._build("miniworld_pwa_fwd3", "pwa_fwd3.cu")
     for N in Ns:
         a = mk(N, S); mode = P._odd_fwd_mode(N, S)
-        rec = dict(N=N, mode=list(mode))
+        rec = {"N": N, "mode": list(mode)}
         rec["prod"] = t(lambda: prod.pwa_fwd_odd(*a, *mode, 0))
         rec["padded_fwd3"] = t(lambda: f3.pwa_fwd3(*a, False, 1, 3, P._fwd3_cs(N, S), 0, None, 1.0))
         for v in vs:

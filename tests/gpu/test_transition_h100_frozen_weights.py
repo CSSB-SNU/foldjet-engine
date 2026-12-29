@@ -72,7 +72,7 @@ def test_frozen_dxln_epilogue_warpgroup_variant_bit_identical(rows: int) -> None
     from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as W
 
     torch.manual_seed(1)
-    bf = lambda *s: (torch.randn(*s, device="cuda") * 0.2).bfloat16()  # noqa: E731
+    bf = lambda *s: (torch.randn(*s, device="cuda") * 0.2).bfloat16()
     dab, wabt, x, dy = bf(rows, 2048), bf(256, 2048), bf(rows, 256), bf(rows, 256)
     gamma = torch.rand(256, device="cuda") + 0.5
     rstd = torch.rand(rows, device="cuda") + 0.5

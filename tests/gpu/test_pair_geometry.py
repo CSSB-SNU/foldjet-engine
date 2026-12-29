@@ -15,7 +15,7 @@ def _inputs(b, n, tail, seed=0):
     xl = torch.cumsum(torch.randn(b, n, 3, device="cuda", generator=g), dim=1) * 1.5
     i = torch.arange(n, device="cuda")
     left, right = (i - 1).clamp(min=0), (i + 1).clamp(max=n - 1)
-    idx = lambda t: t[None].expand(b, -1).contiguous()  # noqa: E731
+    idx = lambda t: t[None].expand(b, -1).contiguous()
     mask = torch.ones(b, n, device="cuda")
     if tail:
         mask[:, n - tail :] = 0

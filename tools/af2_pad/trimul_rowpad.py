@@ -5,11 +5,15 @@ Per L, direction and weight mode (design = weights frozen, only the pair descend
 reference (relative rms, mask with a padded tail), padded-vs-rowpad max abs difference, and CUDA-graph fwd+bwd time of both arms (rounds interleaved, drop cold + 2nd,
 min of per-round medians + spread).
 """
-import json, sys, torch
+import json
+import sys
+
+import torch
+
 sys.path.insert(0, __file__.rsplit("/tools/", 1)[0] + "/tests/gpu")
 import test_trimul_af2_bias_h100 as T
+
 from foldjet_engine.kernels.integrations import trimul_h100 as th
-from foldjet_engine.measure import speed as S
 
 
 def flag(k, v):
@@ -17,7 +21,7 @@ def flag(k, v):
 
 
 def step_fn(m, x, mask, cot, wgrad, residual):
-    params = [p for p in m.parameters()]
+    params = list(m.parameters())
     for p in params:
         p.requires_grad_(wgrad)
 
@@ -66,7 +70,7 @@ def main():
             rec = {"L": L, "outgoing": outgoing}
             for tag, (y, gs) in res.items():
                 rec[f"y_rel_{tag}"] = T._rel(y, gold_y.to(torch.float64))
-                rec[f"g_rel_max_{tag}"] = max(T._rel(a, b.to(torch.float64)) for a, b in zip(gs, gold_g))
+                rec[f"g_rel_max_{tag}"] = max(T._rel(a, b.to(torch.float64)) for a, b in zip(gs, gold_g, strict=False))
             rec["y_maxdiff"] = float((res["padded"][0].float() - res["rowpad"][0].float()).abs().max())
             rec["dx_maxdiff"] = float((res["padded"][1][0].float() - res["rowpad"][1][0].float()).abs().max())
             for wgrad in (False, True):

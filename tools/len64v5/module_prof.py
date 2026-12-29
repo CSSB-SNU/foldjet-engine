@@ -3,8 +3,10 @@ usage: python module_prof.py DH L...   Prints per L the kernels sorted by time, 
 (front GEMM / layernorm+elementwise / attention / back GEMM / other) and per-token ns of each group."""
 
 import sys
+
 import torch
 from torch.profiler import ProfilerActivity, profile
+
 from foldjet_engine.modules.triangle import TriangleAttention
 
 KW = {32: (128, 4, {}), 16: (64, 4, {"model": "af3"})}

@@ -1,6 +1,10 @@
 """run the d_pair-128 (dh 32, 4 heads) core of module MODNAME once inside a profiler window.  usage: python core1.py L [so-loader]"""
-import sys, torch
+import sys
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 L = int(sys.argv[1])
 dev = "cuda"
 torch.manual_seed(0)

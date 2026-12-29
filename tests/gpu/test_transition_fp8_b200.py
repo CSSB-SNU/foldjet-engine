@@ -109,7 +109,7 @@ def test_error_vs_fp64(route, d, n):
 
 @pytest.mark.parametrize("scale,off", [(1e-3, 0.0), (1e-3, 25.0), (40.0, 0.0), (40.0, 25.0), (1.0, 25.0)])
 def test_large_activation_stress(route, scale, off):
-    f8, r = route
+    _f8, r = route
     d, n = 384, 4
     gm, bt, wa, wb, ws = _weights(d, n)
     x = _x(16384, d, scale, off)
@@ -212,17 +212,17 @@ def test_capture_without_calibration_takes_the_default_route(route):
 
 
 def test_gates_and_scope(route):
-    f8, r = route
+    f8, _r = route
     d, n = 512, 4
-    gm, bt, wa, wb, ws = _weights(d, n)
+    _gm, _bt, wa, _wb, ws = _weights(d, n)
     f8.MIN_ROWS = None
     f8.WIDTHS = (512, 768)
     assert not f8.serves(_x(512, d), wa, ws) and f8.serves(_x(f8.ROW_GATE[(d, n)], d), wa, ws)
-    gm3, bt3, wa3, wb3, ws3 = _weights(384, 4)
+    _gm3, _bt3, wa3, _wb3, ws3 = _weights(384, 4)
     assert not f8.serves(_x(65536, 384), wa3, ws3)  # D 384: no gain, stays on the default route
     f8.MIN_ROWS = 0
     assert not f8.serves(_x(1024, d).float(), wa, ws)  # fp32 activations stay on the default route
-    gm2, bt2, wa2, wb2, ws2 = _weights(64, 4)
+    _gm2, _bt2, wa2, _wb2, ws2 = _weights(64, 4)
     assert not f8.serves(_x(4096, 64), wa2, ws2)  # D not a multiple of 128
 
 
@@ -243,7 +243,7 @@ def test_route_stats_and_framework(route):
 
 @pytest.mark.parametrize("rows", [16384 + 37, 4096 + 1, 1000])
 def test_ragged_rows(route, rows):
-    f8, r = route
+    _f8, r = route
     d, n = 512, 4
     gm, bt, wa, wb, ws = _weights(d, n)
     x = _x(rows, d)
@@ -331,7 +331,7 @@ def _both(route, x, gm, bt, wa, wb, ws, fused):
 
 @pytest.mark.parametrize("d,n", [(128, 4), (128, 2), (256, 4), (256, 2)])
 def test_fused_error_and_chain_agreement(route, d, n):
-    f8, r = route
+    _f8, r = route
     gm, bt, wa, wb, ws = _weights(d, n)
     x = _x(16384, d)
     y64 = _gold(x, gm, bt, wa, wb, ws)
@@ -349,7 +349,7 @@ def test_fused_error_and_chain_agreement(route, d, n):
 @pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("scale,off", [(1e-3, 0.0), (1e-3, 25.0), (40.0, 0.0), (40.0, 25.0), (1.0, 25.0)])
 def test_fused_stress(route, d, scale, off):
-    f8, r = route
+    _f8, r = route
     gm, bt, wa, wb, ws = _weights(d, 4)
     x = _x(8192, d, scale, off)
     y64 = _gold(x, gm, bt, wa, wb, ws)
@@ -415,7 +415,7 @@ def test_fused_lazy_guard_and_graph_replay(route, d):
 
 @pytest.mark.parametrize("d,rows", [(128, 8192 + 37), (128, 1000), (256, 4096 + 1), (256, 300)])
 def test_fused_ragged_rows(route, d, rows):
-    f8, r = route
+    _f8, r = route
     gm, bt, wa, wb, ws = _weights(d, 4)
     x = _x(rows, d)
     y64 = _gold(x, gm, bt, wa, wb, ws)

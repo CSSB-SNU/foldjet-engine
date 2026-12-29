@@ -3,7 +3,6 @@ direction, both directions, B samples) without padding to the next 128. Training
 
 Accuracy is the engine's own measure (``measure.accuracy``: every output against the fp64 gold, the light against the PyTorch backend's
 error)."""
-import copy
 import dataclasses
 
 import pytest

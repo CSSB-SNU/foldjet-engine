@@ -70,7 +70,7 @@ def connect_heads(network: torch.nn.Module) -> bool:
     def served(s: torch.Tensor) -> bool:
         return (s.is_cuda and s.dtype == torch.bfloat16 and s.dim() >= 2 and _bf16_autocast() and ops.supported(s.device) is None)
 
-    def make(i: int):  # noqa: ANN202
+    def make(i: int):
         name = names[i]
 
         def forward(x: torch.Tensor) -> torch.Tensor:
@@ -85,8 +85,8 @@ def connect_heads(network: torch.nn.Module) -> bool:
 
     for i, m in enumerate(modules):
         m.forward = make(i)
-        m._foldjet_upstream_forward = upstream[i]  # noqa: SLF001
-    network._foldjet_heads = True  # noqa: SLF001
+        m._foldjet_upstream_forward = upstream[i]
+    network._foldjet_heads = True
     return True
 
 
@@ -104,7 +104,7 @@ def connect_loss(fm: object, network: torch.nn.Module) -> bool:
     upstream = fm.compute_loss
 
     def fallback(batch: dict, nn_out: dict, reason: str) -> dict:
-        fm._foldjet_loss_fallback = reason  # noqa: SLF001
+        fm._foldjet_loss_fallback = reason
         return upstream(batch, nn_out)
 
     def compute_loss(batch: dict, nn_out: dict) -> dict:
@@ -117,7 +117,7 @@ def connect_loss(fm: object, network: torch.nn.Module) -> bool:
         if not (vca.is_contiguous() and vll.is_contiguous()):
             return fallback(batch, nn_out, "non-contiguous outputs")
         pad = batch["padding_mask"]
-        b, n = pad.shape
+        _b, _n = pad.shape
         sv_w = float(fm.signed_volume_weight)
         tet = batch.get("tetrahedral_vertices")
         if sv_w > 0 and (tet is None or tet.dtype != torch.int64):
@@ -155,7 +155,7 @@ def connect_loss(fm: object, network: torch.nn.Module) -> bool:
             "iv": [int(UNIFIED_ATOM37_ENCODING.token_to_idx["<M>"]), int(seq_on), int(t_src == "local_latents")],
             "src": src.int().contiguous() if ins_on else None,
         }
-        fm._foldjet_loss_fallback = None  # noqa: SLF001
+        fm._foldjet_loss_fallback = None
         l_ca, l_ll, l_seq, l_ins, l_sv, seq_ce, seq_acc, ins_ce, ins_acc = ops.losses(
             vca, vll, logit if seq_on else None, ins if ins_on else None, spec)
         out = {"bb_ca": l_ca, "local_latents": l_ll}
@@ -169,8 +169,8 @@ def connect_loss(fm: object, network: torch.nn.Module) -> bool:
         return out
 
     fm.compute_loss = compute_loss
-    fm._foldjet_upstream_compute_loss = upstream  # noqa: SLF001
-    fm._foldjet_loss = True  # noqa: SLF001
+    fm._foldjet_upstream_compute_loss = upstream
+    fm._foldjet_loss = True
     return True
 
 

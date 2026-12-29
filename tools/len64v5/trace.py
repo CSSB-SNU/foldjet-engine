@@ -1,7 +1,11 @@
 """per-task timeline of the n64d consumer warpgroup 0 (clock64 cycles): qwait (Q arrival), fill1 (first QK^T), fill2 (second), loop, epilogue.  usage: python trace.py L [N]"""
-import sys, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 import os
+import sys
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 core = t64.core_n64d(("N64_TRACE=1", *[d for d in os.environ.get("TRACE_DEFS", "").split(";") if d]))
 L = int(sys.argv[1]); N = int(sys.argv[2]) if len(sys.argv) > 2 else L
 dh = 32

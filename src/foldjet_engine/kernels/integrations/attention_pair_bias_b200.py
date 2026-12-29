@@ -38,17 +38,16 @@ masked_fill's zero derivative at every masked key."""
 # history: docs/version_history/kernels.integrations.attention_pair_bias_b200.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import contextlib
 import math
-import os
 from typing import Any
 
 import torch
 from torch.autograd.function import once_differentiable
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture, _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._key_len import kernel_mask

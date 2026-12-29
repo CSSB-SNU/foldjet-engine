@@ -28,10 +28,8 @@ on the grouped split-K kernel in tf32. Inference runs the fused ``atom_pre_tf32`
 # history: docs/version_history/kernels.integrations.local_dit_b200.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
-import os
 from types import SimpleNamespace
 from typing import cast
 
@@ -40,6 +38,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._device import num_sms
@@ -1534,7 +1533,6 @@ def _block_fwd32(
 def _gated_bwd(dyo, woT, g, o, dg, a, n):
     """dgated = dyo Wo, then the output gate's backward -> (dO, D): one launch (round 3 part 13, ``gemm_gate_bwd32``: dgated stays in TMEM;
     MW_LD13_GB=0: gemm32 + gate_bwd32, A / B)."""
-    import os
 
     from foldjet_engine.kernels.augmented_attention.cuda import b200_atom as rows
 

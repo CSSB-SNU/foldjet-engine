@@ -1,6 +1,10 @@
 """n64d trace by task kind (static schedule: task t = cta + lt * grid; kind B when t >= TA) and per-CTA span (wave quantisation).  usage: python trace2.py L [N]  (needs N64_TRACE; static schedule: N * 4 * ... < 16 * grid tasks)"""
-import sys, torch
+import sys
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
+
 core = t64.core_n64d(("N64_TRACE=1",))
 L = int(sys.argv[1]); N = int(sys.argv[2]) if len(sys.argv) > 2 else L
 dh, H = 32, 4

@@ -18,9 +18,7 @@ autocast) run the TF32 kernels; bf16 activations take bf16 or fp32 (master) para
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 from typing import cast
 
 import torch
@@ -28,6 +26,7 @@ import torch.nn.functional as Fn
 from torch.autograd.function import once_differentiable
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations import local_dit as _ld

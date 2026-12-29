@@ -11,8 +11,8 @@ import torch
 
 UP = os.environ["FOLDJET_UPSTREAM_LIGAND"]
 sys.path.insert(0, UP)
-from data_utils import featurize, parse_PDB  # noqa: E402
-from model_utils import ProteinMPNN  # noqa: E402
+from data_utils import featurize, parse_PDB
+from model_utils import ProteinMPNN
 
 
 def load_original(checkpoint_path: str, device: str = "cuda"):

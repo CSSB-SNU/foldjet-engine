@@ -57,7 +57,6 @@ Each is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 from typing import Any, ClassVar, cast
 
@@ -67,6 +66,7 @@ import torch.nn.functional as F
 from pydantic import BaseModel
 from torch.utils.checkpoint import checkpoint_sequential
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.modules import _anthropic

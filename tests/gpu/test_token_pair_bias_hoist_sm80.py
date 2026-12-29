@@ -11,10 +11,9 @@ from __future__ import annotations
 import typing
 
 import pytest
-
-from foldjet_engine import _switches as _sw
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels.integrations import augattn_sm80
 from foldjet_engine.measure import config as C
 

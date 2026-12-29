@@ -157,9 +157,8 @@ def test_refuses_outside_range_with_a_reason():
     args = list(_layer_args(inputs, graph))
     args[1] = args[1].float()  # fp32 edge states: outside the bf16 kernels
     assert "bf16" in layer.unsupported(*args)
-    with pytest.raises(BackendUnsupported):
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            layer(*args)
+    with pytest.raises(BackendUnsupported), torch.autocast("cuda", dtype=torch.bfloat16):
+        layer(*args)
 
 
 def test_decoder_layer_cuda_graph_replay():

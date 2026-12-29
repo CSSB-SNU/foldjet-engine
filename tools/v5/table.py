@@ -1,11 +1,20 @@
 """Per length: plain (old schedule) / new (balanced schedule) / pytorch warm CUDA-graph time, cuda backend, eval. Resumable.
 usage: python table.py OUT.jsonl SPEC...  SPEC = Module|kwargsjson|L1,L2,..     (env BAL_FLAGS = mod:ATTR,... switches for the old schedule; TM_BUDGET s)"""
-import copy, dataclasses, importlib, json, os, sys, time
+import copy
+import dataclasses
+import importlib
+import json
+import os
+import sys
+import time
+
 import torch
-from foldjet_engine.measure import config as C, speed as S
-from foldjet_engine.modules.primitives import BackendUnsupported, unpadded_masks
 
 import foldjet_engine.kernels.integrations.pwa_train as _P
+from foldjet_engine.measure import config as C
+from foldjet_engine.measure import speed as S
+from foldjet_engine.modules.primitives import BackendUnsupported, unpadded_masks
+
 if os.environ.get("SPLITMIN"): _P._SPLIT_MIN_N = int(os.environ["SPLITMIN"])
 for _kv in [x for x in os.environ.get("SETATTR", "").split(",") if x]:
     _a, _v = _kv.split("=")

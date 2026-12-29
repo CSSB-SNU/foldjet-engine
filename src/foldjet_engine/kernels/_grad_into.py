@@ -70,7 +70,7 @@ def accumulate(parameters: Sequence[object], grads: Sequence[torch.Tensor | None
         src.append(grad if grad.dtype == torch.float32 else grad.float())
         out.append(None)
     if dst:
-        torch._foreach_add_(dst, src)  # noqa: SLF001
+        torch._foreach_add_(dst, src)
     return out
 
 

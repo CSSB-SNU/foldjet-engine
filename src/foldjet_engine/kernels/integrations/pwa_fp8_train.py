@@ -28,10 +28,8 @@ call's scale cover it.
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import ctypes
-import os
 import weakref
 from pathlib import Path
 from typing import cast
@@ -39,6 +37,7 @@ from typing import cast
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _F
 
 

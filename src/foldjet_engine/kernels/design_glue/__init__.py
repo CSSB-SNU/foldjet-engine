@@ -7,12 +7,13 @@ One multi-arch extension (``design_glue_v1``: sm80 / sm90 / sm100 SASS, no PTX; 
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
 from pathlib import Path
 
 import torch
+
+from foldjet_engine import _switches as _sw
 
 
 @functools.lru_cache(maxsize=1)
@@ -69,7 +70,6 @@ def prebuild(target):
 # ---------------------------------------------------------------------------------------------------------------------------------------------
 # Mini triangular update (BoltzGen's Miniformer pair block): the gates and layout changes around its two batched matmuls, with their backwards.
 # ---------------------------------------------------------------------------------------------------------------------------------------------
-import os
 
 
 def off(name: str) -> bool:

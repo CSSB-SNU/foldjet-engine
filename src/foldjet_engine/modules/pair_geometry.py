@@ -50,7 +50,7 @@ def _quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _reference(xl, frame_c, frame_l, frame_r, tmask, lo: float, hi: float, n_bins: int):
-    gather = lambda idx: torch.gather(xl, 1, idx[..., None].expand(-1, -1, 3))  # noqa: E731
+    gather = lambda idx: torch.gather(xl, 1, idx[..., None].expand(-1, -1, 3))
     c, left, right = gather(frame_c), gather(frame_l), gather(frame_r)
     cl, cr = c - left, c - right
     t = F.normalize(cl, dim=-1)
@@ -107,7 +107,7 @@ class PairGeometry(BackendModule):
     def _forward_cuda(self, xl, frame_c, frame_l, frame_r, tmask):
         from foldjet_engine.kernels.pair_geometry import cuda as K
 
-        c = lambda t: t.contiguous()  # noqa: E731
+        c = lambda t: t.contiguous()
         rots, trans, bins, quat = K.forward(c(xl), c(frame_c), c(frame_l), c(frame_r), c(tmask), self.lo, (self.hi - self.lo) / (self.n_bins - 1), self.n_bins)
         return rots, trans, bins, quat
 
@@ -117,7 +117,7 @@ class PairGeometry(BackendModule):
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         i = torch.arange(length, device=device)
         left, right = (i - 1).clamp(min=0), (i + 1).clamp(max=length - 1)
-        idx = lambda t: t[None].expand(samples, -1).contiguous()  # noqa: E731
+        idx = lambda t: t[None].expand(samples, -1).contiguous()
         xl = torch.cumsum(random_input((samples, length, 3), dtype=torch.float32, device=device, generator=generator), dim=1) * 1.5  # a random walk of ~3.8 A steps
         mask = torch.ones(samples, length, device=device)
         mask[:, -max(1, length // 8) :] = 0.0

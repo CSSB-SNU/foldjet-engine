@@ -29,10 +29,10 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | switch | default | card | kind | documented in | first read at |
 |---|---|---|---|---|---|
 | `ACCURACY_TRACEBACK` | — | — | switch | development switch | `src/foldjet_engine/measure/accuracy.py:243` |
-| `BIDIR_FUSED_GBWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:264` |
-| `BIDIR_FUSED_SMBWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:282` |
-| `BIDIR_FUSED_TAIL` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:225` |
-| `BIDIR_FUSED_TAIL_SAVE` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:225` |
+| `BIDIR_FUSED_GBWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:261` |
+| `BIDIR_FUSED_SMBWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:279` |
+| `BIDIR_FUSED_TAIL` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:222` |
+| `BIDIR_FUSED_TAIL_SAVE` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:222` |
 | `FJE_FRESH_DBIAS` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:998` |
 | `FJE_Q8_RW` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:53` |
 | `FJE_Q8_SLABS` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:66` |
@@ -44,9 +44,9 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJE_T64_INFER` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_t64.py:224` |
 | `FJE_T64_NOSKIP` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_t64.py:25` |
 | `FJE_TRANSITION_FROZEN_BWD` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_sm90a.py:52` |
-| `FJE_TRIATTN_AF2_FUSED_128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:381` |
+| `FJE_TRIATTN_AF2_FUSED_128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:380` |
 | `FJE_TRIATTN_FINE` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:64` |
-| `FJE_TRIATTN_FUSED_NOWG` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:38` |
+| `FJE_TRIATTN_FUSED_NOWG` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/triattn_h100_sm90.py:37` |
 | `FJE_TRIATTN_KVSPLIT` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:75` |
 | `FJE_TRIATTN_L2H` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:1008` |
 | `FJE_TRIATTN_NOFILL` | — | — | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/__init__.py:65` |
@@ -55,9 +55,9 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJE_TRIMUL_FLAT_D128` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py:35` |
 | `FJE_TRIMUL_FROZEN_AF2` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_single.py:30` |
 | `FJE_TRIMUL_FROZEN_BWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:1448` |
-| `FJE_TRIMUL_ROWPAD_AF2` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1037` |
-| `FJE_TRIMUL_ROWPAD_D128` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1013` |
-| `FJE_TRIMUL_ROWPAD_D128_UNPAD` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1020` |
+| `FJE_TRIMUL_ROWPAD_AF2` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1036` |
+| `FJE_TRIMUL_ROWPAD_D128` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1012` |
+| `FJE_TRIMUL_ROWPAD_D128_UNPAD` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:1019` |
 | `FJE_TRIMUL_TAILPACK` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:117` |
 | `FJE_TRIMUL_TAILPACK_K1` | `TAIL_DEFAULT[1] if tail else "0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:903` |
 | `FJE_UP64` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_up64.py:31` |
@@ -65,124 +65,124 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FJ_T64_FLAGS` | `""` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style_ss_t64.py:23` |
 | `FJ_TM_CLIP` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:136` |
 | `FJ_TM_DXN_LIVE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:133` |
-| `FJ_TM_DXNLN` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:293` |
+| `FJ_TM_DXNLN` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:294` |
 | `FJ_TM_FROZEN_FORMS` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:114` |
 | `FJ_TM_FROZEN_GLUE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:130` |
 | `FJ_TM_K1F_BAL` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:68` |
 | `FJ_TM_K1F_DYN` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:69` |
-| `FJ_TM_K1WB_BAL` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:294` |
+| `FJ_TM_K1WB_BAL` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:295` |
 | `FJ_TM_K1WB_CFG` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:506` |
 | `FJ_TM_K1WB_OFF` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:468` |
-| `FJ_TM_K1WB_REM` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:296` |
+| `FJ_TM_K1WB_REM` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:297` |
 | `FJ_TM_K3U_CFG` | `"128x5"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:1044` |
-| `FJ_TM_MEMBWD` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:292` |
+| `FJ_TM_MEMBWD` | — | — | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/__init__.py:293` |
 | `FJ_TM_PAD_SKIP` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:129` |
-| `FJ_TM_ROWPAD64` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:192` |
-| `FJ_TM_ROWPAD_EVEN128` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:194` |
+| `FJ_TM_ROWPAD64` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:191` |
+| `FJ_TM_ROWPAD_EVEN128` | `"0"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:193` |
 | `FJ_TM_ROWS8` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:118` |
-| `FJ_TM_SHARED_KEEP` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:985` |
+| `FJ_TM_SHARED_KEEP` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:984` |
 | `FJ_TM_UNPAD_NODS` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:108` |
 | `FOLDJET_DESIGN_GLUE_OFF` | — | — | switch | development switch | `src/foldjet_engine/kernels/design_glue/__init__.py:76` |
-| `FOLDJET_ENGINE_APB_B200_BIASNT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:622` |
-| `FOLDJET_ENGINE_APB_B200_DQB_SMALL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:566` |
-| `FOLDJET_ENGINE_APB_B200_DXA_FIRST` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:561` |
-| `FOLDJET_ENGINE_APB_B200_EAGER_PACKS` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:491` |
-| `FOLDJET_ENGINE_APB_B200_FRONT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:812` |
-| `FOLDJET_ENGINE_APB_B200_FRONT_MAX` | `"256"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:828` |
-| `FOLDJET_ENGINE_APB_B200_FRONT_PB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:814` |
-| `FOLDJET_ENGINE_APB_B200_FRONT_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:829` |
-| `FOLDJET_ENGINE_APB_B200_FSPLIT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:580` |
-| `FOLDJET_ENGINE_APB_B200_FWD_RESERVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:494` |
-| `FOLDJET_ENGINE_APB_B200_GEMM_FIRST` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1303` |
-| `FOLDJET_ENGINE_APB_B200_INF_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:505` |
+| `FOLDJET_ENGINE_APB_B200_BIASNT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:621` |
+| `FOLDJET_ENGINE_APB_B200_DQB_SMALL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:565` |
+| `FOLDJET_ENGINE_APB_B200_DXA_FIRST` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:560` |
+| `FOLDJET_ENGINE_APB_B200_EAGER_PACKS` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:490` |
+| `FOLDJET_ENGINE_APB_B200_FRONT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:811` |
+| `FOLDJET_ENGINE_APB_B200_FRONT_MAX` | `"256"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:827` |
+| `FOLDJET_ENGINE_APB_B200_FRONT_PB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:813` |
+| `FOLDJET_ENGINE_APB_B200_FRONT_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:828` |
+| `FOLDJET_ENGINE_APB_B200_FSPLIT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:579` |
+| `FOLDJET_ENGINE_APB_B200_FWD_RESERVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:493` |
+| `FOLDJET_ENGINE_APB_B200_GEMM_FIRST` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1302` |
+| `FOLDJET_ENGINE_APB_B200_INF_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:504` |
 | `FOLDJET_ENGINE_APB_B200_KSPLIT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/sm100/__init__.py:845` |
-| `FOLDJET_ENGINE_APB_B200_NOCOPY` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1121` |
-| `FOLDJET_ENGINE_APB_B200_P5` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:611` |
-| `FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:499` |
-| `FOLDJET_ENGINE_APB_B200_PAIR_BWD_TC` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:564` |
-| `FOLDJET_ENGINE_APB_B200_PAIR_TC` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:489` |
+| `FOLDJET_ENGINE_APB_B200_NOCOPY` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1120` |
+| `FOLDJET_ENGINE_APB_B200_P5` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:610` |
+| `FOLDJET_ENGINE_APB_B200_PAIR_AFTER_LN` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:498` |
+| `FOLDJET_ENGINE_APB_B200_PAIR_BWD_TC` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:563` |
+| `FOLDJET_ENGINE_APB_B200_PAIR_TC` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:488` |
 | `FOLDJET_ENGINE_APB_B200_PB_SPLIT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/sm100/__init__.py:1124` |
-| `FOLDJET_ENGINE_APB_B200_PBTC_RESERVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:606` |
-| `FOLDJET_ENGINE_APB_B200_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:653` |
-| `FOLDJET_ENGINE_APB_B200_PF2` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:518` |
-| `FOLDJET_ENGINE_APB_B200_PF2_EVF_MIN_L` | `"512"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:539` |
-| `FOLDJET_ENGINE_APB_B200_PF2_TMIN` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1320` |
-| `FOLDJET_ENGINE_APB_B200_PF32` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:2249` |
-| `FOLDJET_ENGINE_APB_B200_PREP_MB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1316` |
-| `FOLDJET_ENGINE_APB_B200_SBWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:575` |
-| `FOLDJET_ENGINE_APB_B200_SCQB` | `"16"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:903` |
-| `FOLDJET_ENGINE_APB_B200_SMALL` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:901` |
-| `FOLDJET_ENGINE_APB_B200_SMALL_LONG` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:923` |
-| `FOLDJET_ENGINE_APB_B200_SMALL_NF` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:932` |
-| `FOLDJET_ENGINE_APB_B200_SMALL_NFX` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:936` |
-| `FOLDJET_ENGINE_APB_B200_SMALL_QB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:925` |
-| `FOLDJET_ENGINE_APB_B200_SM_RESERVE` | `"8"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:559` |
-| `FOLDJET_ENGINE_APB_B200_STREAMS` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:485` |
-| `FOLDJET_ENGINE_APB_B200_TRF` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1287` |
-| `FOLDJET_ENGINE_APB_B200_TRF256` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1289` |
-| `FOLDJET_ENGINE_APB_H100_FP32_FORK` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:2018` |
+| `FOLDJET_ENGINE_APB_B200_PBTC_RESERVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:605` |
+| `FOLDJET_ENGINE_APB_B200_PDL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:652` |
+| `FOLDJET_ENGINE_APB_B200_PF2` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:517` |
+| `FOLDJET_ENGINE_APB_B200_PF2_EVF_MIN_L` | `"512"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:538` |
+| `FOLDJET_ENGINE_APB_B200_PF2_TMIN` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1319` |
+| `FOLDJET_ENGINE_APB_B200_PF32` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:2248` |
+| `FOLDJET_ENGINE_APB_B200_PREP_MB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1315` |
+| `FOLDJET_ENGINE_APB_B200_SBWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:574` |
+| `FOLDJET_ENGINE_APB_B200_SCQB` | `"16"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:902` |
+| `FOLDJET_ENGINE_APB_B200_SMALL` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:900` |
+| `FOLDJET_ENGINE_APB_B200_SMALL_LONG` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:922` |
+| `FOLDJET_ENGINE_APB_B200_SMALL_NF` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:931` |
+| `FOLDJET_ENGINE_APB_B200_SMALL_NFX` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:935` |
+| `FOLDJET_ENGINE_APB_B200_SMALL_QB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:924` |
+| `FOLDJET_ENGINE_APB_B200_SM_RESERVE` | `"8"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:558` |
+| `FOLDJET_ENGINE_APB_B200_STREAMS` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:484` |
+| `FOLDJET_ENGINE_APB_B200_TRF` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1286` |
+| `FOLDJET_ENGINE_APB_B200_TRF256` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:1288` |
+| `FOLDJET_ENGINE_APB_H100_FP32_FORK` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/attention_pair_bias_b200.py:2017` |
 | `FOLDJET_ENGINE_ATOMDIT_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:42` |
-| `FOLDJET_ENGINE_ATOMDIT_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/fp8.py:185` |
+| `FOLDJET_ENGINE_ATOMDIT_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/fp8.py:184` |
 | `FOLDJET_ENGINE_ATOMDIT_FP8_B200_MAX_ROWS` | `"10240"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:62` |
 | `FOLDJET_ENGINE_ATOMDIT_FP8_B200_MIN_ROWS` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:59` |
 | `FOLDJET_ENGINE_BIAS_LOGITS` | — | — | environment | [install.md](install.md) | `src/foldjet_engine/bias_logits.py:23` |
-| `FOLDJET_ENGINE_BIDIR_B200_DYLN_BF16` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:81` |
-| `FOLDJET_ENGINE_BIDIR_B200_LNBWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:135` |
-| `FOLDJET_ENGINE_BIDIR_B200_LT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:177` |
-| `FOLDJET_ENGINE_BIDIR_B200_NATIVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:74` |
-| `FOLDJET_ENGINE_BIDIR_B200_SIDE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:146` |
-| `FOLDJET_ENGINE_BIDIR_B200_SIDE_MAX_L` | `"256"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:149` |
-| `FOLDJET_ENGINE_BIDIR_SM120_GEMM` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:329` |
-| `FOLDJET_ENGINE_ESM_A100_HOIST` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:657` |
-| `FOLDJET_ENGINE_ESM_A100_INFER` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:375` |
+| `FOLDJET_ENGINE_BIDIR_B200_DYLN_BF16` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:79` |
+| `FOLDJET_ENGINE_BIDIR_B200_LNBWD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:133` |
+| `FOLDJET_ENGINE_BIDIR_B200_LT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:174` |
+| `FOLDJET_ENGINE_BIDIR_B200_NATIVE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:72` |
+| `FOLDJET_ENGINE_BIDIR_B200_SIDE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:144` |
+| `FOLDJET_ENGINE_BIDIR_B200_SIDE_MAX_L` | `"256"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:147` |
+| `FOLDJET_ENGINE_BIDIR_SM120_GEMM` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:326` |
+| `FOLDJET_ENGINE_ESM_A100_HOIST` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:656` |
+| `FOLDJET_ENGINE_ESM_A100_INFER` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm.py:374` |
 | `FOLDJET_ENGINE_FP8` | — | — | environment | [install.md](install.md) | `src/foldjet_engine/fp8.py:24` |
 | `FOLDJET_ENGINE_FP8_MODEL` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:7` |
 | `FOLDJET_ENGINE_FP8_TRAIN` | — | — | environment | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:6` |
 | `FOLDJET_ENGINE_FP8_TRAIN_DEBUG` | `""` | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_train.py:195` |
 | `FOLDJET_ENGINE_OPM_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:41` |
-| `FOLDJET_ENGINE_OPM_FP8_CHAI_MINS` | `str(1 << 40` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/outer_product_mean/chai.py:299` |
+| `FOLDJET_ENGINE_OPM_FP8_CHAI_MINS` | `str(1 << 40` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/outer_product_mean/chai.py:298` |
 | `FOLDJET_ENGINE_OPM_FP8_FASTACC` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8.py:21` |
 | `FOLDJET_ENGINE_OPM_FP8_GUARD` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8.py:20` |
 | `FOLDJET_ENGINE_OPM_FP8_HEADROOM` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8.py:20` |
 | `FOLDJET_ENGINE_OPM_FP8_MINS` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8.py:21` |
 | `FOLDJET_ENGINE_OPM_FP8_SM120_MINS` | — | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/opm_fp8_sm120.py:17` |
 | `FOLDJET_ENGINE_OPM_FP8_TRAIN` | — | — | environment | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:17` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_DELAYED` | `"1"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:62` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_HISTORY` | `"16"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:66` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MARGIN` | `"2"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:71` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MAXCZ` | `"384"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:55` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MINL` | `"0"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:54` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_DELAYED` | `"1"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:61` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_HISTORY` | `"16"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:65` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MARGIN` | `"2"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:70` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MAXCZ` | `"384"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:54` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_MINL` | `"0"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:53` |
 | `FOLDJET_ENGINE_OPM_FP8_TRAIN_MINS` | — | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:18` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_OSTORE` | `"bf16"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:69` |
-| `FOLDJET_ENGINE_OPM_FP8_TRAIN_SINGLE` | `"1"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:65` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_OSTORE` | `"bf16"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:68` |
+| `FOLDJET_ENGINE_OPM_FP8_TRAIN_SINGLE` | `"1"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_fp8_train.py:64` |
 | `FOLDJET_ENGINE_OPM_PROBE` | — | A100 | switch | development switch | `src/foldjet_engine/kernels/outer_product_mean/cuda/ogemm_sm80.py:78` |
 | `FOLDJET_ENGINE_OPM_ROUTE` | `"-1"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/opm_train.py:410` |
 | `FOLDJET_ENGINE_PAIR32_` | — | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/pair32.py:76` |
 | `FOLDJET_ENGINE_PAIR32_DEFS` | `""` | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/pair32.py:53` |
 | `FOLDJET_ENGINE_PWA_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:41` |
-| `FOLDJET_ENGINE_PWA_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_b200.py:31` |
-| `FOLDJET_ENGINE_PWA_FP8_BIG_MIN_SN` | `str(1 << 14` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:276` |
-| `FOLDJET_ENGINE_PWA_FP8_BIG_N_MULT` | `"64"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:274` |
-| `FOLDJET_ENGINE_PWA_FP8_BIG_Y` | `"1"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:272` |
-| `FOLDJET_ENGINE_PWA_FP8_FASTACC` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:64` |
-| `FOLDJET_ENGINE_PWA_FP8_GUARD` | `"sync"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:57` |
-| `FOLDJET_ENGINE_PWA_FP8_HEADROOM` | `"16"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:58` |
-| `FOLDJET_ENGINE_PWA_FP8_MIN_N` | `"384"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:60` |
-| `FOLDJET_ENGINE_PWA_FP8_MIN_S` | `"1024"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:62` |
+| `FOLDJET_ENGINE_PWA_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_b200.py:29` |
+| `FOLDJET_ENGINE_PWA_FP8_BIG_MIN_SN` | `str(1 << 14` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:274` |
+| `FOLDJET_ENGINE_PWA_FP8_BIG_N_MULT` | `"64"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:272` |
+| `FOLDJET_ENGINE_PWA_FP8_BIG_Y` | `"1"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:270` |
+| `FOLDJET_ENGINE_PWA_FP8_FASTACC` | — | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:62` |
+| `FOLDJET_ENGINE_PWA_FP8_GUARD` | `"sync"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:55` |
+| `FOLDJET_ENGINE_PWA_FP8_HEADROOM` | `"16"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:56` |
+| `FOLDJET_ENGINE_PWA_FP8_MIN_N` | `"384"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:58` |
+| `FOLDJET_ENGINE_PWA_FP8_MIN_S` | `"1024"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:60` |
 | `FOLDJET_ENGINE_PWA_FP8_SM120_BIG_MINSN` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_sm120.py:20` |
 | `FOLDJET_ENGINE_PWA_FP8_SM120_MINSN` | — | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_sm120.py:20` |
 | `FOLDJET_ENGINE_PWA_FP8_TRAIN` | — | — | environment | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:3` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_DO` | `"e4m3"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:64` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_FASTACC` | — | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:69` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_G3MAP` | `"0"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:76` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_G3SWZ` | `"0"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:75` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_HISTORY` | `"16"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:67` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_IMPL` | `"fused"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:66` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_MARGIN` | `"2"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:68` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_MIN_S` | `"1024"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:73` |
-| `FOLDJET_ENGINE_PWA_FP8_TRAIN_O8` | — | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:469` |
-| `FOLDJET_ENGINE_PWA_FP8_WIDE_MIN_N` | `"256"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:278` |
-| `FOLDJET_ENGINE_PWA_FP8_WIDE_MIN_SN` | `str(3 << 16` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:281` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_DO` | `"e4m3"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:63` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_FASTACC` | — | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:68` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_G3MAP` | `"0"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:75` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_G3SWZ` | `"0"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:74` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_HISTORY` | `"16"` | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:66` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_IMPL` | `"fused"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:65` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_MARGIN` | `"2"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:67` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_MIN_S` | `"1024"` | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:72` |
+| `FOLDJET_ENGINE_PWA_FP8_TRAIN_O8` | — | — | switch | [fp8_training.md](fp8_training.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8_train.py:468` |
+| `FOLDJET_ENGINE_PWA_FP8_WIDE_MIN_N` | `"256"` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:276` |
+| `FOLDJET_ENGINE_PWA_FP8_WIDE_MIN_SN` | `str(3 << 16` | — | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/integrations/pwa_fp8.py:279` |
 | `FOLDJET_ENGINE_TDT_EPI` | `"1"` | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/tdt_epi.py:33` |
 | `FOLDJET_ENGINE_TDT_EPI_` | — | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/tdt_epi.py:54` |
 | `FOLDJET_ENGINE_TDT_EPI_MAX_M` | `"1024"` | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/tdt_epi.py:32` |
@@ -203,10 +203,10 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TOKEN_B200_VMN` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/__init__.py:515` |
 | `FOLDJET_ENGINE_TOKEN_B200_VT_MAIN` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/__init__.py:500` |
 | `FOLDJET_ENGINE_TOKEN_B200_VT_RULE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/__init__.py:506` |
-| `FOLDJET_ENGINE_TOKEN_BIAS_HOIST` | — | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/augattn_sm80.py:284` |
+| `FOLDJET_ENGINE_TOKEN_BIAS_HOIST` | — | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/augattn_sm80.py:283` |
 | `FOLDJET_ENGINE_TOKEN_CHAIN` | — | — | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/__init__.py:362` |
 | `FOLDJET_ENGINE_TOKEN_COND_PACK` | — | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/token_cond_sm80.py:16` |
-| `FOLDJET_ENGINE_TOKEN_COND_STACK` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/token_cond_sm80.py:186` |
+| `FOLDJET_ENGINE_TOKEN_COND_STACK` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/integrations/token_cond_sm80.py:185` |
 | `FOLDJET_ENGINE_TOKEN_DIT_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:42` |
 | `FOLDJET_ENGINE_TOKEN_DIT_FP8_B200` | — | B200 | environment | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/__init__.py:1061` |
 | `FOLDJET_ENGINE_TOKEN_DIT_FP8_B200_CTAS` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/conditioned_transition/cuda/token_dit_fp8_b200.py:24` |
@@ -242,7 +242,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TRANSITION_FP8_SM120` | — | RTX 5090 | environment | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/transition/cuda/fp8_sm120.py:6` |
 | `FOLDJET_ENGINE_TRANSITION_FP8_WIDTHS` | `"128,256,512,768"` | B200 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/transition/cuda/fp8_sm100a.py:74` |
 | `FOLDJET_ENGINE_TRANSITION_SM100_NVCC` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fused_sm100a.py:142` |
-| `FOLDJET_ENGINE_TRIATTN_B200_BO_L128` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:720` |
+| `FOLDJET_ENGINE_TRIATTN_B200_BO_L128` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/bidir_triattn_h100.py:717` |
 | `FOLDJET_ENGINE_TRIATTN_B200_BO_PLANES` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:314` |
 | `FOLDJET_ENGINE_TRIATTN_B200_BWD_PRE` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:674` |
 | `FOLDJET_ENGINE_TRIATTN_B200_CORE_PDL` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:218` |
@@ -291,7 +291,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TRIATTN_SPLIT` | `"auto"` | A100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/sm80_wide.py:313` |
 | `FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:344` |
 | `FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_inference.py:21` |
-| `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:196` |
+| `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:195` |
 | `FOLDJET_ENGINE_TRIMUL_D256_ODD64_BALANCE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:44` |
 | `FOLDJET_ENGINE_TRIMUL_FP8` | — | — | environment | [fp8.md](fp8.md) | `src/foldjet_engine/fp8.py:41` |
 | `FOLDJET_ENGINE_TRIMUL_FP8_D512` | — | B200 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style_fp8.py:275` |
@@ -312,12 +312,12 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TRIMUL_K3_BALANCE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:41` |
 | `FOLDJET_ENGINE_TRIMUL_K3_SAVE_BALANCE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:59` |
 | `FOLDJET_ENGINE_TRIMUL_K3_T64` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:342` |
-| `FOLDJET_LIGAND_BACKWARD` | `"triton"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:194` |
-| `FOLDJET_LIGAND_KERNELS` | `"message,pair,node"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:196` |
-| `FOLDJET_LIGAND_SAVE` | `"0"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:199` |
-| `MWE_PWA_LWG` | — | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_wide.py:146` |
-| `MW_ESM_FORK` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:209` |
-| `MW_ESM_TT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:193` |
+| `FOLDJET_LIGAND_BACKWARD` | `"triton"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:193` |
+| `FOLDJET_LIGAND_KERNELS` | `"message,pair,node"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:195` |
+| `FOLDJET_LIGAND_SAVE` | `"0"` | — | switch | development switch | `src/foldjet_engine/modules/mpnn/ligand.py:198` |
+| `MWE_PWA_LWG` | — | — | switch | development switch | `src/foldjet_engine/kernels/integrations/pwa_wide.py:145` |
+| `MW_ESM_FORK` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:208` |
+| `MW_ESM_TT` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:192` |
 | `MWE_SWA_FFN_F16W` | `"1"` | A100 | switch | development switch | `src/foldjet_engine/kernels/swa_dit/cuda/sm80/composed.py:429` |
 | `MWE_SWA_FFN_MT` | `"0"` | A100 | switch | development switch | `src/foldjet_engine/kernels/swa_dit/cuda/sm80/composed.py:431` |
 | `MW_F8_ABL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:95` |
@@ -326,28 +326,28 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `MW_F8_SQABL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/f8.py:156` |
 | `MW_LD10_B3` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:543` |
 | `MW_LD10_PG` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:577` |
-| `MW_LD10_T` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1211` |
+| `MW_LD10_T` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1210` |
 | `MW_LD11_EP` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom_local/esm.py:66` |
-| `MW_LD11_K64` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1452` |
-| `MW_LD11_PRW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1051` |
-| `MW_LD11_PW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1051` |
-| `MW_LD11_SB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1635` |
-| `MW_LD12_EB` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:476` |
-| `MW_LD12_EBR` | `"12288"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:480` |
-| `MW_LD12_EBRS` | `"16384"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:481` |
-| `MW_LD12_EE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:828` |
-| `MW_LD12_EER` | `"6144"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:831` |
-| `MW_LD13_GB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:1536` |
-| `MW_LD14_BIG` | `"3"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1175` |
-| `MW_LD14_F16` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1093` |
-| `MW_LD14_PRW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1171` |
-| `MW_LD14_XB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1011` |
-| `MW_LD15_1R` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1013` |
-| `MW_LD5_PQ` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1043` |
-| `MW_LD5_PRQ` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1043` |
-| `MW_LD6_PAIR` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1058` |
-| `MW_LD7_UPPAIR` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:982` |
-| `MW_LD8_EB` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:434` |
+| `MW_LD11_K64` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1451` |
+| `MW_LD11_PRW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1050` |
+| `MW_LD11_PW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1050` |
+| `MW_LD11_SB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1634` |
+| `MW_LD12_EB` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:475` |
+| `MW_LD12_EBR` | `"12288"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:479` |
+| `MW_LD12_EBRS` | `"16384"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:480` |
+| `MW_LD12_EE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:827` |
+| `MW_LD12_EER` | `"6144"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_esm_b200.py:830` |
+| `MW_LD13_GB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:1535` |
+| `MW_LD14_BIG` | `"3"` | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1174` |
+| `MW_LD14_F16` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1092` |
+| `MW_LD14_PRW` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1170` |
+| `MW_LD14_XB` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1010` |
+| `MW_LD15_1R` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1012` |
+| `MW_LD5_PQ` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1042` |
+| `MW_LD5_PRQ` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1042` |
+| `MW_LD6_PAIR` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:1057` |
+| `MW_LD7_UPPAIR` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/augmented_attention/cuda/b200_atom/__init__.py:981` |
+| `MW_LD8_EB` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/local_dit_b200.py:433` |
 | `MW_TR8_DEFS` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fp8_sm120.py:110` |
 | `MW_TR8_PTXAS` | — | RTX 5090 | switch | development switch | `src/foldjet_engine/kernels/transition/cuda/fp8_sm120.py:118` |
 | `PRETUNE_TRACEBACK` | — | — | switch | development switch | `src/foldjet_engine/kernels/_pretune.py:841` |
@@ -400,7 +400,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `SWA_SILU_ONCE` | `"1"` | B200 | switch | development switch | `src/foldjet_engine/kernels/swa_dit/cuda/sm100/tf32_bwd.py:814` |
 | `SWA_TF32PRE` | `"1"` | — | switch | development switch | `src/foldjet_engine/modules/atom_dit.py:1407` |
 | `TRIMUL_B200_L128` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/b200_infer.py:94` |
-| `TRIMUL_B200_RF3` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_b200.py:282` |
+| `TRIMUL_B200_RF3` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_b200.py:281` |
 | `TRIMUL_CTR_ALL` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/b200_infer.py:190` |
 | `TRIMUL_K1W_FOLD` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/b200_infer.py:294` |
 | `TRIMUL_K1W_FOLD128_MAXL` | `"768"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/b200_infer.py:297` |

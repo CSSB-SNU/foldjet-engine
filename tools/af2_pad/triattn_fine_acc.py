@@ -1,9 +1,14 @@
 """AF2 TriangleAttention at a 16-row extent: the granule-16 kernels (``h100_up64.fine_granule``) vs the padded-to-128 route vs float64 (relative rms of y and of every gradient),
 plus fwd+bwd CUDA-graph time of both routes (interleaved rounds, drop cold + 2nd, min of per-round medians + spread).
 usage: python triattn_fine_acc.py OUT.jsonl L1,L2,... [--rounds 5]"""
-import json, sys, torch
+import json
+import sys
+
+import torch
+
 sys.path.insert(0, __file__.rsplit("/tools/", 1)[0] + "/tests/gpu")
 import test_triattn_h100_up64 as T
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_up64 as up
 
 outp, lens = sys.argv[1], [int(x) for x in sys.argv[2].split(",")]
@@ -25,7 +30,7 @@ for L in lens:
                 with up.fine_granule(level) if level else up.fine_granule(0):
                     y, gr = T._run_af2(c, x, mask, dy, torch.bfloat16, residual)
                     rec[f"y_{tag}"] = T._rel(y, y_ref)
-                    rec[f"g_max_{tag}"] = max(T._rel(a, b) for a, b in zip(gr, g_ref) if a is not None)
+                    rec[f"g_max_{tag}"] = max(T._rel(a, b) for a, b in zip(gr, g_ref, strict=False) if a is not None)
                     rec[f"dx_{tag}"] = T._rel(gr[0], g_ref[0])
                     def f():
                         xi = x.detach().clone().requires_grad_(True)

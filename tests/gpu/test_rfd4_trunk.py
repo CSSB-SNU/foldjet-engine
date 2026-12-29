@@ -186,7 +186,7 @@ def test_h100_inference_takes_ragged_extents_of_16(length):
         assert _error(ours[index], gold[index]) <= 1.2 * _error(base[index], gold[index]), (index, _error(ours[index], gold[index]))
     wide = -(-length // 64) * 64
     pad = wide - length
-    s, z, cond, mask = inputs
+    _s, _z, cond, mask = inputs
     padded = (
         torch.nn.functional.pad(rounded[0], (0, 0, 0, pad)),
         torch.nn.functional.pad(rounded[1], (0, 0, 0, pad, 0, pad)),

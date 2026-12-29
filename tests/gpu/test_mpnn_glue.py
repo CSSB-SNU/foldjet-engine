@@ -91,7 +91,7 @@ def test_transition_bf16_vs_fp64(batch, length):
 
 
 def test_transition_without_mask_matches():
-    states, mask, grad = _inputs(1, 200)
+    states, _mask, grad = _inputs(1, 200)
     module = _module()
     ref, _ = _run(module.set_backend("pytorch"), states, None, grad, autocast=True)
     out, _ = _run(module.set_backend("triton"), states, None, grad, autocast=True)
@@ -297,12 +297,12 @@ def test_model_triton_vs_fp64(batch, length, log_prob, train):
         out, grads = _model_run(model, inputs, up, train=train, autocast=True, log_prob=log_prob)
         errors[backend] = {"out": _errors(out, gold_out), **{n: _errors(grad, gold_grads[n]) for n, grad in grads.items()}}
     worst = []
-    for tensor, (max_pt, rms_pt) in errors["pytorch"].items():
-        max_tr, rms_tr = errors["triton"][tensor]
+    for tensor, (max_pt, _rms_pt) in errors["pytorch"].items():
+        max_tr, _rms_tr = errors["triton"][tensor]
         worst.append((max_tr / max(max_pt, FIXED), tensor, max_pt, max_tr))
         # the whole model sits at the bf16 round-off floor on every tensor (the old Triton composition too): a bug shows as a multiple
         assert max_tr <= 2 * max(max_pt, FIXED), f"{tensor}: max error {max_tr:.3e} vs pytorch {max_pt:.3e}"
-    median = lambda backend: sorted(v[0] for v in errors[backend].values())[len(errors[backend]) // 2]  # noqa: E731
+    median = lambda backend: sorted(v[0] for v in errors[backend].values())[len(errors[backend]) // 2]
     assert median("triton") <= 1.1 * median("pytorch") + 1e-4, "the median tensor error is above the PyTorch backend's"
     worst.sort(reverse=True)
     print(f"model B{batch} L{length} logprob={log_prob} train={train}: {len(worst)} tensors; worst triton / tol:")

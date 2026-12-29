@@ -60,13 +60,12 @@ default route, whose outputs are bit-identical with FP8 off.
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 from types import MappingProxyType
 from typing import Any
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 
 #: The FP8 backend's public name (engine 3.0.0): what ``backend=`` / ``set_backend`` and a runtime's backend option take.
 BACKEND = "engine-fp8"
@@ -222,7 +221,7 @@ def arch() -> str:
                 return "sm100"
             if cap == (12, 0):
                 return "sm120"
-    except Exception:  # noqa: BLE001 -- no usable CUDA: the H100 modules (their serves() is False off sm_90)
+    except Exception:
         pass
     return "sm90"
 
@@ -279,8 +278,9 @@ def _modules() -> tuple[Any, ...]:
         for slot, path in B200_ROUTES.items():
             try:
                 mods[slot] = importlib.import_module(path)
-            # the route file is absent in this tree: the slot keeps the H100 module (a missing dependency is an error)
-            except ModuleNotFoundError as e:
+            # the route file is absent in this tree: the slot keeps the H100 module (a missing dependency is an error).
+            # Per route, because each one is absent on its own; this loop runs once per architecture at import, not in a hot path.
+            except ModuleNotFoundError as e:  # noqa: PERF203
                 if e.name != path:
                     raise
     _MODULES[a] = tuple(mods[k] for k in SLOTS)

@@ -17,14 +17,13 @@ Numerics: the LayerNorm weight is multiplied into the projection weight before t
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 import weakref
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import capability as _devcap
 from foldjet_engine.kernels.conditioned_transition.cuda import gemm_epi_sm80 as _ge

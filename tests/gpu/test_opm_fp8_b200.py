@@ -13,7 +13,8 @@ YAML = "modules: [OuterProductMean]\nbackends: [pytorch, cuda]\nexternal: []\nro
 
 
 def _rig(tmp_path, dims, L, D, tag):
-    from foldjet_engine.measure import config as C, speed as S
+    from foldjet_engine.measure import config as C
+    from foldjet_engine.measure import speed as S
 
     p = tmp_path / "o.yaml"
     p.write_text(YAML)
@@ -46,7 +47,8 @@ def _err(y, g):
 
 @pytest.fixture
 def route():
-    from foldjet_engine.kernels.integrations import opm_fp8 as H, opm_fp8_b200 as B
+    from foldjet_engine.kernels.integrations import opm_fp8 as H
+    from foldjet_engine.kernels.integrations import opm_fp8_b200 as B
 
     old = (H.POLICY, B.MIN_S)
     B._CACHES.clear()
@@ -65,12 +67,12 @@ def _run(step):
                                        ("d_msa=64;d_pair=128", "count_offset"), ("d_msa=128;d_pair=256", "normalize_before_proj=False)")])
 def test_accuracy_and_stats(tmp_path, route, dims, tag):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, dims, 256, 1024, tag)
+    m, inp, step, S, _C, _case = _rig(tmp_path, dims, 256, 1024, tag)
     H.POLICY = None
     y0 = _run(step)
     gold = _gold(m, inp, S)
     H.POLICY, B.MIN_S = "bound", None
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step)
     e0, e1 = _err(y0, gold), _err(y1, gold)
     assert B.STATS["calls"] == 1, B.STATS
@@ -83,7 +85,7 @@ def test_accuracy_and_stats(tmp_path, route, dims, tag):
 def test_large_weight_stress(tmp_path, route):
     """LN weights x 8, biases x 4 (the bound policy's scales follow the weights: nothing saturates)."""
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 1024, "normalize_before_proj=False)")
+    m, inp, step, S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 1024, "normalize_before_proj=False)")
     with torch.no_grad():
         m.ln_msa.weight.mul_(8.0)
         m.ln_msa.bias.mul_(4.0)
@@ -100,11 +102,11 @@ def test_large_weight_stress(tmp_path, route):
 
 def test_below_gate_and_off_are_bit_equal(tmp_path, route):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 128, "normalize_before_proj=False)")
+    _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 128, "normalize_before_proj=False)")
     H.POLICY = None
     y0 = _run(step)
     H.POLICY, B.MIN_S = "bound", None
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step)
     assert B.STATS["calls"] == 0 and torch.equal(y0, y1)
 
@@ -113,7 +115,7 @@ def test_graph_equals_eager(tmp_path, route):
     from foldjet_engine.kernels import _capture
 
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 1024, "normalize_before_proj=False)")
+    _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=128", 256, 1024, "normalize_before_proj=False)")
     H.POLICY, B.MIN_S = "bound", None
     ye = _run(step)
     side = torch.cuda.Stream()
@@ -142,7 +144,7 @@ def test_graph_equals_eager(tmp_path, route):
                                        ("d_msa=128;d_pair=256", "count_offset")])
 def test_wide_prologue_accuracy_and_stress(tmp_path, route, dims, tag):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, dims, 256, 1024, tag)
+    m, inp, step, S, _C, _case = _rig(tmp_path, dims, 256, 1024, tag)
     for stress in (1.0, 8.0):  # LN weights x 8, biases x 4: the bound policy's scales follow the weights
         with torch.no_grad():
             if stress != 1.0:
@@ -153,7 +155,7 @@ def test_wide_prologue_accuracy_and_stress(tmp_path, route, dims, tag):
         gold = _gold(m, inp, S)
         H.POLICY, B.MIN_S = "bound", None
         B._CACHES.clear()
-        B.STATS.update({k: 0 for k in B.STATS})
+        B.STATS.update(dict.fromkeys(B.STATS, 0))
         y1 = _run(step)
         e0, e1 = _err(y0, gold), _err(y1, gold)
         assert B.STATS["calls"] == 1, B.STATS
@@ -166,7 +168,7 @@ def test_wide_graph_equals_eager(tmp_path, route):
     from foldjet_engine.kernels import _capture
 
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=128;d_pair=256", 256, 1024, "normalize_before_proj=False)")
+    _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=128;d_pair=256", 256, 1024, "normalize_before_proj=False)")
     H.POLICY, B.MIN_S = "bound", None
     ye = _run(step)
     side = torch.cuda.Stream()
@@ -194,7 +196,7 @@ def test_wide_graph_equals_eager(tmp_path, route):
                                           ("d_msa=64;d_pair=128", "normalize_before_proj=True)", 512, 256)])
 def test_fused_e4m3_accuracy_and_stress(tmp_path, route, dims, tag, L, D):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, dims, L, D, tag)
+    m, inp, step, S, _C, _case = _rig(tmp_path, dims, L, D, tag)
     for stress in (1.0, 8.0):
         with torch.no_grad():
             if stress != 1.0:
@@ -205,7 +207,7 @@ def test_fused_e4m3_accuracy_and_stress(tmp_path, route, dims, tag, L, D):
         gold = _gold(m, inp, S)
         H.POLICY = "bound"
         B._CACHES.clear()
-        B.STATS.update({k: 0 for k in B.STATS})
+        B.STATS.update(dict.fromkeys(B.STATS, 0))
         y1 = _run(step)
         e0, e1 = _err(y0, gold), _err(y1, gold)
         assert B.STATS["calls"] == 1, B.STATS  # the fused kernel ran (counted by serves_fused)
@@ -217,11 +219,11 @@ def test_fused_e4m3_accuracy_and_stress(tmp_path, route, dims, tag, L, D):
 def test_fused_e4m3_below_gate_is_bit_equal(tmp_path, route):
     H, B = route
     # padded S 128: the bf16 fused kernel
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 512, 128, "normalize_before_proj=False)")
+    _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=128", 512, 128, "normalize_before_proj=False)")
     H.POLICY = None
     y0 = _run(step)
     H.POLICY, B.MIN_S = "bound", None
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step)
     assert B.STATS["calls"] == 0 and torch.equal(y0, y1)
 
@@ -250,7 +252,7 @@ def _graph_replay_equals(step, ye):
 
 def test_fused_e4m3_graph_equals_eager(tmp_path, route):
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=128", 768, 384, "normalize_before_proj=False)")
+    _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=128", 768, 384, "normalize_before_proj=False)")
     H.POLICY, B.MIN_S = "bound", None
     _graph_replay_equals(step, _run(step))
 
@@ -260,14 +262,14 @@ def test_chai_grouped_e4m3_accuracy_gate_and_graph(tmp_path, route, tag):
     """Chai-1's grouped OPM (8 x 8, product LayerNorm): the e4m3 grouped product from the gate (N >= 384, S >= 1024), error against fp64
     next to the bf16 route's, below the gate bit-equal, graph == eager."""
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, "d_msa=64;d_pair=256;d_hidden=64;groups=8", 384, 1024, tag)
+    m, inp, step, S, _C, _case = _rig(tmp_path, "d_msa=64;d_pair=256;d_hidden=64;groups=8", 384, 1024, tag)
     H.POLICY, B.MIN_S = None, None
     y0 = _run(step)
     gold = _gold(m, inp, S)
     H.POLICY = "bound"
     B._CACHES.clear()
     B._CHAI_CACHES.clear()
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     ye = _run(step)
     e0, e1 = _err(y0, gold), _err(ye, gold)
     assert B.STATS["calls"] == 1, B.STATS
@@ -275,11 +277,11 @@ def test_chai_grouped_e4m3_accuracy_gate_and_graph(tmp_path, route, tag):
     assert e1[1] < 0.06 and e1[0] < 0.08, (e0, e1)  # the product LayerNorm (eps 0.1) does not hide the operand rounding: ~5x the bf16 route
     print("Chai grouped e4m3", tag, "bf16 route (rms, max):", e0, "e4m3:", e1)
     _graph_replay_equals(step, ye)
-    m2, inp2, step2, S2, C2, case2 = _rig(tmp_path, "d_msa=64;d_pair=256;d_hidden=64;groups=8", 256, 512, tag)  # below the gate
+    _m2, _inp2, step2, _S2, _C2, _case2 = _rig(tmp_path, "d_msa=64;d_pair=256;d_hidden=64;groups=8", 256, 512, tag)  # below the gate
     H.POLICY = None
     z0 = _run(step2)
     H.POLICY = "bound"
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     z1 = _run(step2)
     assert B.STATS["calls"] == 0 and torch.equal(z0, z1)
 
@@ -301,7 +303,7 @@ def test_input_stress_scale_offset(tmp_path, route, xs, off, dims, tag, L, D):
     """x scale {1e-3, 40} and offset 25 on the module's float inputs: finite, no
     saturation (static bound scales), error against fp64 next to the bf16 route's."""
     H, B = route
-    m, inp, step, S, C, case = _rig(tmp_path, dims, L, D, tag)
+    m, inp, _step, S, C, case = _rig(tmp_path, dims, L, D, tag)
     inp2 = _stress_inputs(inp, xs, off)
     step2 = S.make_step(m, inp2, backend="cuda", train=False, autocast=C.autocast(case), seed=0, compile_mode=None)
     H.POLICY, B.MIN_S = None, None
@@ -310,7 +312,7 @@ def test_input_stress_scale_offset(tmp_path, route, xs, off, dims, tag, L, D):
     H.POLICY = "bound"
     B._CACHES.clear()
     B._CHAI_CACHES.clear()
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step2)
     e0, e1 = _err(y0, gold), _err(y1, gold)
     assert B.STATS["calls"] == 1, B.STATS
@@ -323,11 +325,11 @@ def test_wide_builds_gate_from_padded_depth_256(tmp_path, route):
     """d_msa 128 / c_z 256 has no bf16 fused kernel: the e4m3 route serves from padded S 256 (0.89-0.95), S 128 stays bf16."""
     H, B = route
     for depth, served in ((128, 0), (256, 1)):
-        m, inp, step, S, C, case = _rig(tmp_path, "d_msa=128;d_pair=256", 384, depth, "normalize_before_proj=False)")
+        _m, _inp, step, _S, _C, _case = _rig(tmp_path, "d_msa=128;d_pair=256", 384, depth, "normalize_before_proj=False)")
         H.POLICY, B.MIN_S = None, None
         y0 = _run(step)
         H.POLICY = "bound"
-        B.STATS.update({k: 0 for k in B.STATS})
+        B.STATS.update(dict.fromkeys(B.STATS, 0))
         y1 = _run(step)
         assert B.STATS["calls"] == served, (depth, B.STATS)
         assert torch.equal(y0, y1) == (not served)

@@ -13,7 +13,8 @@ YAML = "modules: [MSAPairWeightedAveraging]\nbackends: [pytorch, cuda]\nexternal
 
 
 def _rig(tmp_path, dims, L, D):
-    from foldjet_engine.measure import config as C, speed as S
+    from foldjet_engine.measure import config as C
+    from foldjet_engine.measure import speed as S
 
     p = tmp_path / "p.yaml"
     p.write_text(YAML)
@@ -50,7 +51,8 @@ def _run(step):
 
 @pytest.fixture
 def route():
-    from foldjet_engine.kernels.integrations import pwa_fp8 as H, pwa_fp8_b200 as B
+    from foldjet_engine.kernels.integrations import pwa_fp8 as H
+    from foldjet_engine.kernels.integrations import pwa_fp8_b200 as B
 
     old = (H.ENABLED, B.MIN_N)
     B._CACHES.clear()
@@ -76,7 +78,7 @@ def test_accuracy_stress_and_stats(tmp_path, route):
             gold = _gold(m, inp, S)
         H.ENABLED, B.MIN_N = True, None
         B._CACHES.clear()
-        B.STATS.update({k: 0 for k in B.STATS})
+        B.STATS.update(dict.fromkeys(B.STATS, 0))
         y1 = _run(step)
         e0, e1 = _err(y0, gold), _err(y1, gold)
         assert B.STATS["calls"] == 1, B.STATS
@@ -87,14 +89,14 @@ def test_accuracy_stress_and_stats(tmp_path, route):
 
 def test_off_and_below_gate_are_bit_equal(tmp_path, route):
     H, B = route
-    m, inp, step, S = _rig(tmp_path, "d_hidden=32;p_drop=0.15", 512, 512)  # N^2 S below the gate
+    _m, _inp, step, _S = _rig(tmp_path, "d_hidden=32;p_drop=0.15", 512, 512)  # N^2 S below the gate
     H.ENABLED = False
     y0 = _run(step)
     H.ENABLED, B.MIN_N = True, None
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step)
     assert B.STATS["calls"] == 0 and torch.equal(y0, y1)
-    m8, inp8, step8, _ = _rig(tmp_path, "d_hidden=8;p_drop=0.25", 2048, 256)  # head dim 8: never served
+    _m8, _inp8, step8, _ = _rig(tmp_path, "d_hidden=8;p_drop=0.25", 2048, 256)  # head dim 8: never served
     H.ENABLED = False
     z0 = _run(step8)
     H.ENABLED = True
@@ -106,7 +108,7 @@ def test_graph_equals_eager(tmp_path, route):
     from foldjet_engine.kernels import _capture
 
     H, B = route
-    m, inp, step, S = _rig(tmp_path, "d_hidden=32;p_drop=0.15", 1280, 512)
+    _m, _inp, step, _S = _rig(tmp_path, "d_hidden=32;p_drop=0.15", 1280, 512)
     H.ENABLED, B.MIN_N = True, None
     ye = _run(step)
     side = torch.cuda.Stream()
@@ -153,7 +155,7 @@ def test_wide_fused_accuracy_and_stress(tmp_path, route, dims, L, D):
         gold = _gold(m, inp, S)
         H.ENABLED = True
         B._CACHES.clear()
-        B.STATS.update({k: 0 for k in B.STATS})
+        B.STATS.update(dict.fromkeys(B.STATS, 0))
         y1 = _run(step)
         e0, e1 = _err(y0, gold), _err(y1, gold)
         assert B.STATS["calls"] == 1, B.STATS  # contract8 ran (the fused wide route)
@@ -164,11 +166,11 @@ def test_wide_fused_accuracy_and_stress(tmp_path, route, dims, L, D):
 
 def test_wide_below_gate_is_bit_equal(tmp_path, route):
     H, B = route
-    m, inp, step, S = _rig(tmp_path, "d_msa=128;d_pair=256;n_head=8;d_hidden=8;p_drop=0.25", 1280, 512)  # 8 x 8 below its work gate
+    _m, _inp, step, _S = _rig(tmp_path, "d_msa=128;d_pair=256;n_head=8;d_hidden=8;p_drop=0.25", 1280, 512)  # 8 x 8 below its work gate
     H.ENABLED = False
     y0 = _run(step)
     H.ENABLED, B.MIN_N = True, None
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step)
     assert B.STATS["calls"] == 0 and torch.equal(y0, y1)
 
@@ -177,7 +179,7 @@ def test_wide_graph_equals_eager(tmp_path, route):
     from foldjet_engine.kernels import _capture
 
     H, B = route
-    m, inp, step, S = _rig(tmp_path, "d_msa=128;d_pair=256;n_head=8;d_hidden=16;p_drop=0.25", 1280, 1024)
+    _m, _inp, step, _S = _rig(tmp_path, "d_msa=128;d_pair=256;n_head=8;d_hidden=16;p_drop=0.25", 1280, 1024)
     H.ENABLED, B.MIN_N = True, None
     ye = _run(step)
     side = torch.cuda.Stream()
@@ -207,12 +209,11 @@ def test_wide_input_stress_scale_offset(tmp_path, route, xs, off, dims, L, D):
     """x scale {1e-3, 40} and offset 25 on the float inputs: finite, static bound
     scales cannot saturate, error against fp64 next to the bf16 route's."""
     H, B = route
-    m, inp, step, S = _rig(tmp_path, dims, L, D)
+    m, inp, _step, S = _rig(tmp_path, dims, L, D)
     inp2 = dict(inp)
     for k, v in inp.items():
         if torch.is_tensor(v) and v.is_floating_point() and v.dim() == 4:
             inp2[k] = (v.float() * xs + off).to(v.dtype)
-    from foldjet_engine.measure import config as C
 
     step2 = S.make_step(m, inp2, backend="cuda", train=False, autocast=None, seed=0, compile_mode=None)
     H.ENABLED, B.MIN_N = False, None
@@ -220,7 +221,7 @@ def test_wide_input_stress_scale_offset(tmp_path, route, xs, off, dims, L, D):
     gold = _gold(m, inp2, S)
     H.ENABLED = True
     B._CACHES.clear()
-    B.STATS.update({k: 0 for k in B.STATS})
+    B.STATS.update(dict.fromkeys(B.STATS, 0))
     y1 = _run(step2)
     e0, e1 = _err(y0, gold), _err(y1, gold)
     assert B.STATS["calls"] == 1, B.STATS
@@ -235,7 +236,7 @@ def test_wide_input_stress_scale_offset(tmp_path, route, xs, off, dims, L, D):
 def test_grouped_kernel_equals_per_head_gemms(route, n, sc):
     """pwa8_forward (all heads, one tcgen05 e4m3 launch) == the eight per-head cuBLASLt `_scaled_mm`s bit for bit (same fp32 accumulation,
     the scale applied before the bf16 rounding)."""
-    H, B = route
+    _H, B = route
     E4 = torch.float8_e4m3fn
     torch.manual_seed(2)
     w8 = (torch.rand(8, n, n, device="cuda") * 2).to(E4)
@@ -254,7 +255,7 @@ def test_grouped_kernel_equals_per_head_gemms(route, n, sc):
 def test_grouped_route_equals_streams_route(tmp_path, route):
     H, B = route
     # per-head work 1.3e10: the grouped kernel serves
-    m, inp, step, S = _rig(tmp_path, "d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1280, 1024)
+    _m, _inp, step, _S = _rig(tmp_path, "d_msa=64;d_pair=128;n_head=8;d_hidden=8;p_drop=0.25", 1280, 1024)
     H.ENABLED, B.MIN_N = True, 0
     old = (B.GROUPED, B.HEAD_STREAMS)
     try:

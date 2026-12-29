@@ -8,7 +8,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0), reason="sm_90a kernels"
 )
 
-from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as W  # noqa: E402
+from foldjet_engine.kernels.transition.cuda import fused_wide_sm90a as W
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +61,7 @@ def test_d256_bf16_96_row_tiles_bitwise(monkeypatch, rows, n):
         base = W._fwd_launch(x, gamma, beta, wa, wb, ws, 1e-5, False, wst)
         monkeypatch.setattr(W, "RT96_D256", True)
         new = W._fwd_launch(x, gamma, beta, wa, wb, ws, 1e-5, False, wst)
-    for a, b in zip(new[:1], base):
+    for a, b in zip(new[:1], base, strict=False):
         assert torch.equal(a, b)
 
 
@@ -89,5 +89,5 @@ def test_d512_f32_expand_split_bitwise(monkeypatch, rows, split):
         base = W._f32_launch(*args, 1e-5, 1, False)
         monkeypatch.setattr(W, "_f32_expand_split", lambda rows_, sms: split)
         new = W._f32_launch(*args, 1e-5, 1, False)
-    for a, b in zip(new[:1], base):
+    for a, b in zip(new[:1], base, strict=False):
         assert torch.equal(a, b)

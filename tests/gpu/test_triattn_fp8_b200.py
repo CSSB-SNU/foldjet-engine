@@ -14,13 +14,12 @@ tools of docs/b200/fp8.md; here: off = no route call, same bytes as before).
 - Whitelist: only models of ``fp8.TRIATTN_MODELS`` serve it (Boltz-2 /
   IntelliFold2 / no model: the default route, same bytes); route stats keys.
 """
-from foldjet_engine import _switches as _sw
-
 import copy
 
 import pytest
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine import fp8
 from foldjet_engine.kernels.triangle_attention.cuda import b200_fp8
 from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
@@ -234,7 +233,7 @@ def test_saturation_guard() -> None:
         for _ in range(4):
             if not fp8.check():
                 break
-            y = m(x)
+            m(x)
         else:
             raise AssertionError("still saturating after 4 rescales")
         assert torch.isfinite(m(x)).all()
@@ -288,7 +287,6 @@ def test_route_stats_keys() -> None:
 def test_shipped_gates() -> None:
     """The gates as shipped (measured, docs/b200/fp8.md 8.3): S >= 1024 for the head-dim-32
     kinds; the 64-channel-head core is built but its gate is closed (module x1.04-1.12)."""
-    import os
 
     if "FOLDJET_ENGINE_TRIATTN_B200_FP8_MINS" not in _sw.ENV:
         assert _SHIPPED_GATES[0] == 1024

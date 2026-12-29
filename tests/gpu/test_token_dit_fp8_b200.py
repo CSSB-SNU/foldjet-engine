@@ -3,7 +3,6 @@ against the fp64 gold next to the bf16 default route, saturation stress (input x
 
 import copy
 import dataclasses
-import re
 
 import pytest
 import torch
@@ -21,14 +20,15 @@ def _case(tmp_path, module, L, S=5):
     cfg = C.load(str(p))
     for case in C.cases(cfg):
         lab = C.describe(case, cfg)["label"]
-        if case.module == module and case.mode == "eval" and case.dtype == "master" and "d_pair=128" in lab or (module == "TokenDiTChai1" and case.module == module and case.mode == "eval" and case.dtype == "master"):
+        if (case.module == module and case.mode == "eval" and case.dtype == "master" and "d_pair=128" in lab) or (module == "TokenDiTChai1" and case.module == module and case.mode == "eval" and case.dtype == "master"):
             return dataclasses.replace(case, length=L, samples=S)
     raise AssertionError(module)
 
 
 class Rig:
     def __init__(self, case):
-        from foldjet_engine.measure import config as C, speed as S
+        from foldjet_engine.measure import config as C
+        from foldjet_engine.measure import speed as S
 
         dev = torch.device("cuda")
         self.m = copy.deepcopy(C.build(case, device=dev))
@@ -81,7 +81,7 @@ def test_route_accuracy_stress_and_stats(tmp_path, f8, module):
         gold, x = rig.gold(scale)
         e0 = _err(y0, gold, x)
         f8.PLACES, f8.MIN_ROWS = f8._parse("expand"), 0
-        f8.STATS.update({k: 0 for k in f8.STATS})
+        f8.STATS.update(dict.fromkeys(f8.STATS, 0))
         y1 = rig.run(scale)
         e1 = _err(y1, gold, x)
         assert f8.STATS["expand"] >= 1 and f8.STATS["declined"] == 0, f8.STATS
@@ -105,7 +105,7 @@ def test_off_and_gated_are_bit_equal(tmp_path, f8, module):
     f8.PLACES, f8.MIN_ROWS = frozenset(), None
     y0 = rig.run()
     f8.PLACES = f8._parse("expand")
-    f8.STATS.update({k: 0 for k in f8.STATS})
+    f8.STATS.update(dict.fromkeys(f8.STATS, 0))
     y1 = rig.run()
     assert F.MIN_ROWS_B200["expand"] > 640 and f8.STATS["calls"] == 0 and f8.STATS["declined"] >= 1, f8.STATS
     assert torch.equal(y0, y1)
@@ -128,7 +128,7 @@ def test_rf3_and_boltz2_up_gate_served(tmp_path, f8, monkeypatch):
         y0 = rig.run()
         gold, x = rig.gold()
         f8.PLACES = f8._parse("expand")
-        f8.STATS.update({k: 0 for k in f8.STATS})
+        f8.STATS.update(dict.fromkeys(f8.STATS, 0))
         y1 = rig.run()
         assert f8.STATS["expand"] >= 1 and f8.STATS["declined"] == 0, (module, f8.STATS)
         assert torch.isfinite(y1).all() and not torch.equal(y0, y1)
@@ -140,7 +140,7 @@ def test_rf3_and_boltz2_up_gate_served(tmp_path, f8, monkeypatch):
     f8.PLACES, f8.MIN_ROWS = frozenset(), 0
     y0 = rig.run()
     f8.PLACES = f8._parse("expand")
-    f8.STATS.update({k: 0 for k in f8.STATS})
+    f8.STATS.update(dict.fromkeys(f8.STATS, 0))
     y1 = rig.run()
     assert f8.STATS["calls"] == 0 and torch.equal(y0, y1), f8.STATS
 

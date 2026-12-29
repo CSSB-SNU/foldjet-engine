@@ -11,9 +11,7 @@ Each module is a :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_f
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -21,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.modules.mpnn._functional import KERNEL_WIDTH, MPNNLayerNorm, bf16_projection_unsupported, lecun_normal_
 from foldjet_engine.modules.mpnn.layers import NodeMessageUpdate, ResidualTransition
 from foldjet_engine.modules.mpnn.module import EncodedMPNN, ProteinMPNN, ProteinMPNNConfig
@@ -254,7 +253,7 @@ class _LigandMessageReduce(torch.autograd.Function):
             out = _message_reduce_reference(*leaves, ctx.scale)
             grads = torch.autograd.grad(out, [leaves[i] for i in wanted], grad)
         result = [None] * 8
-        for i, g in zip(wanted, grads):
+        for i, g in zip(wanted, grads, strict=False):
             result[i] = g
         return tuple(result)
 
@@ -295,7 +294,7 @@ class _LigandPairFeatures(torch.autograd.Function):
             out = _pair_features_reference(coordinates, *leaves, ctx.eps)
             grads = torch.autograd.grad(out, [leaves[i - 1] for i in wanted], grad)
         result = [None] * 8
-        for i, g in zip(wanted, grads):
+        for i, g in zip(wanted, grads, strict=False):
             result[i] = g
         return tuple(result)
 
@@ -335,7 +334,7 @@ class _LigandNodeFeatures(torch.autograd.Function):
             out = _node_features_reference(backbone, coordinates, types, *leaves, ctx.eps)
             grads = torch.autograd.grad(out, [leaves[i - 3] for i in wanted], grad)
         result = [None] * 11
-        for i, g in zip(wanted, grads):
+        for i, g in zip(wanted, grads, strict=False):
             result[i] = g
         return tuple(result)
 
@@ -612,7 +611,7 @@ class LigandMPNN(ProteinMPNN):
         triton = self.backend == "triton"
         if len(atom_pairs) < depth:
             atom_pairs = atom_pairs * depth
-        for atom_layer, context_layer, pairs in zip(self.atom_layers, self.context_layers, atom_pairs):
+        for atom_layer, context_layer, pairs in zip(self.atom_layers, self.context_layers, atom_pairs, strict=False):
             atom_nodes = atom_layer(atom_nodes, pairs, atom_side_mask, pair_mask)
             residue_atoms = atom_nodes
             if shared is not None:  # each residue's slot takes its atom's state (a masked slot takes a masked, zero, one)

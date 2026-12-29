@@ -3,6 +3,7 @@ rounding of the exact product, nothing written outside the output."""
 
 import pytest
 import torch
+
 from foldjet_engine.kernels.trimul_inproj.cuda import contract_sm80
 
 pytestmark = pytest.mark.skipif(

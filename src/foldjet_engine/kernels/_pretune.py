@@ -53,7 +53,6 @@ keys added / changed / kept, old -> new version.
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import argparse
 import contextlib
@@ -73,6 +72,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 
 if TYPE_CHECKING:
     from foldjet_engine.measure.config import Case

@@ -1,8 +1,13 @@
 """Per-kernel GPU time of the cuda MSAPairWeightedAveraging forward (S 384) at 768 / 832 / 896 (and 576 neighbours): usage python tl.py L,L,..."""
-import copy, sys, torch
-from torch.profiler import profile, ProfilerActivity
+import copy
+import sys
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
 from foldjet_engine.measure import config as C
 from foldjet_engine.modules.msa import MSAPairWeightedAveraging
+
 m = C.cast(copy.deepcopy(MSAPairWeightedAveraging(d_msa=64, d_pair=128, n_head=8, d_hidden=32, p_drop=0.0).cuda().float()), "master")
 m.set_backend("cuda"); m.eval()
 for L in [int(x) for x in sys.argv[1].split(",")]:

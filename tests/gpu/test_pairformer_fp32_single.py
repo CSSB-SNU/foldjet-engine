@@ -31,6 +31,6 @@ def test_fp32_single_beside_a_bf16_pair() -> None:
         assert reason is None, reason
         got_pair, got_single = block(pair.bfloat16(), mask, single)
     assert got_single.dtype == torch.float32
-    rel = lambda a, b: ((a.float() - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()  # noqa: E731
+    rel = lambda a, b: ((a.float() - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()
     assert rel(got_single, want_single) < 2e-2
     assert rel(got_pair, want_pair) < 3e-2

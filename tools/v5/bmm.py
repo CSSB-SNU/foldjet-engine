@@ -1,5 +1,9 @@
 """cuBLAS contraction o = bmm(w, v) at the odd 64-multiples: whole vs row splits / column splits (per-token vs the 128-multiple neighbours). usage: python bmm.py OUT.jsonl"""
-import json, sys, torch
+import json
+import sys
+
+import torch
+
 H, C, S, dev = 8, 32, 384, "cuda"
 out = open(sys.argv[1], "a")
 def t(fn, n=40):

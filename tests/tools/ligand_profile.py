@@ -10,7 +10,7 @@ import torch
 from torch.profiler import ProfilerActivity, profile
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ligand_bench import build, dev, synthetic  # noqa: E402
+from ligand_bench import build, synthetic
 
 L = int(sys.argv[1])
 train = (sys.argv[2] if len(sys.argv) > 2 else "eval") == "train"

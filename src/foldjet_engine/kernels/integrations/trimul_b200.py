@@ -9,14 +9,13 @@ A call with more samples, or with more than fit in memory, runs in several launc
 # history: docs/version_history/kernels.integrations.trimul_b200.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
-import os
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 
 #: Samples ONE LAUNCH takes at each pair width (MiniWorld folds templates, structures or augments into the batch of one pair stack;

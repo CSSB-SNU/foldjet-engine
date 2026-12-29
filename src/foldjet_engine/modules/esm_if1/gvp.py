@@ -268,7 +268,7 @@ class GVPGraphEmbedding(nn.Module):
     @staticmethod
     def neighbours(x: torch.Tensor, coord_mask: torch.Tensor, padding_mask: torch.Tensor, k: int, eps: float = 1e-8):
         """``GVPInputFeaturizer._dist``: distances, indices, coordinate mask of the k nearest (valid first, then by sequence distance)."""
-        batch, length = x.shape[:2]
+        _batch, length = x.shape[:2]
         coord_2d = coord_mask.unsqueeze(1) & coord_mask.unsqueeze(2)
         residue = ~padding_mask
         residue_2d = residue.unsqueeze(1) & residue.unsqueeze(2)

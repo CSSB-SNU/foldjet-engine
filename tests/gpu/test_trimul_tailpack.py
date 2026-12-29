@@ -76,7 +76,8 @@ def test_tail_packed_graph_replays_equal_eager(lengths):
 
 def _spy(monkeypatch):
     """Records the ``tail`` argument of every K1 / K3 build the row-padded route asks for."""
-    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_direct as D, h100_b200style_static as S
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_direct as D
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_static as S
 
     calls = {"k1": [], "k3": []}
     k1, k3 = D._kernel, S.output_kernel
@@ -140,6 +141,6 @@ def test_rfd4_default_tail_graph_replays_equal_eager_all_lengths():
         for gr in graphs:
             gr.graph.replay()
     torch.cuda.synchronize()
-    for n, gr in zip(lengths, graphs):
+    for n, gr in zip(lengths, graphs, strict=False):
         assert torch.equal(gr.out["y"], gr.ref), n
         assert torch.equal(gr.ref, refs[n]), n

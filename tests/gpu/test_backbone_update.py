@@ -12,15 +12,14 @@ SHAPES = [(1, 4, 384), (2, 17, 384), (16, 102, 384), (3, 48, 128), (2, 515, 512)
 
 def _inputs(b, n, c, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc  # noqa: E731
+    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc
     rots, _ = torch.linalg.qr(mk(b, n, 3, 3))
     return mk(b, n, c), mk(6, c, sc=c**-0.5), mk(6, sc=0.1), rots.contiguous(), mk(b, n, 3, sc=10.0)
 
 
 def _fp64(s, w, bias, rots, trans):
     s, w, bias, rots, trans = (t.double() for t in (s, w, bias, rots, trans))
-    out = BackboneFrameUpdate(backend="pytorch")(s, w, bias, rots, trans)
-    return out
+    return BackboneFrameUpdate(backend="pytorch")(s, w, bias, rots, trans)
 
 
 @pytest.mark.parametrize(("b", "n", "c"), SHAPES)
@@ -51,5 +50,5 @@ def test_cuda_graph_capture_replays_the_eager_result():
 
 def test_refuses_what_it_does_not_cover():
     s, w, bias, rots, trans = _inputs(1, 8, 384)
-    with pytest.raises(Exception, match="fp32|inference"):
+    with pytest.raises(Exception, match=r"fp32|inference"):
         BackboneFrameUpdate(backend="cuda")(s.double(), w, bias, rots, trans)

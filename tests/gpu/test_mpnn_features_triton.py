@@ -62,7 +62,7 @@ def _assert_exact_knn(features, args, graph) -> None:
     """The graph's valid neighbour sets equal the exact fp64 k-nearest sets of the same masked ranking."""
     backbone, mask, _, _, segment_lengths = args
     ca = features._atoms(backbone.double(), mask)[:, :, 1]
-    _, indices, edge_mask = copy.deepcopy(features).double()._nearest_neighbors(ca, mask.double(), segment_lengths)
+    _, indices, _edge_mask = copy.deepcopy(features).double()._nearest_neighbors(ca, mask.double(), segment_lengths)
     # ATen's cdist at fp64 is the exact path only below its matmul threshold; recompute directly
     distance = (ca[:, :, None] - ca[:, None]).norm(dim=-1)
     pair = mask.double()[:, None] * mask.double()[:, :, None]
@@ -138,7 +138,7 @@ def test_triton_features_vs_pytorch_and_fp64(length, batch, padded, segments, au
     # the same neighbour graph (sets; the order of exactly tied distances is the KNN's own) and mask
     assert torch.equal(graph_t.edge_mask, graph_p.edge_mask)
     valid = graph_p.edge_mask.bool()
-    for_sort = lambda g: torch.where(valid, g.neighbor_indices, torch.full_like(g.neighbor_indices, -1)).sort(-1).values  # noqa: E731
+    for_sort = lambda g: torch.where(valid, g.neighbor_indices, torch.full_like(g.neighbor_indices, -1)).sort(-1).values
     # the neighbour graph: the Triton KNN is exact (compared with an fp64 selection); the pytorch backend's cdist is a matmul form, so its
     # own boundary neighbours may differ from the exact set by ~1e-3 A -- those rows are not required to agree with it
     _assert_exact_knn(features, full, graph_t)

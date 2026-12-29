@@ -1,5 +1,8 @@
 """n64d vs the base core at large N (dynamic schedule + skipped-slot path): same inputs, B=1, N=L; prints max/rms difference.  usage: python dyn_check.py DH L..."""
-import sys, torch
+import sys
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 dh = int(sys.argv[1])

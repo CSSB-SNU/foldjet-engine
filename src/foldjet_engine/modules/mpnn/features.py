@@ -204,7 +204,12 @@ class BackboneFeatures(BackendModule):
         ``topk`` on it, the mask gathered by a second small kernel. Distances are the direct fp32 ones (the reference's ``cdist`` is a
         matmul form at this size), so a selection can differ from it only between neighbours whose distances agree to ~1e-3 A; ties
         among equal distances are ``torch.topk``'s, among the always-last masked pairs they are arbitrary as in the reference."""
-        from foldjet_engine.kernels.mpnn_edge_features.triton.knn import MAX_SELECT_LENGTH, adjusted_distances_op, edge_mask_op, knn_select_op
+        from foldjet_engine.kernels.mpnn_edge_features.triton.knn import (
+            MAX_SELECT_LENGTH,
+            adjusted_distances_op,
+            edge_mask_op,
+            knn_select_op,
+        )
 
         length = alpha_carbon.shape[1]
         segment = self._segment_ids(alpha_carbon, segment_lengths)
@@ -212,7 +217,7 @@ class BackboneFeatures(BackendModule):
         segment = segment.to(torch.int32) if has_segment else residue_mask.new_zeros(1, dtype=torch.int32)
         mask = residue_mask.to(torch.float32).contiguous()
         k = min(self.k_neighbors, length)
-        if length <= MAX_SELECT_LENGTH and 16 <= length:
+        if length <= MAX_SELECT_LENGTH and length >= 16:
             neighbor_indices = knn_select_op(alpha_carbon.contiguous(), mask, segment, has_segment, k)
             edge_mask = edge_mask_op(neighbor_indices, mask, segment, has_segment).to(alpha_carbon.dtype)
             return neighbor_indices, edge_mask
@@ -456,7 +461,7 @@ class CABackboneFeatures(BackendModule):
         trace = backbone[:, :, 1] * mask.unsqueeze(-1)
         if self.training and self.coordinate_noise > 0:
             trace = trace + self.coordinate_noise * torch.randn_like(trace)
-        batch, length = trace.shape[:2]
+        _batch, length = trace.shape[:2]
         pair_mask = mask.unsqueeze(1) * mask.unsqueeze(2)
         distances = pair_mask * self._distances(trace.unsqueeze(1), trace.unsqueeze(2))
         row_max = distances.max(dim=-1, keepdim=True).values

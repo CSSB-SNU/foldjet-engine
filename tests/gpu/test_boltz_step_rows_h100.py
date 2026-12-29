@@ -66,7 +66,7 @@ def test_reference_is_the_release_glue_in_fp64() -> None:
 def test_graph_replay_is_bitwise_and_refusals() -> None:
     g = torch.Generator(device="cuda").manual_seed(2)
     mods = [(c(backend="cuda"), c) for c in (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead)]
-    for m, c in mods:
+    for m, _c in mods:
         inp = m.make_inputs(length=2048, samples=2, depth=None, dtype=torch.float32, device="cuda", generator=g)
         eager = m(**inp).clone()
         m(**inp)

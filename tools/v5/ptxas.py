@@ -1,9 +1,15 @@
 """ptxas registers / spills of the pwa forward kernels (compile only): python ptxas.py FILE.cu ..."""
-import os, subprocess, sys, sysconfig
+import os
+import subprocess
+import sys
+import sysconfig
 from pathlib import Path
+
 import torch.utils.cpp_extension as ce
+
 import foldjet_engine.kernels.integrations as I
 from foldjet_engine.kernels._nvcc import nvcc_path
+
 csrc = Path(I.__file__).with_name("csrc")
 for f in sys.argv[1:]:
     cmd = [nvcc_path(), "-O3", "-gencode=arch=compute_90a,code=sm_90a", "--use_fast_math", "-Xptxas=-v", "-c", "-o", "/dev/null", f"-I{csrc}", "-std=c++17",

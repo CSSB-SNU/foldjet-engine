@@ -9,20 +9,18 @@ every v value: no calibration, no guard); fp32 accumulation, bf16 o exactly wher
 # history: docs/version_history/kernels.integrations.pwa_fp8_b200.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
 import math
-import os
 import weakref
 from pathlib import Path
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
-
-from . import opm_fp8 as _o
-from . import pwa_fp8 as _h
+from foldjet_engine import _switches as _sw
+from foldjet_engine.kernels.integrations import opm_fp8 as _o
+from foldjet_engine.kernels.integrations import pwa_fp8 as _h
 
 E4M3 = torch.float8_e4m3fn
 #: gates from the B200 measurement (docs/b200/fp8.md): head dim 32 from N 1280 (0.95 at 1280, 0.82 at 2048), 16 from 1792 (0.91 at 2048), 8
@@ -43,15 +41,15 @@ def _gate(n: int, c: int) -> bool:
     return n >= (1280 if c >= 32 else 1792 if c >= 16 else 1 << 30)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _ext():
-    from . import opm_fp8_b200 as ob
+    from integrations import opm_fp8_b200 as ob
 
     return ob._ext()
 
 
 def prebuild_items():
-    from . import opm_fp8_b200 as ob
+    from integrations import opm_fp8_b200 as ob
 
     yield ob._ext
     yield _ext_grouped
@@ -82,7 +80,6 @@ def serves(args, w16, v):
     h, n = w16.shape[0], w16.shape[1]
     if w16.dtype != torch.bfloat16 or v.dtype != torch.bfloat16 or h != 8 or not (w16.is_contiguous() and v.is_contiguous()):
         return None
-    sc = v.shape[2]
     if not _gate(n, args[5].shape[0] // h):
         return None
     c = _scales(args, v.device)
@@ -150,10 +147,7 @@ def serves_fused_wide(args, n: int):
     c = args[5].shape[0] // h
     if not B200_ON or args[0].dtype != torch.bfloat16 or c not in MIN_WORK_WIDE:
         return None
-    if MIN_N is not None:
-        ok = n >= MIN_N
-    else:
-        ok = n * n * args[0].shape[1] >= MIN_WORK_WIDE[c]
+    ok = n >= MIN_N if MIN_N is not None else n * n * args[0].shape[1] >= MIN_WORK_WIDE[c]
     if not ok:
         return None
     sc = _scales(args, args[0].device)
@@ -177,7 +171,7 @@ GROUPED = True
 GROUPED_MAX_WORK = 15_000_000_000
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _ext_grouped():
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 

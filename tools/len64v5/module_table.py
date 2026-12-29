@@ -5,7 +5,9 @@ usage: python module_table.py [dh ...]   env LS=64,128,... to restrict."""
 
 import os
 import sys
+
 import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 from foldjet_engine.modules.triangle import TriangleAttention
 
@@ -66,7 +68,7 @@ for dh in map(int, sys.argv[1:] or ["32", "16"]):
                     return mp(x, mask=mask)
 
             res["torch"][L] = graph_time(ref, 3)
-        del x
+        x = None  # free the activation before the next L (del would leave the name unbound for the lint pass)
     print(f"\n== module dh={dh} (d={d}); us per call, per-token ns = us/L^2*1e3... cliff = pt(L)/mean(pt(L-64), pt(L+64)) ==")
     print("   L |  n64d  n64q | n64q/n64d | cliff_n64d cliff_n64q | torch")
     for i, L in enumerate(LS):

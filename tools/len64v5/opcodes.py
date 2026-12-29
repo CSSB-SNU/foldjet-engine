@@ -1,5 +1,9 @@
 """dynamic SASS opcode histogram (instructions executed) of two ncu source-page csvs: python opcodes.py old n64d"""
-import csv, re, sys, os
+import csv
+import os
+import re
+import sys
+
 D = os.path.expanduser("~/foldjet-scratch/len64tri5")
 def hist(name):
     with open(f"{D}/src_{name}.csv", newline="") as f:

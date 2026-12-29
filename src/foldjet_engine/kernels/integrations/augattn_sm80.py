@@ -33,17 +33,16 @@ caller's ``allow_tf32``.
 # history: docs/version_history/kernels.integrations.augattn_sm80.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
 import math
-import os
 from typing import cast
 
 import torch
 import torch.nn.functional as F
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture, _sm120
 from foldjet_engine.kernels import ieee_f32 as _ieee
 from foldjet_engine.kernels._compile import device_constant, opaque

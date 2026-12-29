@@ -1,8 +1,12 @@
 """core A/B in one process: the base kernel (h16 t64 from its own unmodified source, bias padded) vs the w64 core, warm CUDA graph,
 interleaved rounds, minimum; rms / max of each vs an fp64 reference.  usage: python ab.py DH VARIANT[,VARIANT..] L...
 VARIANT = cw2 | cw3, optionally :D1;D2 (extra defines)."""
-import sys, time, torch
-from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64, h100_sm90 as hs
+import sys
+import time
+
+import torch
+
+from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 dev = "cuda"
 dh = int(sys.argv[1])
@@ -49,7 +53,7 @@ for L in map(int, sys.argv[3:]):
     acc = ""
     if L <= 384:
         r = ref(q, k, v, bias, sc)
-        acc = " | ".join(f"{n}: {err(o, r)}" for n, o in zip(["base", *variants], outs))
+        acc = " | ".join(f"{n}: {err(o, r)}" for n, o in zip(["base", *variants], outs, strict=False))
     graphs = []
     for f in fns:
         for _ in range(3):
@@ -60,13 +64,13 @@ for L in map(int, sys.argv[3:]):
             f()
         graphs.append(g)
     best = [1e9] * len(graphs)
-    for rd in range(9):
+    for _rd in range(9):
         for i, g in enumerate(graphs):
             t = time.perf_counter()
             for _ in range(30):
                 g.replay()
             torch.cuda.synchronize()
             best[i] = min(best[i], (time.perf_counter() - t) / 30 * 1e6)
-    print(f"dh={dh} L={L} base {best[0]:.1f}us " + " ".join(f"{n} {b:.1f}us" for n, b in zip(variants, best[1:])), flush=True)
+    print(f"dh={dh} L={L} base {best[0]:.1f}us " + " ".join(f"{n} {b:.1f}us" for n, b in zip(variants, best[1:], strict=False)), flush=True)
     if acc:
         print("   " + acc, flush=True)

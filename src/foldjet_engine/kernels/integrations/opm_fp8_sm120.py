@@ -18,15 +18,14 @@ Same interface as ``opm_fp8`` (the H100 module of the slot): ``POLICY``, ``GUARD
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import math
-import os
 import weakref
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.fp8 import env as _fp8_env
 
 E4M3_MAX = 448.0

@@ -30,5 +30,5 @@ def test_wide_ops_sm86_differs_only_in_k1w8_guards():
     # two replaced guards + the two header comment lines
     assert len(removed) == 2 and all(x.startswith("-#ifdef MWE_SM120") for x in removed)
     guards = [x for x in added if "#if defined(MWE_SM120) && !defined(MWE_SM86)" in x]
-    comments = [x for x in added if x.startswith("+// wide_ops_sm86.cu") or x.startswith("+// byte-identical")]
+    comments = [x for x in added if x.startswith(("+// wide_ops_sm86.cu", "+// byte-identical"))]
     assert len(guards) == 2 and len(comments) == 2 and len(added) == 4

@@ -9,22 +9,22 @@ import sys
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ligand_reference import load_original, make_features  # noqa: E402
+from ligand_reference import load_original, make_features
 
-from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
-from foldjet_engine.modules.mpnn import share_ligand_context  # noqa: E402
-from foldjet_engine.modules.mpnn.ligand_dauparas import ligand_config_from_checkpoint, load_ligand_state_dict  # noqa: E402
+from foldjet_engine.modules.mpnn import share_ligand_context
+from foldjet_engine.modules.mpnn.ligand import LigandMPNN
+from foldjet_engine.modules.mpnn.ligand_dauparas import ligand_config_from_checkpoint, load_ligand_state_dict
 
 
 def ours_inputs(fd, order, dtype):
     dev = fd["X"].device
     L = fd["X"].shape[1]
-    return dict(
-        backbone=fd["X"].to(dtype), sequence=fd["S"].long(), residue_mask=fd["mask"].bool(), residue_index=fd["R_idx"].long(),
-        chain_index=fd["chain_labels"].long(), decoding_order=order.long(),
-        patch_index=torch.arange(L, device=dev)[None].contiguous(),
-        ligand_coordinates=fd["Y"].to(dtype), ligand_types=fd["Y_t"].long(), ligand_mask=fd["Y_m"].to(dtype),
-    )
+    return {
+        "backbone": fd["X"].to(dtype), "sequence": fd["S"].long(), "residue_mask": fd["mask"].bool(), "residue_index": fd["R_idx"].long(),
+        "chain_index": fd["chain_labels"].long(), "decoding_order": order.long(),
+        "patch_index": torch.arange(L, device=dev)[None].contiguous(),
+        "ligand_coordinates": fd["Y"].to(dtype), "ligand_types": fd["Y_t"].long(), "ligand_mask": fd["Y_m"].to(dtype),
+    }
 
 
 def run(pdb, ckpt, backends=("pytorch", "triton"), seed=0, dev="cuda"):

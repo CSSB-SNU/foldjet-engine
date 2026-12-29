@@ -18,10 +18,8 @@ but the query's, so those slots hold constants (the LN weights 1, the scale bias
 # history: docs/version_history/kernels.integrations.local_dit_esm_b200.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
-import os
 from types import SimpleNamespace
 from typing import cast
 
@@ -30,6 +28,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import device_constant, opaque
 from foldjet_engine.kernels._device import num_sms

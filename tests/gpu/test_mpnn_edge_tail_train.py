@@ -36,20 +36,20 @@ def _inputs(nodes, neighbors, seed, dtype):
     def rand(*shape, scale=1.0):
         return torch.randn(*shape, device="cuda", generator=g) * scale
 
-    return dict(
-        edge=rand(rows, WIDTH).to(torch.bfloat16),
-        query=rand(nodes, WIDTH).to(torch.bfloat16),
-        table=rand(nodes, WIDTH).to(torch.bfloat16),
-        index=torch.randint(0, nodes, (rows,), device="cuda", generator=g),
-        packed=rand(WIDTH, 3 * WIDTH, scale=0.06).to(dtype),  # the edge block is a slice of row stride 384
-        w2=rand(WIDTH, WIDTH, scale=0.06).to(dtype),
-        b2=rand(WIDTH, scale=0.1).to(dtype),
-        w3=rand(WIDTH, WIDTH, scale=0.06).to(dtype),
-        b3=rand(WIDTH, scale=0.1).to(dtype),
-        gamma=(1.0 + rand(WIDTH, scale=0.1)).to(dtype),
-        beta=rand(WIDTH, scale=0.1).to(dtype),
-        cotangent=rand(rows, WIDTH, scale=1e-2).to(torch.bfloat16),
-    )
+    return {
+        "edge": rand(rows, WIDTH).to(torch.bfloat16),
+        "query": rand(nodes, WIDTH).to(torch.bfloat16),
+        "table": rand(nodes, WIDTH).to(torch.bfloat16),
+        "index": torch.randint(0, nodes, (rows,), device="cuda", generator=g),
+        "packed": rand(WIDTH, 3 * WIDTH, scale=0.06).to(dtype),  # the edge block is a slice of row stride 384
+        "w2": rand(WIDTH, WIDTH, scale=0.06).to(dtype),
+        "b2": rand(WIDTH, scale=0.1).to(dtype),
+        "w3": rand(WIDTH, WIDTH, scale=0.06).to(dtype),
+        "b3": rand(WIDTH, scale=0.1).to(dtype),
+        "gamma": (1.0 + rand(WIDTH, scale=0.1)).to(dtype),
+        "beta": rand(WIDTH, scale=0.1).to(dtype),
+        "cotangent": rand(rows, WIDTH, scale=1e-2).to(torch.bfloat16),
+    }
 
 
 LEAVES = ("edge", "query", "table", "packed", "w2", "b2", "w3", "b3", "gamma", "beta")

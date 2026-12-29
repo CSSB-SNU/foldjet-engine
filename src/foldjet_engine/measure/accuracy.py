@@ -32,7 +32,6 @@ The measurer only measures: one record per (case, backend) to stdout and to the 
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import argparse
 import contextlib
@@ -50,6 +49,7 @@ from collections import Counter, defaultdict
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.measure import config as cfgmod
 from foldjet_engine.modules.primitives import BackendUnsupported
 

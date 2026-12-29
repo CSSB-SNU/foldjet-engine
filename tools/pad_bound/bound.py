@@ -8,9 +8,15 @@ KIND  tdit      TokenDiTProtenix (PXDesign / AlphaProtein-novo diffusion block),
 Each length is the REAL token count the module is called with (all-true masks).  Kernel routes pad to their own granule inside, so
 t(L) at a non-multiple IS the padded cost; t at a served multiple is the floor a finer granule could reach.
 """
-import json, os, sys, time, torch
-from foldjet_engine.measure import config as C, speed as S
+import json
+import sys
+
+import torch
+
+from foldjet_engine.measure import config as C
+from foldjet_engine.measure import speed as S
 from foldjet_engine.measure.config import randomize
+
 
 def flag(k, v):
     return sys.argv[sys.argv.index(k) + 1] if k in sys.argv else v

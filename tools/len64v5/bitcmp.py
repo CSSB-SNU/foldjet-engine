@@ -1,5 +1,9 @@
 """n64d (current source) vs an older source (env ALT_SRC) on the same inputs: bitwise equality of the output (and the gated output).  usage: python bitcmp.py DH L..."""
-import os, sys, torch
+import os
+import sys
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 dh = int(sys.argv[1])
@@ -15,5 +19,5 @@ for L in map(int, sys.argv[2:]):
         for kw in ({}, {"gate": g}):
             a = new.triattn_fwd_n64(q, k, v, bias, dh**-0.5, True, **kw)
             b = old.triattn_fwd_n64(q, k, v, bias, dh**-0.5, True, **kw)
-            ok += [torch.equal(x, y) for x, y in zip(a[:1] + a[3:], b[:1] + b[3:])] + [torch.equal(a[1], b[1])]
+            ok += [torch.equal(x, y) for x, y in zip(a[:1] + a[3:], b[:1] + b[3:], strict=False)] + [torch.equal(a[1], b[1])]
         print(f"bitcmp dh={dh} L={L} N={N} B={B}: {'IDENTICAL' if all(ok) else 'DIFFER ' + str(ok)}")

@@ -13,16 +13,14 @@ k"; the tests open them). FP8 off stays bit-identical: no q / k pass, no e4m3 ca
 - CUDA-graph replay == eager (calibrated site); an uncalibrated capture declines the q / k part; graph == eager.
 - Gates / status: a closed gate means not served (``status()["triattn"]["qk"]`` False, counters 0); route stats keys.
 """
-from foldjet_engine import _switches as _sw
-
 import copy
 
 import pytest
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine import fp8
 from foldjet_engine.kernels.triangle_attention.cuda import b200_fp8
-from foldjet_engine.kernels.triangle_attention.cuda import b200_triattn as bt
 from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
 from foldjet_engine.measure.config import randomize
 from foldjet_engine.modules.triangle import TriangleAttention, TriangleAttentionAF3
@@ -157,7 +155,7 @@ def test_core_stress_logits_and_masks() -> None:
         q, k, v, bias = _make(8, 256, 4, sq=sq, sb=sb, ntail=ntail)
         scale = 32**-0.5
         o64 = _ref64(q, k, v, bias, scale)
-        o_qk, stat, _ = _core(q, k, v, bias, scale, True)
+        o_qk, _stat, _ = _core(q, k, v, bias, scale, True)
         assert torch.isfinite(o_qk).all(), (sq, sb, ntail)
         err = float((o_qk.double() - o64).abs().max())
         if sq == 6.0:
@@ -320,7 +318,7 @@ def test_saturation_guard_qk() -> None:
         for _ in range(6):
             if not fp8.check():
                 break
-            y = m(x)
+            m(x)
         else:
             raise AssertionError("still saturating after 6 rescales")
         assert torch.isfinite(m(x)).all()
@@ -352,7 +350,6 @@ def test_status_qk_follows_whitelist_and_gate(model, qk) -> None:
 def test_shipped_gates_are_the_measured_ones() -> None:
     """The gates as shipped (docs/b200/fp8.md "TriAttn e4m3 q / k"): read
     from the module, not from an environment variable of this process."""
-    import os
 
     if "FOLDJET_ENGINE_TRIATTN_B200_FP8_QK_MINS" not in _sw.ENV:
         assert set(_SHIPPED) == {"fused", "unfused", "d64"}

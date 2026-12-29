@@ -21,7 +21,7 @@ _OLD, _NEW = "miniworld_engine", "foldjet_engine"
 class _Alias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """``miniworld_engine.x.y`` -> the module ``foldjet_engine.x.y`` (imported once, shared under both names)."""
 
-    def find_spec(self, name, path=None, target=None):  # noqa: ARG002
+    def find_spec(self, name, path=None, target=None):
         if name.startswith(_OLD + "."):
             return importlib.util.spec_from_loader(name, self)
         return None

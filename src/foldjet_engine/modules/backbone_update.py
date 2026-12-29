@@ -84,7 +84,7 @@ class BackboneFrameUpdate(BackendModule):
         return f"d_single={self.d_single}, {super().extra_repr()}"
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
-        mk = lambda *shape, scale=1.0: random_input(shape, dtype=torch.float32, device=device, generator=generator) * scale  # noqa: E731
+        mk = lambda *shape, scale=1.0: random_input(shape, dtype=torch.float32, device=device, generator=generator) * scale
         d = self.d_single
         q, _ = torch.linalg.qr(mk(samples, length, 3, 3))  # orthonormal frames
         return {"s": mk(samples, length, d), "w": mk(6, d, scale=d**-0.5), "bias": mk(6, scale=0.1), "rots": q.contiguous(), "trans": mk(samples, length, 3, scale=10.0)}

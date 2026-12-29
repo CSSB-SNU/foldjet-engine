@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from . import opm_fp8 as _h
+from foldjet_engine.kernels.integrations import opm_fp8 as _h
 
 _dir = Path(__file__).parent
 E4M3 = torch.float8_e4m3fn
@@ -40,7 +40,7 @@ _CACHES: dict = {}
 STATS = {"calls": 0, "declined": 0}
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _ext():
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
@@ -56,7 +56,9 @@ def _ext():
 
 def prebuild_items():
     yield _ext
-    from . import pwa_fp8_b200 as _pb  # the grouped PWA contraction extension (docs/b200/fp8.md): its plan entry rides on this family
+    from integrations import (
+        pwa_fp8_b200 as _pb,  # the grouped PWA contraction extension (docs/b200/fp8.md): its plan entry rides on this family
+    )
 
     yield _pb._ext_grouped
 

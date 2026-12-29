@@ -27,8 +27,7 @@ from typing import Any
 
 import torch
 
-from foldjet_engine.kernels import _capture
-from foldjet_engine.kernels import _cast_cuda
+from foldjet_engine.kernels import _capture, _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations.opm_sm100 import _bf16_params, _side_stream
 
@@ -187,10 +186,10 @@ def _join(main: torch.cuda.Stream, aux: torch.cuda.Stream, w16: torch.Tensor) ->
 def _contract(w16: torch.Tensor, v: torch.Tensor, args: list[torch.Tensor], train: bool) -> torch.Tensor:
     """o = w . v (cuBLAS bmm); the opt-in e4m3 contraction (``pwa_fp8_b200``, FOLDJET_ENGINE_PWA_FP8=1, docs/b200/fp8.md) in inference where it serves."""
     if not train:
-        from . import pwa_fp8 as _h
+        from integrations import pwa_fp8 as _h
 
         if _h.ENABLED:
-            from . import pwa_fp8_b200 as _f8
+            from integrations import pwa_fp8_b200 as _f8
 
             c = _f8.serves(args, w16, v)
             if c is not None:
@@ -212,10 +211,10 @@ def _forward(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: float
     main = torch.cuda.current_stream(m.device)
     f8c = None
     if not train and _uses_mw(args, False):  # opt-in e4m3 v straight out of ln_vg (pwa_fp8_b200, docs/b200/fp8.md)
-        from . import pwa_fp8 as _h
+        from integrations import pwa_fp8 as _h
 
         if _h.ENABLED:
-            from . import pwa_fp8_b200 as _f8
+            from integrations import pwa_fp8_b200 as _f8
 
             f8c = _f8.serves_fused(args, n)
     if not train and _DUAL[0] and (f8c is None or _DUAL_F8[0]) and _uses_mw(args, False) and pair.shape[-1] == 128:
@@ -270,10 +269,10 @@ def _forward(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: float
         (wv16, wg16, wo16), _ = _bf16_params([wv, wg, wo])  # the three bf16 copies in one launch (opm_cast_bf16)
         f8w = None
         if not train:  # opt-in e4m3 v straight out of ln_vg_w (pwa_fp8_b200.serves_fused_wide, docs/b200/fp8.md)
-            from . import pwa_fp8 as _h
+            from integrations import pwa_fp8 as _h
 
             if _h.ENABLED:
-                from . import pwa_fp8_b200 as _f8
+                from integrations import pwa_fp8_b200 as _f8
 
                 f8w = _f8.serves_fused_wide(args, n)
         if f8w is not None:

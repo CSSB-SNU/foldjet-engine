@@ -20,7 +20,7 @@ from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags,
 N_HEAD, D_HEAD, MAX_ROWS = 8, 32, 4
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def ext():
     """The extension (built on first use)."""
     ensure_cuda_home()

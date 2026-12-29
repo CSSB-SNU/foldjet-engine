@@ -23,7 +23,7 @@ VARS = (
     or "default=;control=;tr_fwd=expand,squeeze;tr_bwd=dexpand,dsqueeze;transition=transition;attention=attention;all=all"
 )
 VARS = [v.split("=") for v in VARS.split(";")]
-out = open("../res/" + os.environ.get("OUT", "speed.jsonl"), "a")  # noqa: SIM115
+out = open("../res/" + os.environ.get("OUT", "speed.jsonl"), "a")
 
 
 def step(m, inp, cl, dout):
@@ -83,7 +83,7 @@ for case in sys.argv[1:]:
     for name, places in VARS:
         try:
             graphs[name] = make(A, L, places, e5=name.endswith("_e5"))
-        except Exception as ex:  # noqa: PERF203
+        except Exception as ex:
             print("capture fail", name, repr(ex)[:300])
             raise
     F8.PLACES = frozenset()

@@ -1,6 +1,11 @@
 """core A/B in one process: base (h16 t64 core from its own unmodified source, padded bias) vs o64 core; warm CUDA graph, interleaved rounds, min.
 accuracy vs fp64 (several seeds, B, N, mask).  usage: python ab.py DH L [L...]  (env AB_ACC=1 accuracy only, AB_SPEED=0 no timing)"""
-import os, sys, time, torch
+import os
+import sys
+import time
+
+import torch
+
 from foldjet_engine.kernels.triangle_attention.cuda import h100_t64 as t64
 
 dev = "cuda"
@@ -33,7 +38,7 @@ def acc(L, B, N, H, seed, masked):
         mask[:, 0] = True
         mask[0, L // 2 :] = False  # whole dead trailing tiles in batch 0
         bias = bias.masked_fill(~mask[:, None, None, :], float("-inf"))
-        kw = dict(key_mask=mask.contiguous())
+        kw = {"key_mask": mask.contiguous()}
     bp = t64.pad_bias(bias)
     sc = dh**-0.5
     r = ref(q, k, v, bias, sc)
@@ -41,7 +46,6 @@ def acc(L, B, N, H, seed, masked):
     on = new.triattn_fwd_o64(q, k, v, bp, sc, False, **kw)[0]
     torch.cuda.synchronize()
     eb, en = err(ob, r), err(on, r)
-    loc = lambda o: (lambda d: tuple(int(x) for x in torch.unravel_index(d.abs().argmax(), d.shape)))(o.double() - r)
     print(f"  acc L={L} B={B} N={N} seed={seed} mask={int(masked)} base rms {eb[0]:.2e} max {eb[1]:.2e} | o64 rms {en[0]:.2e} max {en[1]:.2e}"
           f" | new-vs-base maxdiff {(on.double()-ob.double()).abs().max().item():.2e}", flush=True)
 
@@ -71,7 +75,7 @@ for L in map(int, sys.argv[2:]):
             f()
         graphs.append(g)
     best = [1e9] * 2
-    for rd in range(9):
+    for _rd in range(9):
         for i, g in enumerate(graphs):
             t = time.perf_counter()
             for _ in range(30):

@@ -1,10 +1,9 @@
 """``kernels/design_glue``: ESM-C's one-launch rotary against the torch statements it replaces (forward and backward bit-equal)."""
-from foldjet_engine import _switches as _sw
-
-import os
 
 import pytest
 import torch
+
+from foldjet_engine import _switches as _sw
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA card")
 

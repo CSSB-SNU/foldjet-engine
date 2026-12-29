@@ -69,6 +69,7 @@ from foldjet_engine.modules.attention import (
     FlatQKNormAugmentedAttention,
     UngatedAugmentedAttention,
 )
+from foldjet_engine.modules.backbone_update import BackboneFrameUpdate, backbone_update
 from foldjet_engine.modules.dit_stack import AtomDiTStack, TokenDiTStack, from_shared_pair
 from foldjet_engine.modules.embedder import InputFeatureEmbedder
 from foldjet_engine.modules.esm3 import AddLayerNorm, GeometricAttentionCore, QKNormRotary, RotaryQK, SwiGLUGate
@@ -86,13 +87,12 @@ from foldjet_engine.modules.msa import (
 )
 from foldjet_engine.modules.norm import AdaptiveLayerNorm, AdaptiveRMSNorm, IdentityAdaptiveLayerNorm, LayerNorm, RMSNorm
 from foldjet_engine.modules.pair_embed import PairEmbedAdaLN, PairEmbedCA, PairEmbedGeom
-from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
+from foldjet_engine.modules.pair_geometry import PairGeometry, pair_geometry
 from foldjet_engine.modules.pair_input import TemplatePairInput, template_pair_input
 from foldjet_engine.modules.pair_prologue import PairPrologueCast, pair_prologue_cast
-from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, reduced_pair_attention
-from foldjet_engine.modules.backbone_update import BackboneFrameUpdate, backbone_update
-from foldjet_engine.modules.pair_geometry import PairGeometry, pair_geometry
+from foldjet_engine.modules.pairformer import Pairformer, PairformerBlock, PairformerConfig
 from foldjet_engine.modules.primitives import BackendModule, BackendUnsupported, Dropout, Linear, MasterWeights, MPLinear
+from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, reduced_pair_attention
 from foldjet_engine.modules.residual import ParallelResidual, parallel_residual
 from foldjet_engine.modules.rfd4 import RFD4AttentionBlock, RFD4PairUpdate, RFD4Trunk, RFD4TrunkConfig, load_rfd4_trunk_state_dict
 from foldjet_engine.modules.sampler_ops import AlignEuler, AugmentNoise, PoolAtoms
@@ -141,6 +141,7 @@ __all__ = [
     "AttentionPairBias",
     "AugmentNoise",
     "AugmentedAttentionPairBias",
+    "BackboneFrameUpdate",
     "BackendModule",
     "BackendUnsupported",
     "BiasOnlyAttention",
@@ -167,6 +168,8 @@ __all__ = [
     "PairEmbedAdaLN",
     "PairEmbedCA",
     "PairEmbedGeom",
+    "PairGeometry",
+    "PairPrologueCast",
     "Pairformer",
     "PairformerBlock",
     "PairformerConfig",
@@ -176,12 +179,9 @@ __all__ = [
     "RFD4AttentionBlock",
     "RFD4PairUpdate",
     "RFD4Trunk",
-    "PairPrologueCast",
-    "ReducedPairAttention",
-    "BackboneFrameUpdate",
-    "PairGeometry",
     "RFD4TrunkConfig",
     "RMSNorm",
+    "ReducedPairAttention",
     "RotaryQK",
     "SWA3DRoPEAttention",
     "SWAAtomTransformer",
@@ -212,17 +212,17 @@ __all__ = [
     "UngatedAugmentedAttention",
     "UpGatedConditionedTransition",
     "apply_init",
+    "backbone_update",
     "describe_init",
     "from_shared_pair",
     "load_af2_msa_attention_state_dict",
     "load_af2_multimer_state_dict",
     "load_rfd4_trunk_state_dict",
     "msa_attention_transition",
-    "parallel_residual",
-    "pair_prologue_cast",
-    "reduced_pair_attention",
-    "backbone_update",
     "pair_geometry",
-    "template_pair_input",
+    "pair_prologue_cast",
+    "parallel_residual",
+    "reduced_pair_attention",
     "stream_add_cast",
+    "template_pair_input",
 ]

@@ -84,7 +84,7 @@ def main() -> int:
         label = f"{case.module} r{case.row} {case.mode} {case.dtype} L{case.length} d{case.depth} s{case.samples}"
         base_t = statistics.median(times[0]) if times else 0
         print(f"{label}")
-        for n, t in zip(names, times):
+        for n, t in zip(names, times, strict=False):
             m = statistics.median(t)
             print(f"   {n:60s} {m * 1e3:9.2f} us  min {min(t) * 1e3:9.2f}  ratio_vs_first {m / base_t:.4f}")
         del graphs, base

@@ -120,7 +120,7 @@ def _indices(creator: torch.nn.Module, batch: dict, mask: torch.Tensor) -> list[
     if name == "AtomChargeSeqFeat":
         if "charge" not in batch or "token_type" not in batch:
             return [none]
-        idx = (batch["charge"][:, :, 1].long() + creator._CHARGE_OFFSET).clamp(0, creator._NUM_CLASSES - 1)  # noqa: SLF001
+        idx = (batch["charge"][:, :, 1].long() + creator._CHARGE_OFFSET).clamp(0, creator._NUM_CLASSES - 1)
         return [torch.where(batch["token_type"] == ff.TokenType.ATOMIZED, idx, none)]
     if name == "AtomicElementSeqFeat":
         if "element" not in batch or "token_type" not in batch:
@@ -192,7 +192,7 @@ def _connect_coord_group(creator: torch.nn.Module) -> None:
 
     def forward(batch: dict) -> torch.Tensor:
         counts = _COUNTS[0]
-        ranks = batch[_GROUP_RANKS] if _GROUP_RANKS in batch else None
+        ranks = batch.get(_GROUP_RANKS)
         if counts is None or _GROUP_COUNT not in counts or ranks is None or not ranks.is_cuda:
             return upstream(batch)
         k = counts[_GROUP_COUNT]
@@ -204,7 +204,7 @@ def _connect_coord_group(creator: torch.nn.Module) -> None:
         return torch.where(known, perm[ranks.clamp_min(0).long()].float(), unknown)
 
     creator.forward = forward
-    creator._foldjet_upstream_forward = upstream  # noqa: SLF001
+    creator._foldjet_upstream_forward = upstream
 
 
 @torch.no_grad()
@@ -234,7 +234,7 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
     """Run a seq ``FeatureFactory`` on the engine kernels when the batch carries its host tensors (:func:`host_inputs`)."""
     entries = plan(factory)
     if isinstance(entries, str):
-        factory._foldjet_fallback = entries  # noqa: SLF001
+        factory._foldjet_fallback = entries
         return False
     if getattr(factory, "_foldjet_upstream_forward", None) is not None:
         return True
@@ -247,7 +247,7 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
     needs_idx = any(kind == "emb" for kind, *_ in entries)
 
     def fallback(batch: dict, reason: str) -> torch.Tensor:
-        factory._foldjet_fallback = reason  # noqa: SLF001
+        factory._foldjet_fallback = reason
         return upstream(batch)
 
     def forward(batch: dict) -> torch.Tensor:
@@ -264,7 +264,7 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
         srcs, kinds, cols, widths, aux, divs, fs, gs = [], [], [], [], [], [], [], []
         emb, tables, e = [], [], 0
 
-        def seg(src, kind, col, width, a=0, div=1, f=0.0, g=0.0):  # noqa: ANN001, ANN202
+        def seg(src, kind, col, width, a=0, div=1, f=0.0, g=0.0):
             srcs.append(src); kinds.append(kind); cols.append(col); widths.append(width); aux.append(a); divs.append(div)
             fs.append(f); gs.append(g)
 
@@ -297,16 +297,16 @@ def connect(factory: torch.nn.Module, name: str) -> bool:
         segs = ops.Segments(srcs, kinds, cols, widths, aux, divs, fs, gs)
         base = batch[row_key].reshape(rows, kp) if needs_row else None
         idx = batch[idx_key].reshape(rows, -1) if needs_idx else None
-        factory._foldjet_fallback = None  # noqa: SLF001
+        factory._foldjet_fallback = None
         y = ops.feature_rows(factory.linear_out.weight, base, mask.reshape(rows), idx, segs, tuple(emb), tables)
         return y.view(b, n, -1)
 
     factory.forward = forward
-    factory._foldjet_upstream_forward = upstream  # noqa: SLF001
+    factory._foldjet_upstream_forward = upstream
     factory.__dict__["_foldjet_seqfeat"] = (name, entries, kp)
     for kind, _c, _w, creator in entries:
         if kind == "host":
-            creator._foldjet_on_host = True  # noqa: SLF001 - FoldJet's graph runner then leaves it to the host
+            creator._foldjet_on_host = True
         elif kind == "dense" and type(creator).__name__ == "ChiralitySeqFeat":
             _connect_chirality(creator)
         elif kind == "dense" and type(creator).__name__ == "CoordGroupSeqFeat":
@@ -323,7 +323,7 @@ def _connect_chirality(creator: torch.nn.Module) -> None:
     rotate, translate = bool(getattr(creator, "noise_align", False)), bool(getattr(creator, "translate", False))
 
     def forward(batch: dict) -> torch.Tensor:
-        def get(d, key):  # noqa: ANN001, ANN202 - the batch may be a dict-like dataclass without .get
+        def get(d, key):
             return d[key] if d is not None and key in d else None
 
         chir, frames, owners = get(batch, "chirality"), get(batch, "chiral_frame_atoms"), get(batch, "chiral_slot_owner")
@@ -336,8 +336,8 @@ def _connect_chirality(creator: torch.nn.Module) -> None:
                                       owners.contiguous(), rotate, translate)
 
     creator.forward = forward
-    creator._foldjet_upstream_forward = upstream  # noqa: SLF001
-    creator._foldjet_graph_safe = True  # noqa: SLF001 - FoldJet's graph runner may then leave it inside the graph
+    creator._foldjet_upstream_forward = upstream
+    creator._foldjet_graph_safe = True
 
 
 def connect_transition(module: torch.nn.Module) -> bool:
@@ -359,7 +359,7 @@ def connect_transition(module: torch.nn.Module) -> bool:
         return y.view(*shape[:-1], -1)
 
     module.forward = forward
-    module._foldjet_upstream_forward = upstream  # noqa: SLF001
+    module._foldjet_upstream_forward = upstream
     return True
 
 

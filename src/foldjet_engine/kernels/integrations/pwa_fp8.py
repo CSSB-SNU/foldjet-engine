@@ -29,16 +29,14 @@ Both are device scalars handed to cuBLASLt as the A / B scale pointers: the bf16
 ``rescale_all`` updates them in place (captured graphs follow). Guard: ``ln_vt8`` records max |v / scale| (``overflow_peak``); the cast
 saturates above 448 -- ``take_overflow()`` / ``rescale_all()`` / redo, as the TriAttn / TriMul FP8 routes.
 """
-from foldjet_engine import _switches as _sw
-
 import ctypes
-import os
 import weakref
 from pathlib import Path
 
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.fp8 import env as _fp8_env
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _F
 

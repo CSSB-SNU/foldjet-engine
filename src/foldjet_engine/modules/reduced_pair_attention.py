@@ -87,7 +87,7 @@ class ReducedPairAttention(BackendModule):
 
     def make_inputs(self, *, length, samples, depth, dtype, device, generator, stream=None) -> dict:
         h, c, cz = self.n_head, self.c_hidden, self.c_pair
-        mk = lambda *shape, scale=1.0: random_input(shape, dtype=torch.float32, device=device, generator=generator) * scale  # noqa: E731
+        mk = lambda *shape, scale=1.0: random_input(shape, dtype=torch.float32, device=device, generator=generator) * scale
         mask = torch.ones(samples, length, device=device)
         mask[:, -max(1, length // 8) :] = 0.0  # a masked tail, as the batch's padding
         return {"q": mk(samples, length, h, c), "kv": mk(samples, length, 2 * h * c), "z": mk(samples, length, length, cz), "w": mk(h, cz, scale=cz**-0.5), "bias": mk(h, scale=0.1), "mask": mask}

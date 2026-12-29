@@ -1,9 +1,14 @@
 """Token DiT (TokenDiTProtenix, cuda, bf16, eval): real tokens L inside a 64-bucket, tight extent vs padded to the bucket (same process, CUDA graph,
 rounds interleaved; min of per-round medians + spread) and accuracy of both against the fp64 pytorch reference on the real rows.
 usage: python tight_ab.py KIND L1,L2 [--A 5] [--rounds 7] [--quantum 16]   KIND: tdit | tdit_bias"""
-import json, sys, torch
-from foldjet_engine.measure import config as C, speed as S
-from foldjet_engine.measure.config import randomize
+import json
+import sys
+
+import torch
+
+from foldjet_engine.measure import config as C
+from foldjet_engine.measure import speed as S
+
 
 def flag(k, v):
     return sys.argv[sys.argv.index(k) + 1] if k in sys.argv else v
@@ -51,23 +56,22 @@ def main():
         inp_t = with_mask(inp, L, Lt)
         inp_b = pad_inputs(inp, Lt, Lb) if Lb != Lt else dict(inp_t)
         inp_b = with_mask(inp_b, L, Lb)
-        dev = torch.device("cuda")
         steps = {}
         _c, _m, inp_f = build(kind, Lb, A, dtype)   # a bucket-sized all-true call: the module-level bound
         for name, i, Lx in (("tight", inp_t, Lt), ("pad64", inp_b, Lb), ("full", inp_f, Lb)):
             c2 = C.Case(**{**case.__dict__, "length": Lx})
             steps[name] = (S.make_step(m, i, backend="cuda", train=False, autocast=C.autocast(c2), seed=0, compile_mode=None), i, Lx)
         outs = {}
-        for name, (st, i, Lx) in steps.items():
+        for name, (st, _i, _Lx) in steps.items():
             o = st()
-            outs[name] = o if isinstance(o, torch.Tensor) else (list(o.values())[0] if isinstance(o, dict) else o[0])
+            outs[name] = o if isinstance(o, torch.Tensor) else (next(iter(o.values())) if isinstance(o, dict) else o[0])
         # fp64 reference on the real rows of the tight inputs
         import copy
         mr = copy.deepcopy(m).double(); mr.set_backend("pytorch")
         with torch.no_grad():
             ri = {k: (v.double() if isinstance(v, torch.Tensor) and v.is_floating_point() else v) for k, v in inp_t.items()}
             ref = mr(**ri)
-            ref = ref if isinstance(ref, torch.Tensor) else (list(ref.values())[0] if isinstance(ref, dict) else ref[0])
+            ref = ref if isinstance(ref, torch.Tensor) else (next(iter(ref.values())) if isinstance(ref, dict) else ref[0])
         acc = {}
         for name, o in outs.items():
             if name == "full": continue
@@ -75,7 +79,7 @@ def main():
             acc[name] = {"rms": ((a - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt()).item(), "max": (a - r).abs().max().item()}
         ts = {k: [] for k in steps}
         for r in range(rounds + 2):
-            for k, (st, i, Lx) in steps.items():
+            for k, (st, _i, _Lx) in steps.items():
                 t = S.measure(st, timer, timing="graph", warmup=3, iterations=20)["median_ms"] * 1e3
                 if r >= 2: ts[k].append(t)
         rec = {"kind": kind, "L": L, "A": A, "Lt": Lt, "Lb": Lb, "tight_us": min(ts["tight"]), "pad_us": min(ts["pad64"]),

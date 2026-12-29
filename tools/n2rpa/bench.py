@@ -1,9 +1,14 @@
 """n2rpa: ReducedPairAttention CUDA-graph same-process alternating A/B of (rows, dbg) arms, plus accuracy vs fp64 on valid rows.
 usage: bench.py time L,L,.. S REPS arm,arm,..   (arm = rows[:dbg], e.g. 0 / 1 / 1:1 ; 'pt' = fp32 pytorch)
        bench.py acc  L,L,.. S rows,rows,.. """
-import sys, math, statistics, torch
-from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, _reference
+import math
+import statistics
+import sys
+
+import torch
+
 from foldjet_engine.kernels.reduced_pair_attention import cuda as K
+from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, _reference
 
 dev = "cuda"
 mod = ReducedPairAttention()

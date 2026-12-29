@@ -19,7 +19,7 @@ def upstream(z, w, W):
 
 def case(seed, n, batch, heads=H):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    rnd = lambda *s: torch.randn(*s, device="cuda", generator=g)  # noqa: E731
+    rnd = lambda *s: torch.randn(*s, device="cuda", generator=g)
     z = rnd(batch, n, n, C).bfloat16()
     return z, 1 + 0.1 * rnd(C), rnd(heads, C) / C**0.5, rnd(batch, heads, n, n)
 
@@ -43,7 +43,7 @@ def test_training_against_fp64(n, batch, heads):
             if name == "got":
                 assert y.dtype == torch.float32
             y.backward(dl.to(y.dtype))
-            res[name] = dict(y=y.detach(), dz=x.grad, dw=ps[0].grad, dW=ps[1].grad)
+            res[name] = {"y": y.detach(), "dz": x.grad, "dw": ps[0].grad, "dW": ps[1].grad}
         for k in res["gold"]:
             gold = res["gold"][k].double()
             ratios.setdefault(k, []).append(rms(res["got"][k], gold) / rms(res["ref"][k], gold))

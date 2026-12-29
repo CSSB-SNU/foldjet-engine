@@ -1,8 +1,12 @@
 """k3rpa: ReducedPairAttention accuracy (cuda / pytorch vs fp64) and same-process alternating A/B of the CTA row count. Run via sbatch only."""
-import os, sys, statistics, torch
-from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, _reference
-from foldjet_engine.kernels.reduced_pair_attention import cuda as K
 import math
+import os
+import statistics
+
+import torch
+
+from foldjet_engine.kernels.reduced_pair_attention import cuda as K
+from foldjet_engine.modules.reduced_pair_attention import ReducedPairAttention, _reference
 
 dev = "cuda"
 MODE = os.environ.get("MODE", "acc")
@@ -80,7 +84,7 @@ else:
                 for _ in range(2): graphs[k].replay()
                 torch.cuda.synchronize()
                 e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                e0.record(); 
+                e0.record()
                 for _ in range(5): graphs[k].replay()
                 e1.record(); torch.cuda.synchronize()
                 times[k].append(e0.elapsed_time(e1) / (5 * NC) * 1000)  # us per call

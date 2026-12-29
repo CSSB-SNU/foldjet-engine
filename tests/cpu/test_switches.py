@@ -49,9 +49,8 @@ def test_user_interface_names_stay_readable_from_the_environment(monkeypatch):
 def test_unknown_names_raise():
     with pytest.raises(KeyError):
         sw.set("FJE_NOT_A_SWITCH", 1)
-    with pytest.raises(KeyError):
-        with sw.override(FJE_NOT_A_SWITCH=1):
-            pass
+    with pytest.raises(KeyError), sw.override(FJE_NOT_A_SWITCH=1):
+        pass
     with pytest.raises(ValueError):
         sw.parse_pairs(["FJE_NOT_A_SWITCH=1"])
 

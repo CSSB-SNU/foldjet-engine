@@ -408,7 +408,7 @@ def test_sm120_route_table():
     assert not fp8.SM120_OPTIN  # nothing outside the preset on the 5090 any more
     # the 5090 slots are switched by the H100 preset variables, except the Transition (SM120_PRESET_EXCLUDED: explicit opt-in on the 5090)
     assert fp8.PRESETS["safe"]["FOLDJET_ENGINE_TRANSITION_FP8"] == "calib"  # (the H100 preset value; the 5090 does not read it)
-    assert fp8.SM120_PRESET_EXCLUDED == frozenset({"transition"})
+    assert frozenset({"transition"}) == fp8.SM120_PRESET_EXCLUDED
 
 
 _SM120_TR = (

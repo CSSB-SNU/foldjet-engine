@@ -12,7 +12,7 @@ SHAPES = [(1, 16, 0), (2, 30, 3), (1, 7, 0), (2, 80, 10), (16, 144, 30), (3, 48,
 
 def _inputs(b, n, tail, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc  # noqa: E731
+    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc
     mask = torch.ones(b, n, device="cuda")
     if tail:
         mask[:, n - tail :] = 0
@@ -57,7 +57,7 @@ def test_cuda_graph_capture_replays_the_eager_result():
 
 def test_refuses_what_it_does_not_cover():
     q, kv, z, w, bias, mask = _inputs(1, 16, 0)
-    with pytest.raises(Exception, match="fp32|inference"):
+    with pytest.raises(Exception, match=r"fp32|inference"):
         ReducedPairAttention(backend="cuda")(q.double(), kv, z, w, bias, mask)
 
 
@@ -78,7 +78,7 @@ def test_cta_row_counts_are_bit_identical(b, n):
     from foldjet_engine.kernels.reduced_pair_attention import cuda as K
 
     q, kv, z, w, bias, mask = _inputs(b, n, n // 8)
-    ext = K._device_ext(z.device)  # noqa: SLF001
+    ext = K._device_ext(z.device)
     outs = {r: ext.forward(q, kv, z, w, bias, mask, math.sqrt(1 / 32), math.sqrt(0.5), INF, 0, r) for r in (0, 1, 2, 4)}
     for r in (1, 2, 4):
         assert torch.equal(outs[r], outs[0]), r

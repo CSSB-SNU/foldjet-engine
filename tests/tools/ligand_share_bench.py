@@ -17,8 +17,8 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from ligand_bench import build, graph_time, synthetic  # noqa: E402
-from ligand_reference import make_features  # noqa: E402
+from ligand_bench import build, graph_time, synthetic
+from ligand_reference import make_features
 
 dev = "cuda"
 

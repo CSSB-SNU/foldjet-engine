@@ -45,7 +45,7 @@ def test_against_fp64(backend: str) -> None:
     want_y, want_g = run(lambda r: _ref64(mod, coords, r))
     assert mod.unsupported(coords, rpe0) is None
     got_y, got_g = run(lambda r: mod(coords, r))
-    rel = lambda a, b: ((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()  # noqa: E731
+    rel = lambda a, b: ((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()
     assert rel(got_y, want_y) < 5e-6
     for a, b in zip(got_g, want_g, strict=True):
         assert rel(a, b) < 5e-5

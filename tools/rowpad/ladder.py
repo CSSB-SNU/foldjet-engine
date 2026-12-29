@@ -69,7 +69,7 @@ def first(out):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     mode, outp, d, lens = args[0], args[1], int(args[2]), [int(x) for x in args[3].split(",")]
-    flag = lambda k, v: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else v  # noqa: E731
+    flag = lambda k, v: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else v
     B, rounds, outs = int(flag("--B", 1)), int(flag("--rounds", 5)), flag("--out", "both")
     dirs = [True, False] if outs == "both" else [bool(int(outs))]
     done = set()
@@ -136,7 +136,7 @@ def main():
                         res["padded" if padded else "full"] = cell
                         del gold, gold_in, ref, outs_
                     rec["acc"] = res
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 rec["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
             finally:
                 set_route(d, False)

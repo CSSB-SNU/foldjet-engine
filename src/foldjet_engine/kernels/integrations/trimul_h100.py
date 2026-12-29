@@ -4,14 +4,13 @@ twice it in one direction at D64 / D128 (``_hidden_twice``: AF3 / Protenix templ
 # history: docs/version_history/kernels.integrations.trimul_h100.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import contextlib
 import functools
-import os
 
 import torch
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels._device import num_sms
 
 #: Widths with a packaged bidirectional CUDA training path (D64, D128 and the wide port).

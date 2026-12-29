@@ -25,7 +25,6 @@ A :class:`~foldjet_engine.modules.primitives.BackendModule`; ``_forward_pytorch`
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 from typing import Any, ClassVar, Literal, cast
 
@@ -33,6 +32,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.modules.atom_dit import SWAAtomTransformer
 from foldjet_engine.modules.functional import build_attention_params
 from foldjet_engine.modules.norm import LayerNorm, RMSNorm

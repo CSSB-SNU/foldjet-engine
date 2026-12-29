@@ -38,8 +38,8 @@ def test_matches_fp64(B, P, K):
         exact = _reference(q.double(), k.double(), v.double(), nbr, valid, pair.double(), wb.double(), wv.double())
         torch_path = _autocast_path(q, k, v, nbr, valid, pair, wb, wv)
         fused = neighbor_attention(q, k, v, nbr, valid, pair, wb, wv)
-    for name, e, t, f in zip(("o", "op"), exact, torch_path, fused):
-        rms = lambda x: ((x.double() - e).pow(2).mean().sqrt() / e.pow(2).mean().sqrt()).item()  # noqa: E731
+    for name, e, t, f in zip(("o", "op"), exact, torch_path, fused, strict=False):
+        rms = lambda x, e=e: ((x.double() - e).pow(2).mean().sqrt() / e.pow(2).mean().sqrt()).item()
         print(f"{name} B{B} P{P} K{K}: rms torch {rms(t):.2e} fused {rms(f):.2e}")
         assert torch.isfinite(f).all()
         assert rms(f) <= 1.5 * rms(t) + 1e-4

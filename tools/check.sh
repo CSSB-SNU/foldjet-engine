@@ -23,6 +23,12 @@ if [ "$what" = cpu ] || [ "$what" = all ]; then
   tools/env_switches.sh --check || rc=1
   step "ruff check"
   ruff check src tools tests || rc=1
+  # The kernel bodies under kernels/**/{triton,cuda}/ carry `per-file-ignores = ["ALL"]` (their style debt is
+  # vendored-in and their @triton.jit text keys the Triton cache), which would hide real defects too. This pass
+  # ignores the configuration (`--isolated`) so the bug rules still reach them. F401 / F841 are the style debt
+  # the blanket ignore is for; F821 / F722 only fire on jaxtyping shape strings ("nd d"), which are not names.
+  step "ruff check: the bug rules inside the blanket-ignored kernel bodies"
+  ruff check --isolated --select F --ignore F401,F841,F821,F722 src/foldjet_engine || rc=1
   step "ruff format --check (report)"
   ruff format --check src tools tests > /dev/null 2>&1; frc=$?
   ruff format --check src tools tests 2>&1 | tail -1

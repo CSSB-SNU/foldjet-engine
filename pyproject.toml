@@ -76,7 +76,11 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-# kernel families are namespace packages (no __init__.py); the generator script of swa_dit's wgmma_bf16.inc is build-time only
+# `foldjet_engine` itself and the kernel families are namespace packages (no __init__.py), deliberately: the prebuilt
+# kernel wheels of the [h100] / [a100] / [b200] / [rtx5090] extras install their own files into foldjet_engine/_prebuilt/,
+# which two distributions may only share while the package is a namespace. Do not add src/foldjet_engine/__init__.py --
+# it turns foldjet_engine into a regular package and the extras' wheels then collide with this one on install.
+# The generator script of swa_dit's wgmma_bf16.inc is build-time only.
 namespaces = true
 exclude = ["*.swa_dit.cuda.gen"]
 
@@ -130,6 +134,11 @@ ban-relative-imports = "all"
 "src/foldjet_engine/kernels/**/triton/*.py" = ["ALL"]
 "src/foldjet_engine/kernels/**/cuda/*.py" = ["ALL"]
 "src/foldjet_engine/kernels/**/cuda/gen/*.py" = ["ALL"]
+# The measurement scripts under tools/ are run by hand from a job script and exit: each loop iteration builds a closure
+# over the loop variable and times it inside that same iteration (B023), a script reads one file and leaves it to the
+# interpreter (SIM115), and a try/except or an append loop costs nothing beside a kernel launch (PERF). Four named rules,
+# not ALL: everything else, including every real-defect rule, still applies here, and src/ gets none of these.
+"tools/**" = ["B023", "SIM115", "PERF203", "PERF401"]
 
 [tool.ruff.format]
 docstring-code-format = false
@@ -207,7 +216,7 @@ CUDA_HOME = "$CONDA_PREFIX"
 # transformer-engine-torch's sdist declares the cu13 core; reinstall the cu12 one last. Run after every `pixi install`.
 fix-te-cu12 = "pip install --no-deps --force-reinstall transformer_engine_cu12==2.19.0"
 lint = "ruff check src tools tests"
-format = "ruff format src"
+format = "ruff format src tools tests"
 types = "pyright"
 # the gate (tools/check.sh: ruff, pyright, CPU tests) and the GPU tests; on the cluster inside a Slurm job, never on the login node
 check = "tools/check.sh"

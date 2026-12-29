@@ -19,9 +19,7 @@ Every kernel is built per (d_msa, d_hidden) / d_pair. The MiniWorld shape (64 / 
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +27,7 @@ import torch
 import torch.nn.functional as F
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations import pwa_lt as _lt
 

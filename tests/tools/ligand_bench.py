@@ -21,10 +21,10 @@ warnings.filterwarnings("ignore")
 sys.path.insert(0, os.path.dirname(__file__))
 UP = os.environ["FOLDJET_UPSTREAM_LIGAND"]
 sys.path.insert(0, UP)
-from data_utils import get_nearest_neighbours  # noqa: E402
-from model_utils import ProteinMPNN as Original  # noqa: E402
+from data_utils import get_nearest_neighbours
+from model_utils import ProteinMPNN as Original
 
-from foldjet_engine.modules.mpnn.ligand import LigandMPNN  # noqa: E402
+from foldjet_engine.modules.mpnn.ligand import LigandMPNN
 
 dev = "cuda"
 if os.environ.get("LIGAND_BENCH_NO_LIGAND_TABLES"):  # A/B: the ligand kernels at their decorator defaults (no pretuned table entries)
@@ -52,12 +52,11 @@ def synthetic(L: int, M: int, seed: int = 0):
     Y, Y_t, Y_m, _ = get_nearest_neighbours(CB, mask, cloud, cloud_t.int(), torch.ones(n_lig, device=dev, dtype=torch.int32), M)
     S = torch.randint(0, 20, (1, L), device=dev, generator=g)
     R = torch.arange(L, device=dev, dtype=torch.int32)[None]
-    fd = dict(
-        X=X, S=S, mask=mask[None], chain_labels=(R >= L // 2).int(), R_idx=R, Y=Y[None], Y_t=Y_t[None], Y_m=Y_m[None],
-        chain_mask=torch.ones(1, L, device=dev, dtype=torch.int32), batch_size=1, symmetry_residues=[[]],
-        randn=torch.randn(1, L, device=dev, generator=g),
-    )
-    return fd
+    return {
+        "X": X, "S": S, "mask": mask[None], "chain_labels": (R >= L // 2).int(), "R_idx": R, "Y": Y[None], "Y_t": Y_t[None], "Y_m": Y_m[None],
+        "chain_mask": torch.ones(1, L, device=dev, dtype=torch.int32), "batch_size": 1, "symmetry_residues": [[]],
+        "randn": torch.randn(1, L, device=dev, generator=g),
+    }
 
 
 def graph_time(step, reps=20):
@@ -96,8 +95,7 @@ def build(variant: str, ck, fd, train: bool):
         amp = torch.bfloat16 if "bf16" in variant else None
 
         def fwd():
-            lp = m.score(fd, use_sequence=True)["log_probs"]
-            return lp
+            return m.score(fd, use_sequence=True)["log_probs"]
 
         if "compile" in variant:  # torch.compile of the original (the capture below is the CUDA graph around it)
             fwd = torch.compile(fwd, dynamic=False)
@@ -112,11 +110,11 @@ def build(variant: str, ck, fd, train: bool):
         m = m.to(dev).train(train)
         L = fd["S"].shape[1]
         order = torch.argsort((fd["mask"].float() + 1e-4) * fd["randn"].abs())
-        inputs = dict(
-            backbone=fd["X"], sequence=fd["S"].long(), residue_mask=fd["mask"].bool(), residue_index=fd["R_idx"].long(),
-            chain_index=fd["chain_labels"].long(), decoding_order=order, patch_index=torch.arange(L, device=dev)[None],
-            ligand_coordinates=fd["Y"], ligand_types=fd["Y_t"].long(), ligand_mask=fd["Y_m"].float(),
-        )
+        inputs = {
+            "backbone": fd["X"], "sequence": fd["S"].long(), "residue_mask": fd["mask"].bool(), "residue_index": fd["R_idx"].long(),
+            "chain_index": fd["chain_labels"].long(), "decoding_order": order, "patch_index": torch.arange(L, device=dev)[None],
+            "ligand_coordinates": fd["Y"], "ligand_types": fd["Y_t"].long(), "ligand_mask": fd["Y_m"].float(),
+        }
 
         def fwd():
             return m(**inputs, return_log_prob=True)
@@ -157,12 +155,12 @@ def main():
                 continue
             torch.manual_seed(0)
             try:
-                m, step = build(variant, ck, fd, train)
+                _m, step = build(variant, ck, fd, train)
                 ms, peak = graph_time(step)
                 print(f"RESULT {mode} L={L} M={M} {variant:20s} graph {ms:9.3f} ms  peak {peak:6.2f} GiB", flush=True)
-            except Exception as ex:  # noqa: BLE001
+            except Exception as ex:
                 print(f"RESULT {mode} L={L} M={M} {variant:20s} FAILED {type(ex).__name__}: {str(ex).splitlines()[0][:150]}", flush=True)
-            m = step = None
+            step = None
             gc.collect()
             torch.cuda.empty_cache()
 

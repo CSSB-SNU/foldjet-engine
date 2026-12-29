@@ -94,7 +94,7 @@ def f8():
 
 def _on(F, parts):
     F.enable_fp8(parts)
-    F.STATS.update({k: 0 for k in F.STATS})
+    F.STATS.update(dict.fromkeys(F.STATS, 0))
 
 
 @pytest.mark.parametrize("module,pick", CASES)
@@ -133,7 +133,7 @@ def test_default_untouched_training_and_rows(f8):
     assert torch.equal(rig.run(), y0) and f8.STATS["why_rows"] >= 1 and f8.STATS["calls"] == 0, f8.STATS
     f8.MIN_ROWS = 0
     # a call with a gradient (training) is not served: the default autograd block, counted as why_save
-    f8.STATS.update({k: 0 for k in f8.STATS})
+    f8.STATS.update(dict.fromkeys(f8.STATS, 0))
     inp = dict(rig.inp)
     inp[rig.xk] = inp[rig.xk].detach().clone().requires_grad_(True)
     rig.m.set_backend("cuda")
@@ -181,13 +181,13 @@ def test_safe_preset_and_route_stats(f8):
     snap = fp8._snapshot()
     try:
         fp8.enable("safe")
-        assert f8.FP8_ROWS == frozenset({"pre", "post"}) and fp8.status()["atom_dit"] == ["post", "pre"]
+        assert frozenset({"pre", "post"}) == f8.FP8_ROWS and fp8.status()["atom_dit"] == ["post", "pre"]
         fp8.reset_route_stats()
         Rig(_case("AtomDiTProtenix", 1024)).run()
         st = fp8.route_stats()["atom_dit"]
         assert st["calls"] >= 1 and st["pre"] >= 1 and st["post"] >= 1, st
         fp8.disable()
-        assert f8.FP8_ROWS == frozenset()
+        assert frozenset() == f8.FP8_ROWS
     finally:
         fp8._restore(snap)
 
@@ -289,7 +289,7 @@ def test_esmfold2_per_sample_rows_gate_training(f8):
     f8.ESM_MIN_ROWS = 3 * 1024 + 1  # the ESMFold2 gate (ESM_MIN_ROWS), not the other classes' MIN_ROWS
     assert torch.equal(_esm_run(m, inputs, rope), y0) and f8.STATS["why_rows"] >= 1 and f8.STATS["calls"] == 0, f8.STATS
     f8.ESM_MIN_ROWS = 0
-    f8.STATS.update({k: 0 for k in f8.STATS})
+    f8.STATS.update(dict.fromkeys(f8.STATS, 0))
     x = inputs[0].detach().clone().requires_grad_(True)
     with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         m(x, *inputs[1:], rope=rope).float().sum().backward()

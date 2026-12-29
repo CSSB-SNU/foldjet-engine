@@ -112,7 +112,7 @@ def main():
                 torch.cuda.synchronize()
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=side):
-                    y = step()
+                    step()
                 for _ in range(3):
                     g.replay()
                 torch.cuda.synchronize()

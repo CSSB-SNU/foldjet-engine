@@ -19,7 +19,7 @@ def _module(seed=0):
 
 def _inputs(b, n, seed=1):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc  # noqa: E731
+    mk = lambda *s, sc=1.0: torch.randn(*s, device="cuda", generator=g) * sc
     rots, _ = torch.linalg.qr(mk(b, n, 3, 3))
     return mk(b, n, 384), mk(b, n, n, 128), torch.ones(b, n, device="cuda", dtype=torch.bool), rots.contiguous(), mk(b, n, 3, sc=5.0)
 
