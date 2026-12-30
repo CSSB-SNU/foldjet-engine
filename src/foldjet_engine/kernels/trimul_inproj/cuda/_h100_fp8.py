@@ -246,7 +246,7 @@ def quant_dual_e4m3_delayed(x: torch.Tensor, site_key) -> tuple[torch.Tensor, to
     state = _DELAYED_SCALES.get(site_key)
     if state is None:
         amax = x.abs().amax().float().clamp_min(1e-12)
-        s = (amax * 1.125 / E4M3_MAX).clamp_min(SCALE_FLOOR).reshape(1).contiguous()
+        s = pow2_scale(amax * 2.0).reshape(1).contiguous()
         inv_s = (1.0 / s).contiguous()
         next_amax = torch.zeros(1, dtype=torch.float32, device=x.device)
         _DELAYED_SCALES[site_key] = (s, inv_s, next_amax)

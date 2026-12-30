@@ -70,6 +70,19 @@ def ext_tail_front():
     return _load("pair_block_tail_front_sm90_v1", "tail_front_sm90.cu")
 
 
+@functools.lru_cache(maxsize=None)
+def ext_tail_front_train():
+    return _load("pair_block_tail_front_train_sm90_v1", "tail_front_train_sm90.cu")
+
+
+def tail_front_train(x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, length: int, eps2: float, scale: float, flip: bool):
+    """Training Boundary C fusion: starting-node TriAttn tail + ending-node TriAttn front in one BF16 kernel.
+    Returns (y, q2, k2, v2, g2, sbias2) all in BF16 without reading y back from HBM."""
+    return ext_tail_front_train().tail_front_train(
+        x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, int(length), float(eps2), float(scale), bool(flip)
+    )
+
+
 def _tail_transition_fake(x, o, wg, wo, lnw, lnb, wa, wb, wst, tgw, tgb, length, eps_tail, eps_tr, split):
     return torch.empty_like(x)
 

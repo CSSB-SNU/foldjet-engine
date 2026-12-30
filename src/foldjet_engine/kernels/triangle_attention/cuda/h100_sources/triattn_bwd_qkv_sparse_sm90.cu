@@ -911,7 +911,8 @@ std::vector<torch::Tensor> triattn_fwd_sparse(
   p.scl = (float)(scale * 1.4426950408889634);
   const int QT = (int)(S / 64), BH = (int)(B * H), RG = (int)((N + cfsp::R - 1) / cfsp::R);
   const int sms0 = num_sms(q.device().index());
-  const int jj = std::max(1, std::min(RG, (sms0 + BH * QT - 1) / (BH * QT)));
+  // Floor division avoids overshooting 132 SMs into a sparse 2nd wave (e.g. L=1024: 128 CTAs = 1 wave vs 192 = 2 waves!)
+  const int jj = std::max(1, std::min(RG, sms0 / (BH * QT)));
   C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_fwd_sparse_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, cfsp::BYTES));
   triattn_fwd_sparse_sm90<<<dim3(BH, QT, jj), (cfsp::R + 1) * 128, cfsp::BYTES, at::cuda::getCurrentCUDAStream()>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

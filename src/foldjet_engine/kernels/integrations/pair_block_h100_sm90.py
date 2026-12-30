@@ -18,6 +18,8 @@ bit for bit (tests/gpu/test_pair_block_tail_*.py).  Training keeps the unfused p
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from foldjet_engine.kernels import _capture
@@ -27,6 +29,8 @@ from foldjet_engine.kernels.integrations import triattn_h100_sm90 as ta
 #: the fusions in use, switch for tests and benchmarks (an unfused comparison in the same process); never read from the environment.  ``c`` / ``d`` =
 #: boundary ``C`` / ``D`` in the engine's own bf16 form (``tail_front_sm90.cu``, ``tail_transition_sm90.cu``) instead of colabfold-cuda's (``*_cf.cu``)
 FUSE = "BCD"
+#: Training Boundary C cross-module fusion (starting TriAttn tail + ending TriAttn front in one BF16 kernel, bit-exact).
+TRAIN_FUSE = os.environ.get("FJE_PAIR_BLOCK_TRAIN_FUSE", "1") != "0"
 
 
 def _transition_refusal(trans, pair: torch.Tensor) -> str | None:
@@ -331,3 +335,143 @@ def forward_attention_pair(starting, ending, trans, pair: torch.Tensor, mask: to
     cf = ["C" in FUSE and eps[0] == eps[1] == _CF_EPS, "D" in FUSE and eps[1] == eps[2] == _CF_EPS]
     split = pbc.split(pair.shape[1])
     return _attention_pair_op(args, list(ta._params(ending)), t_args, b_args, eps, not ending.transposed_bias, split, cf)
+
+
+# --------------------------------------------------------------------------------------------- Training Boundary C Fusion
+def _train_attn_refusal(attn, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+    if getattr(attn, "dead", False) or attn.backend != "cuda":
+        return "not a live cuda TriangleAttention"
+    if attn.training and attn.p_drop > 0.0:
+        return "live dropout"
+    route, why = attn._cuda_route(pair, mask)
+    if route != "sm90":
+        return why or "not the sm90 route"
+    if ta._kind(attn, pair, mask) != ta.FUSED:
+        return "not the fused d_pair 128 x 4 heads path"
+    if ta._variant(attn) & (ta.UNTRANSPOSED | ta.DUAL | ta.UPDATE) or any(b is not None for b in ta._biases(attn)):
+        return "variant with custom output layout / projection biases"
+    return None
+
+
+def train_attention_pair_refusal(starting, ending, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+    """None when training Boundary C fusion serves ``ending(starting(pair, mask), mask)``."""
+    if not TRAIN_FUSE:
+        return "disabled"
+    if not torch.is_grad_enabled():
+        return "not training"
+    if not (
+        pair.requires_grad
+        or any(p.requires_grad for p in starting.parameters())
+        or any(p.requires_grad for p in ending.parameters())
+    ):
+        return "no gradients required"
+    if (why := _pair_refusal(pair)) is not None:
+        return why
+    if not starting.starting or ending.starting:
+        return "requires starting then ending TriangleAttention"
+    bsz, length = pair.shape[0], pair.shape[1]
+    if length % 128 != 0 or bsz > ta.max_batch(ta.FUSED, length):
+        return "L must be a multiple of 128 within max_batch"
+    if ta._rows_blocks(ta.FUSED, pair, starting.n_head) != 1:
+        return "row-blocked path"
+    index = pair.device.index if pair.device.index is not None else torch.cuda.current_device()
+    chunk, _ = ta.plan(ta.FUSED, bsz, length, 128, starting.n_head, True, ta._total_memory(index), 32, False)
+    if chunk < bsz:
+        return "sample-chunked path"
+    return _train_attn_refusal(starting, pair, mask) or _train_attn_refusal(ending, pair, mask)
+
+
+def _train_core_fwd(hs, q, k, v, sbias, B: int, L: int):
+    shp = (B, L, L, hs.H, hs.D)
+    if hs.SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and hs.SPARSE_TOPK < L // 64 and q.dtype == torch.bfloat16:
+        sp = hs._bwd_qkv_sparse()
+        ak, nak, aq, naq = sp.select_sparse_tiles(sbias, min(hs.SPARSE_TOPK, 6))
+        hs._cache_sparse_bwd_tiles(sbias, aq, naq)
+        return sp.triattn_fwd_sparse(q.view(shp), k.view(shp), v.view(shp), sbias, hs.D**-0.5, ak, nak)
+    if hs.TRAIN_CF_CORE and L <= hs.TRAIN_CF_MAX_L and L % 64 == 0 and B <= 64 and q.dtype == torch.bfloat16:
+        cf = hs._core_train_cf()
+        if L <= 256:
+            return cf.triattn_short_train(q.view(shp), k.view(shp), v.view(shp), sbias, hs.D**-0.5, True, None, False)
+        return cf.triattn_stream_train(q.view(shp), k.view(shp), v.view(shp), sbias, hs.D**-0.5, True, None, False)
+    o, lse, _, _ = hs._core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, hs.D**-0.5, True)
+    return o, lse
+
+
+class _AttentionPairTrainFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, eps_s: float, eps_e: float, flip_e: bool, pair: torch.Tensor, mask: torch.Tensor, *params):
+        from foldjet_engine.kernels.pair_block import cuda as pbc
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+        s_params = params[:8]
+        e_params = params[8:16]
+        B, L, _, C = pair.shape
+        x = pair.contiguous()
+        m = hs._mod()
+        sw4, swb16, swo16 = hs._pack_params(*s_params[2:])
+        ew4, ewb16, ewo16 = hs._pack_params(*e_params[2:])
+        slw, slb = s_params[0].float().contiguous(), s_params[1].float().contiguous()
+        elw, elb = e_params[0].float().contiguous(), e_params[1].float().contiguous()
+        empty = torch.empty(0, device=x.device)
+        m_arg = mask.contiguous() if mask.numel() > 0 else empty.bool()
+
+        # 1. Starting front + core
+        q1, k1, v1, g1, sbias1 = m.tri_front(x.view(-1, C), slw, slb, eps_s, sw4, swb16, m_arg, B, L, hs.D**-0.5, False)
+        o1, lse1 = _train_core_fwd(hs, q1, k1, v1, sbias1, B, L)
+
+        # 2. Fused Boundary C: starting tail + ending front (bit-exact BF16, eliminates 256 MB transposed read of y1)
+        y1, q2, k2, v2, g2, sbias2 = pbc.tail_front_train(
+            x, o1.view(-1, C), g1, swo16, ew4, ewb16, elw, elb, m_arg, L, eps_e, hs.D**-0.5, flip_e
+        )
+
+        # 3. Ending core + tail
+        o2, lse2 = _train_core_fwd(hs, q2, k2, v2, sbias2, B, L)
+        out = m.tri_tail(g2, o2.view(-1, C), y1.view(-1, C), ewo16, empty.bfloat16(), L, True).view(B, L, L, C)
+
+        ctx.cfg = (eps_s, eps_e, flip_e)
+        ctx.save_for_backward(
+            x, y1, *s_params, *e_params,
+            q1, k1, v1, g1, sbias1, o1, lse1, sw4, swo16,
+            q2, k2, v2, g2, sbias2, o2, lse2, ew4, ewo16,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+        eps_s, eps_e, flip_e = ctx.cfg
+        saved = ctx.saved_tensors
+        x, y1 = saved[0], saved[1]
+        s_params = saved[2:10]
+        e_params = saved[10:18]
+        saved_s = saved[18:27]
+        saved_e = saved[27:36]
+        need_e = any(ctx.needs_input_grad[13:21])
+        need_s = any(ctx.needs_input_grad[5:13])
+
+        e_grads = hs.train_backward(
+            dy, y1, *e_params, eps_e, None, saved_e, trans=True, flip=flip_e, wgrad=need_e
+        )
+        dy1 = e_grads[0]
+        s_grads = hs.train_backward(
+            dy1, x, *s_params, eps_s, None, saved_s, trans=False, flip=False, wgrad=need_s
+        )
+        dx = s_grads[0]
+        s_pgrads = [g if g.numel() else None for g in s_grads[1:]]
+        e_pgrads = [g if g.numel() else None for g in e_grads[1:]]
+        return (None, None, None, dx, None, *s_pgrads, *e_pgrads)
+
+
+def forward_attention_pair_train(starting, ending, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Training ``ending(starting(pair, mask), mask)`` with Boundary C fused via ``tail_front_train_sm90``."""
+    m = mask if mask is not None else pair.new_empty(0, dtype=torch.bool)
+    return _AttentionPairTrainFn.apply(
+        starting.ln_pair.eps,
+        ending.ln_pair.eps,
+        not ending.transposed_bias,
+        pair.contiguous(),
+        m,
+        *ta._params(starting),
+        *ta._params(ending),
+    )

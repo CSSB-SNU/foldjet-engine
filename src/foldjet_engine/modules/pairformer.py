@@ -367,6 +367,9 @@ class PairformerBlock(BackendModule, MasterWeights):
             return None
         from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
 
+        if incoming is None and fused.train_attention_pair_refusal(starting, ending, pair, mask) is None:
+            pair = fused.forward_attention_pair_train(starting, ending, pair, mask)
+            return trans(pair)
         if incoming is not None and (starting is None or fused.trimul_front_refusal(incoming, starting, pair, mask) is not None):
             return None
         with_trans = fused.refusal(ending, trans, pair, mask) is None

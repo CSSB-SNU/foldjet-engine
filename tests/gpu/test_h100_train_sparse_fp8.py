@@ -138,3 +138,44 @@ def test_pairformer_block_sparse_fp8_training_step():
     finally:
         hs.SPARSE_TOPK = old_sp
         tm_s.TRIMUL_FP8 = old_fp8
+
+
+def test_pairformer_boundary_c_train_fusion_bit_exact():
+    from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as pb
+
+    torch.manual_seed(17)
+    L = 256
+    cfg = PairformerConfig(d_pair=128, p_drop=0.0)
+    blk = PairformerBlock(cfg, backend="cuda").to("cuda", torch.bfloat16)
+    with torch.no_grad():
+        for p in blk.parameters():
+            if p.ndim >= 2:
+                p.normal_(0.0, 0.05)
+    z0 = torch.randn(1, L, L, 128, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones(1, L, device="cuda", dtype=torch.bool)
+    dz = torch.randn_like(z0)
+
+    old_tf, old_sp, old_fp8 = pb.TRAIN_FUSE, hs.SPARSE_TOPK, tm_s.TRIMUL_FP8
+    try:
+        hs.SPARSE_TOPK = 0
+        tm_s.TRIMUL_FP8 = False
+
+        pb.TRAIN_FUSE = False
+        z_ref = z0.clone().requires_grad_(True)
+        blk.zero_grad()
+        out_ref = blk(z_ref, mask)
+        out_ref.backward(dz)
+        dz_ref = z_ref.grad.clone()
+
+        pb.TRAIN_FUSE = True
+        z_f = z0.clone().requires_grad_(True)
+        blk.zero_grad()
+        out_f = blk(z_f, mask)
+        out_f.backward(dz)
+
+        assert torch.equal(out_f, out_ref), "Boundary C training fusion forward must be bit-exact"
+        assert _rel_err(z_f.grad, dz_ref) < 1e-2
+    finally:
+        pb.TRAIN_FUSE = old_tf
+        hs.SPARSE_TOPK = old_sp
+        tm_s.TRIMUL_FP8 = old_fp8

@@ -104,7 +104,9 @@ __global__ void update_fp8_scale_kernel(float* __restrict__ next_amax, float* __
   float amax = *next_amax;
   *next_amax = 0.f;
   if (amax > 0.f) {
-    float s = fmaxf((amax * 1.125f) / 448.f, 9.313225746154785e-10f);
+    // Power-of-two scale with 2x headroom (matches docs/fp8.md pow2 contract; prevents clipping on training spikes).
+    float raw = fmaxf((amax * 2.0f) / 448.f, 9.313225746154785e-10f);
+    float s = exp2f(ceilf(log2f(raw)));
     *scale = s;
     *inv_scale = 1.f / s;
   }
