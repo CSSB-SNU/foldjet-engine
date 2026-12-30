@@ -240,6 +240,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   };
   auto M = [&](int r) {                                   // dV_r += P^T dO, dK_r += dS^T Q (the pending sub-step's stage mst)
     const uint32_t mo = sQr(mst, r) - sQr(0, 0);
+    wg_fence();
 #pragma unroll
     for (int kk = 0; kk < BQ / 16; ++kk) {
       const uint32_t a[4] = {pa[4 * kk], pa[4 * kk + 1], pa[4 * kk + 2], pa[4 * kk + 3]};
@@ -511,6 +512,7 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
     wg_commit();
   };
   auto M = [&](int r) {                                   // dQ_r += dS K (the pending sub-step, stage mst)
+    wg_fence();
 #pragma unroll
     for (int kk = 0; kk < BK / 16; ++kk) {
       const uint32_t a[4] = {da[4 * kk], da[4 * kk + 1], da[4 * kk + 2], da[4 * kk + 3]};
@@ -801,6 +803,7 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   };
   auto M = [&](int r) {
     const int rr = RW * w + r;
+    wg_fence();
 #pragma unroll
     for (int kk = 0; kk < BK / 16; ++kk) {
       const uint32_t a[4] = {da[4 * kk], da[4 * kk + 1], da[4 * kk + 2], da[4 * kk + 3]};
@@ -1361,6 +1364,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
   };
   auto M = [&](int r) {
     const uint32_t ak = sK(mst, w, r);
+    wg_fence();
 #pragma unroll
     for (int kk = 0; kk < BK / 16; ++kk) {
       const uint32_t a[4] = {da[4 * kk], da[4 * kk + 1], da[4 * kk + 2], da[4 * kk + 3]};
