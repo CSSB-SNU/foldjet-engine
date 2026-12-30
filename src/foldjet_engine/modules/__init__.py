@@ -8,7 +8,7 @@ programmatically, or run ``foldjet-engine modules`` from the CLI. See ``docs/mod
 the full per-module API reference.
 """
 
-from foldjet_engine.kernels._nvcc import KernelBuildError
+from foldjet_engine.errors import KernelBuildError
 from foldjet_engine.modules.atom_dit import (
     AtomDiT,
     AtomDiTBoltz2,

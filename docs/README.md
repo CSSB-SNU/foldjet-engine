@@ -60,20 +60,12 @@ not measured by the current measurer.
 | ProteinMPNN | [h100/mpnn.md](h100/mpnn.md) |
 | LigandMPNN, StreamAddCast, ParallelResidual, the Boltz step-row ops (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead), the RFD4 connections, RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm, ESMIF1DecoderStep, APNovoDenoiser | no design note of their own: the family table in [kernels.md](kernels.md#families), the class pages in [module_reference.md](module_reference.md) and the per-class history in [version_history/](version_history/) |
 
-### B200 development log (`b200/`)
+<details>
+<summary>Internal &amp; historical logs (B200 port logs, rejected diffs, version history)</summary>
 
-**History, not reference.** The dated per-module logs of the B200 (sm_100a) port, rounds 1-3, the S90 rounds and later agent rounds
-with their evidence; rounds 2026-11-16 .. 11-21. [b200/README.md](b200/README.md) is the entry point (per-module notes, measured limits of the card, versions at
-the tip). Kernel source comments cite these files by path (`docs/b200/<note>.md`, `docs/b200/rejected/*.diff`), so the folder stays
-where it is. What it contains:
+Kernel source comments cite these files by path (`docs/b200/<note>.md`, `docs/b200/rejected/*.diff`), so the folder stays where it is. Start with [b200/README.md](b200/README.md) for the per-module B200 notes and [b200/fp8.md](b200/fp8.md) for the B200 FP8 routes; per-class version logs live in [version_history/](version_history/).
 
-| path | what |
-|---|---|
-| `b200/{trimul,triattn,transition,atom-dit,token-dit,bias-only,msa,misc}.md` | per-family logs (newest pass at the end of each file) |
-| `b200/fp8.md`, `b200/fp8_h100_*_digest.md` | the B200 FP8 routes; digests of the H100 FP8 designs written for the port |
-| `b200/HANDOFF.md` | hand-off log of the agent rounds, sections 14-21 (2026-11-18 .. 11-21); names scratch trees outside the repository |
-| `b200/rejected/` | diffs of variants that were built, measured and not adopted (not reachable from the code) |
-| `b200/{s90_transition_inf,triattn_*,n2_tools,n7_tools}/`, `b200/*_sol*.{md,txt}` | per-pass evidence: probe drivers, tables, speed-of-light data |
+</details>
 
 The RTX 5090 and A100 have no separate note folders: the A100 paths are named in the H100 notes, the 5090 builds the A100 sources
 ([architecture.md](architecture.md#3-kernel-families-per-card)), and its FP8 routes are in [fp8.md](fp8.md).

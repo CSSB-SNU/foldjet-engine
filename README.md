@@ -31,13 +31,15 @@ Details, offline header setup and troubleshooting: [docs/install.md](https://git
 
 ## Supported cards
 
-| card | key | `cuda` backend | prebuilt kernels wheel | benchmarks |
+| card | key | `cuda` backend | prebuilt kernels extra | benchmarks |
 |---|---|---|---|---|
-| NVIDIA H100 | `h100_sm90` | sm_90a kernels (wgmma, TMA, CUTLASS where used) | `foldjet-engine-kernels-sm90-cu129` + `-part2` (since 1.0.5; split for PyPI's 100 MiB limit) | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
-| NVIDIA A100 | `a100_sm80` | sm_80 kernels (mma.sync) | `foldjet-engine-kernels-sm80-cu129` | [a100_sm80](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md) |
-| NVIDIA RTX 5090 | `5090_sm120` | the sm_80 kernels compiled for sm_120a | `foldjet-engine-kernels-sm120-cu129` | [5090_sm120](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/5090_sm120/README.md) |
-| NVIDIA B200 | `b200_sm100` | sm_100a kernels (tcgen05, TMEM, TMA) | `foldjet-engine-kernels-sm100-cu129` + `-part2` (since 3.0.12; split for PyPI's 100 MiB limit) | — (development log: [docs/b200](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/b200/README.md)) |
-| other CUDA GPUs | — | refused (`BackendUnsupported`) | — | the `triton` and `pytorch` backends run |
+| NVIDIA H100 | `h100_sm90` | sm_90a (WGMMA, TMA, CUTLASS) | `foldjet-engine[h100]`\* | [h100_sm90](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md) |
+| NVIDIA A100 | `a100_sm80` | sm_80 (mma.sync) | `foldjet-engine[a100]` | [a100_sm80](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md) |
+| NVIDIA RTX 5090 | `5090_sm120` | sm_120a | `foldjet-engine[rtx5090]` | [5090_sm120](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/5090_sm120/README.md) |
+| NVIDIA B200 | `b200_sm100` | sm_100a (tcgen05, TMEM, TMA) | `foldjet-engine[b200]`\* | [docs/b200](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/b200/README.md) |
+| other CUDA GPUs | — | refused (`BackendUnsupported`) | — | runs `triton` & `pytorch` |
+
+\* H100 (`sm90`) and B200 (`sm100`) ship as two split wheels (`-cu129` + `-part2`) due to PyPI's 100 MiB per-file limit; the extra installs both automatically.
 
 Every target shape of every class (the requirement tables) has a current accuracy and speed measurement on all four cards.
 
@@ -89,42 +91,18 @@ to build raises `KernelBuildError`; no backend you select is silently replaced. 
 reference statements, with the same math; [docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md).) Which classes have which backends: the `backends` tuple of
 each class ([docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/modules.md)).
 
-## Modules and the models that use them
+## Modules
 
-Every class is in `foldjet_engine.modules` (`ProteinMPNN`: `foldjet_engine.modules.mpnn`). The models are the ones whose constructors produce the class's requirement rows
-(`source` column of [requirements_module.csv](https://github.com/CSSB-SNU/foldjet-engine/blob/main/src/foldjet_engine/requirements/requirements_module.csv)): AF3-family models built by
-FoldJet, and MiniWorld. `engine-own` rows are shapes the engine keeps although no current downstream constructor builds them.
+All 41 `BackendModule` classes live in `foldjet_engine.modules` (run `foldjet-engine modules` or see [docs/module_reference.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/module_reference.md) for the full constructor/shape reference):
 
-| group | classes | used by (requirement `source`) |
+| family | key classes | used by |
 |---|---|---|
-| triangle multiplication | `TriangleMultiplication` | AF3, Boltz-2, Chai-1, ESMFold2, IntelliFold2, OpenDDE, OpenFold3, Protenix (v1, v2), RoseTTAFold3 |
-| | `TriangleMultiplicationRF3` | RoseTTAFold3 |
-| | `BidirectionalTriangleMultiplication` | MiniWorld; engine-own |
-| triangle attention | `TriangleAttention` | Boltz-2, OpenDDE, OpenFold3-preview2, Protenix (v1, v2) |
-| | `TriangleAttentionAF3` | AF3, IntelliFold2, OpenFold3 |
-| | `TriangleAttentionRF3` | RoseTTAFold3 |
-| | `TriangleAttentionChai1`, `TriangleAttentionChai1Confidence` | Chai-1 |
-| | `BidirectionalTriangleAttention` | engine-own |
-| MSA ops | `OuterProductMean`, `MSAPairWeightedAveraging` | AF3, Boltz-2, Chai-1, ESMFold2, IntelliFold2, OpenDDE, OpenFold3, Protenix, RoseTTAFold3, MiniWorld |
-| transition, norms | `Transition`, `LayerNorm` | all of the above models and MiniWorld |
-| attention with pair bias | `AttentionPairBias` | AF3, Boltz-2, Chai-1, ESMFold2, IntelliFold2, OpenDDE, OpenFold3, Protenix, RoseTTAFold3, MiniWorld |
-| pairformer block | `PairformerBlock` | engine-own (MiniWorld block layout) |
-| token diffusion transformer | `TokenDiTProtenix` (selector `TokenDiT(model=...)`) | AF3, ESMFold2, IntelliFold2, OpenDDE, OpenFold3, Protenix, MiniWorld |
-| | `TokenDiTBoltz2`, `TokenDiTRoseTTAFold3`, `TokenDiTChai1` | Boltz-2, RoseTTAFold3, Chai-1 |
-| | `TokenDiTMiniWorld`, `TokenDiTMiniWorldBiasOnly` | MiniWorld |
-| atom diffusion transformer | `AtomDiTOpenFold3` (selector `AtomDiT(model=...)`) | AF3, IntelliFold2, OpenFold3 |
-| | `AtomDiTProtenix` | OpenDDE, Protenix |
-| | `AtomDiTBoltz2`, `AtomDiTRoseTTAFold3`, `AtomDiTChai1` | Boltz-2, RoseTTAFold3, Chai-1 |
-| | `AtomDiTESMFold2` | ESMFold2 |
-| | `AtomDiTESMFold2Pair` | ESMFold2 (FoldJet's atom stack with the pair) |
-| | `SWAAtomTransformer`, `InputFeatureEmbedder` | MiniWorld |
-| diffusion sampler, loss | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss` | engine-own (AF3-style sampler glue and smooth-lDDT loss) |
-| residual sum | `ParallelResidual` | Chai-1 (its parallel MSA and pair stages) |
-| La-Proteina pair embeddings | `PairEmbedAdaLN`, `PairEmbedGeom`, `PairEmbedCA`, `TokenPairInit` | La-Proteina (NVIDIA, Apache-2.0) |
-| inverse folding | `ProteinMPNN` | ProteinMPNN (Dauparas et al., Science 2022; github.com/dauparas/ProteinMPNN, MIT) |
-| | `LigandMPNN` | LigandMPNN (Dauparas et al., Nature Methods 2025; github.com/dauparas/LigandMPNN, MIT) |
-
-41 classes, 290 requirement rows. "MiniWorld" covers its confidence, diffusion and distogram models.
+| **Triangle ops** | `TriangleMultiplication`, `TriangleAttention` (+ AF3 / RF3 / Chai-1 / Bidirectional variants) | AF3, Boltz-2, Chai-1, ESMFold2, IntelliFold2, OpenDDE, OpenFold3, Protenix, RF3 |
+| **MSA & Pairformer** | `OuterProductMean`, `MSAPairWeightedAveraging`, `AttentionPairBias`, `PairformerBlock`, `ParallelResidual` | All AF3-family predictors |
+| **Norms & Transitions** | `LayerNorm`, `RMSNorm`, `Transition`, `ConditionedTransition` | All predictors & design models |
+| **Token & Atom DiT** | `TokenDiT(model=...)`, `AtomDiT(model=...)`, `SWAAtomTransformer`, `InputFeatureEmbedder` | AF3, Boltz-2, Chai-1, ESMFold2, OpenDDE, OpenFold3, Protenix, RF3 |
+| **Diffusion & Loss** | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss`, `PairEmbed*`, `TokenPairInit` | AF3-style samplers, La-Proteina |
+| **Protein Design** | `ProteinMPNN`, `LigandMPNN`, `RFD4Trunk`, `ESMIF1`, `APNovoDenoiser` | ProteinMPNN, LigandMPNN, RFD4, ESM-IF1, AP-Novo |
 
 ## Results
 
