@@ -171,6 +171,106 @@ def contract_e4m3(left: torch.Tensor, right: torch.Tensor, out: torch.Tensor) ->
     return out
 
 
+def contract_e4m3_scaled(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    out: torch.Tensor,
+    scale_left: torch.Tensor,
+    scale_right: torch.Tensor,
+    fast_accum: bool = True,
+) -> torch.Tensor:
+    """out[c, i, j] = (scale_left * scale_right) * sum_k left[c, i, k] right[c, j, k] (e4m3 K-major -> bf16, fused epilogue scale)."""
+    global FAST_ACCUM
+    old_fa = FAST_ACCUM
+    FAST_ACCUM = fast_accum
+    try:
+        lib, _, plans = _lib()
+        dev = left.device.index
+        batch, n = left.shape[0], left.shape[-1]
+        key = (dev, n, batch, fast_accum)
+        if key not in plans:
+            plans[key] = _Plan(dev, n, batch)
+        p = plans[key]
+        _set(lib.cublasLtMatmulDescSetAttribute, p.desc, 17, scale_right.data_ptr(), ctypes.c_void_p)
+        _set(lib.cublasLtMatmulDescSetAttribute, p.desc, 18, scale_left.data_ptr(), ctypes.c_void_p)
+        one, zero = ctypes.c_float(1.0), ctypes.c_float(0.0)
+        r = lib.cublasLtMatmul(
+            p.handle,
+            p.desc,
+            ctypes.byref(one),
+            ctypes.c_void_p(right.data_ptr()),
+            p.lq,
+            ctypes.c_void_p(left.data_ptr()),
+            p.lq,
+            ctypes.byref(zero),
+            ctypes.c_void_p(out.data_ptr()),
+            p.lc,
+            ctypes.c_void_p(out.data_ptr()),
+            p.lc,
+            p.algo,
+            ctypes.c_void_p(p.ws.data_ptr()),
+            ctypes.c_size_t(p.ws.numel()),
+            ctypes.c_void_p(torch.cuda.current_stream(left.device).cuda_stream),
+        )
+        if r:
+            raise RuntimeError("cublasLtMatmul e4m3 scaled failed: %d" % r)
+        return out
+    finally:
+        FAST_ACCUM = old_fa
+
+
+_quant_ext = None
+_DELAYED_SCALES: dict = {}
+
+
+def _quant_mod():
+    global _quant_ext
+    if _quant_ext is None:
+        from pathlib import Path
+        from foldjet_engine.kernels._nvcc import ensure_cuda_home, load_extension
+
+        ensure_cuda_home()
+        src = Path(__file__).resolve().parent / "_h100_fp8_quant.cu"
+        _quant_ext = load_extension(
+            name="trimul_h100_fp8_quant_v1",
+            sources=[str(src)],
+            extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a", "--use_fast_math"],
+            verbose=False,
+        )
+    return _quant_ext
+
+
+def quant_dual_e4m3_delayed(x: torch.Tensor, site_key) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass BF16 [B, L, L] -> (q e4m3, q^T e4m3, scale fp32[1]) using delayed scaling (100% CUDA-Graph safe)."""
+    mod = _quant_mod()
+    state = _DELAYED_SCALES.get(site_key)
+    if state is None:
+        amax = x.abs().amax().float().clamp_min(1e-12)
+        s = (amax * 1.125 / E4M3_MAX).clamp_min(SCALE_FLOOR).reshape(1).contiguous()
+        inv_s = (1.0 / s).contiguous()
+        next_amax = torch.zeros(1, dtype=torch.float32, device=x.device)
+        _DELAYED_SCALES[site_key] = (s, inv_s, next_amax)
+        q, qt = mod.quant_dual_e4m3(x, s, inv_s, next_amax, False)
+        return q, qt, s
+    s, inv_s, next_amax = state
+    q, qt = mod.quant_dual_e4m3(x, s, inv_s, next_amax, True)
+    return q, qt, s
+
+
+def get_delayed_scale_state(site_key):
+    """Return (scale, inv_scale, next_amax) if already calibrated for site_key, else None."""
+    return _DELAYED_SCALES.get(site_key)
+
+
+def update_delayed_scale(state) -> None:
+    s, inv_s, next_amax = state
+    _quant_mod().update_fp8_scale(next_amax, s, inv_s)
+
+
+def transpose_e4m3(q: torch.Tensor) -> torch.Tensor:
+    return _quant_mod().transpose_e4m3(q)
+
+
 def contract(ab: torch.Tensor, d: int, direction: int, bf16_contract) -> torch.Tensor:
     """Planes [2d, P, n] (single direction) -> t [d, P, n] with the FP8 route of ``CONFIG``; ``bf16_contract(planes, d, direction)`` is the
     engine's contraction (used by mode "store")."""

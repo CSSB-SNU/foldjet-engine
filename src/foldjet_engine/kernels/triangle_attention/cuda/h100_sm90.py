@@ -883,7 +883,13 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     if flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, H, D)
-    if TRAIN_CF_CORE and L <= TRAIN_CF_MAX_L and L % 64 == 0 and B <= 64 and q.dtype == torch.bfloat16:
+    if SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64 and q.dtype == torch.bfloat16:
+        sp = _bwd_qkv_sparse()
+        ak, nak, aq, naq = sp.select_sparse_tiles(sbias, min(SPARSE_TOPK, 6))
+        if need:
+            _cache_sparse_bwd_tiles(sbias, aq, naq)
+        o, lse = sp.triattn_fwd_sparse(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, ak, nak)
+    elif TRAIN_CF_CORE and L <= TRAIN_CF_MAX_L and L % 64 == 0 and B <= 64 and q.dtype == torch.bfloat16:
         cf = _core_train_cf()
         if L <= 256:
             o, lse = cf.triattn_short_train(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need, None, False)
@@ -911,6 +917,28 @@ def _bwd_qkv_win():
         verbose=True,
     )
 
+
+@functools.lru_cache(maxsize=None)
+def _bwd_qkv_sparse():
+    """Block-sparse bias-guided single-pass TriAttn training forward + backward (L in 128..1024, max_act <= 6)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_bwd_qkv_sparse_v1",
+        sources=[str(_SRC / "triattn_bwd_qkv_sparse_sm90.cu")],
+        extra_cuda_cflags=[*_flags()],
+        verbose=True,
+    )
+
+
+#: Opt-in bias-guided block-sparse TriAttn training (0 = off / dense exact BF16; 2..6 = active 64-token tiles per query/key tile).
+SPARSE_TOPK = int(os.environ.get("FJE_TRIATTN_SPARSE_TOPK", "0"))
+_SPARSE_BWD_TILE_CACHE: dict[tuple[int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _cache_sparse_bwd_tiles(sbias: torch.Tensor, aq: torch.Tensor, naq: torch.Tensor) -> None:
+    if len(_SPARSE_BWD_TILE_CACHE) >= 32:
+        _SPARSE_BWD_TILE_CACHE.pop(next(iter(_SPARSE_BWD_TILE_CACHE)))
+    _SPARSE_BWD_TILE_CACHE[(sbias.data_ptr(), tuple(sbias.shape), SPARSE_TOPK)] = (aq, naq)
 
 #: Route H100 training backward (S in {256, 384, 512}) through key-owned windowed single-pass kernel (FJE_TRIATTN_BWD_QKV_WIN=0 disables for A/B).
 BWD_QKV_WIN = os.environ.get("FJE_TRIATTN_BWD_QKV_WIN", "1") != "0"
@@ -943,7 +971,15 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not hw)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    if BWD_QKV_WIN and L in (256, 512):
+    if SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64:
+        sp = _bwd_qkv_sparse()
+        cached = _SPARSE_BWD_TILE_CACHE.get((sbias.data_ptr(), tuple(sbias.shape), SPARSE_TOPK))
+        if cached is not None:
+            aq, naq = cached
+        else:
+            _, _, aq, naq = sp.select_sparse_tiles(sbias, min(SPARSE_TOPK, 6))
+        dq, dk, dv = sp.triattn_bwd_qkv_sparse(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, aq, naq, dbias, FRESH_DBIAS)
+    elif BWD_QKV_WIN and L in (256, 512):
         dq, dk, dv = _bwd_qkv_win().triattn_bwd_qkv_win(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, FRESH_DBIAS)
     else:
         dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
