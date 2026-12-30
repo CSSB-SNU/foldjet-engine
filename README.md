@@ -14,8 +14,6 @@
 
 Every building block — triangle multiplication & attention, outer product mean, MSA pair-weighted averaging, token/atom diffusion transformers, smooth-lDDT loss, and ProteinMPNN — is exposed as a drop-in PyTorch module with a reference `pytorch` backend and interchangeable `cuda`, `triton`, `cueq`, and `anthropic` backends.
 
-Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): import `foldjet_engine` directly ([1.0.0 release notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md), [switch reference](docs/env_switches.md)).
-
 ## Install
 
 ```sh
