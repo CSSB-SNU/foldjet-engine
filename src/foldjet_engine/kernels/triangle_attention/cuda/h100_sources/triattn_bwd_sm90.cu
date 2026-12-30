@@ -6,11 +6,18 @@
 // layout), sbias = bf16(bias / scale) [B, H, S, S] -- the score accumulators start from it (bias^T for the key-owned kernel: the
 // same tile through ldmatrix.trans), lse / delta fp32 [B, N, H, S].
 #include <torch/extension.h>
+#include <cstdlib>
 #include "sm90.cuh"
+#include "../../../_pdl.cuh"
 using namespace sm90;
 
 namespace {
 constexpr int D = 32;
+inline bool bwd_pdl_on(long S = 128) {
+  const char* v = std::getenv("FJE_TRIATTN_BWD_PDL");
+  if (v) return !(v[0] == '0' && v[1] == '\0');
+  return S <= 128;
+}
 }  // namespace
 
 // ---- delta[b, n, h, s] = sum_d dout . out (fp32): one thread per (row (b, n, s), h), 64 B of each
@@ -142,6 +149,9 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap);
+    }
+    fjepdl::wait();
+    if (tid == 0) {
       int lt = 0, st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x, ++lt) {
         int b, h, kt, g; decode(t, b, h, kt, g);
@@ -168,11 +178,13 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
           if (++st == NS) { st = 0; ph ^= 1; }
         }
       }
+      fjepdl::trigger();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;   // ldmatrix: this lane's key row
   // ldmatrix.trans of the bias tile: lane -> (q row within an 8-block pair, key chunk)
@@ -387,7 +399,7 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
   // dbias staging buffer (warpgroup w, buffer k): staged (count 4: the warpgroup's warps) / read by the reduce (the storer warp)
   auto dbf = [&](int w_, int k) { return bar0 + 16 + 8 * (2 * NS + 2 * w_ + k); };
   auto dbe = [&](int w_, int k) { return bar0 + 16 + 8 * (2 * NS + 4 + 2 * w_ + k); };
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sQD));
     bar_init(bars, 1); bar_init(bars + 1, 8);
@@ -410,6 +422,9 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+    }
+    fjepdl::wait();
+    if (tid == 0) {
       const uint64_t pf_ = l2_pol_first(); (void)pf_;
       int lt = 0, st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
@@ -459,11 +474,13 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
        }
       }
       bulk_wait<0>();
+      fjepdl::trigger();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   int dbu = 0;                                            // this warpgroup's flushes so far (buffer dbu & 1)
@@ -700,6 +717,9 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+    }
+    fjepdl::wait();
+    if (tid == 0) {
       const uint64_t pf_ = l2_pol_first(); (void)pf_;
       int lt = 0, st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
@@ -745,12 +765,16 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
         bulk_wait<0>();
        }
       }
+      fjepdl::trigger();
       bulk_wait<0>();
+      fjepdl::trigger();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   int dbu = 0;
@@ -968,6 +992,9 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
     reg_dealloc<40>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+    }
+    fjepdl::wait();
+    if (tid == 0) {
       int lg = 0, bs = 0, bph = 0, ks = 0, kph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
         int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
@@ -1013,12 +1040,16 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
           arrive(we(j));
         }
       }
+      fjepdl::trigger();
       bulk_wait<0>();
+      fjepdl::trigger();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
   float dq[RW][16], lse[RW][2], dlt[RW][2], s_[32], dp[32], db[32];
@@ -1189,12 +1220,14 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
 
 // dbias += slab 0 + slab 1 + ... (fixed order), 4 elements a thread
 __global__ void __launch_bounds__(256) triattn_slab_sum_kernel(const float4* __restrict__ slab, float4* __restrict__ dst, long n4, int P) {
+  fjepdl::wait();
   for (long i = (long)blockIdx.x * 256 + threadIdx.x; i < n4; i += (long)gridDim.x * 256) {
     float4 a = slab[i];
     for (int p = 1; p < P; ++p) { const float4 v = slab[p * n4 + i]; a.x += v.x; a.y += v.y; a.z += v.z; a.w += v.w; }
     const float4 d = dst[i];
     dst[i] = make_float4(d.x + a.x, d.y + a.y, d.z + a.z, d.w + a.w);
   }
+  fjepdl::trigger();
 }
 
 namespace {
@@ -1211,8 +1244,12 @@ CUtensorMap proj_map(const torch::Tensor& t, uint32_t rows_box, const char* what
 // dbias += the slabs in ascending order
 void sum_slabs(const torch::Tensor& slab, torch::Tensor& dbias, long P, int sms) {
   const long n4 = dbias.numel() / 4;
-  triattn_slab_sum_kernel<<<(int)std::min<long>((n4 + 255) / 256, sms * 8), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const float4*>(slab.data_ptr<float>()), reinterpret_cast<float4*>(dbias.data_ptr<float>()), n4, (int)P);
+  using Fn = void (*)(const float4*, float4*, long, int);
+  C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(), static_cast<Fn>(triattn_slab_sum_kernel),
+                                dim3((int)std::min<long>((n4 + 255) / 256, sms * 8)), dim3(256), 0,
+                                at::cuda::getCurrentCUDAStream(),
+                                reinterpret_cast<const float4*>(slab.data_ptr<float>()),
+                                reinterpret_cast<float4*>(dbias.data_ptr<float>()), n4, (int)P));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
@@ -1221,8 +1258,9 @@ void sum_slabs(const torch::Tensor& slab, torch::Tensor& dbias, long P, int sms)
 // the slabs are read once: with the hints on (l4) evict-first, so the sum does not keep them (evict_last from the reduces) in L2 for the next kernels
 #define SLAB_LD(p) (l4 ? __ldcs(p) : *(p))
 __global__ void __launch_bounds__(256) triattn_slab_sum_kernel(const float4* __restrict__ slab, float4* __restrict__ out, int P, long n4, int l4) {
+  fjepdl::wait();
   const long i = (long)blockIdx.x * 256 + threadIdx.x;
-  if (i >= n4) return;
+  if (i >= n4) { fjepdl::trigger(); return; }
   float4 a = SLAB_LD(&slab[i]);
   int p = 1;
   for (; p + 3 < P; p += 4) {                              // four loads in flight, added in slab order
@@ -1234,14 +1272,19 @@ __global__ void __launch_bounds__(256) triattn_slab_sum_kernel(const float4* __r
   }
   for (; p < P; ++p) { const float4 b = SLAB_LD(&slab[(long)p * n4 + i]); a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w; }
   out[i] = a;
+  fjepdl::trigger();
 }
 
 // dbias := the sum of the P slabs (overwritten: no zero fill of dbias, no add)
 static void slab_sum(const torch::Tensor& slab, torch::Tensor& dbias, long P, int l4) {
   const long n4 = dbias.numel() / 4;
   TORCH_CHECK(dbias.numel() % 4 == 0, "dbias elements % 4");
-  triattn_slab_sum_kernel<<<(int)((n4 + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const float4*>(slab.data_ptr<float>()), reinterpret_cast<float4*>(dbias.data_ptr<float>()), (int)P, n4, l4);
+  using Fn = void (*)(const float4*, float4*, int, long, int);
+  C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(), static_cast<Fn>(triattn_slab_sum_kernel),
+                                dim3((int)((n4 + 255) / 256)), dim3(256), 0,
+                                at::cuda::getCurrentCUDAStream(),
+                                reinterpret_cast<const float4*>(slab.data_ptr<float>()),
+                                reinterpret_cast<float4*>(dbias.data_ptr<float>()), (int)P, n4, l4));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1285,9 +1328,11 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_kv_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, kv::SMEM)); attr = true; }
   const long ntasks = B * H * ((N + kv::KR - 1) / kv::KR) * (S / kv::BK);
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
-  triattn_bwd_kv_sm90<<<grid, kv::THREADS, kv::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm,
-      lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dk), bf16p(dv), (long)dk.stride(2));
+  C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_kv_sm90, dim3(grid), dim3(kv::THREADS), kv::SMEM,
+                                at::cuda::getCurrentCUDAStream(),
+                                (int)N, (int)H, (int)S, (int)ntasks, (float)(scale * 1.4426950408889634), (float)scale,
+                                qm, dm, km, vm, bm, lse.data_ptr<float>(), delta.data_ptr<float>(),
+                                bf16p(dk), bf16p(dv), (long)dk.stride(2)));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dk, dv};
 }
@@ -1327,13 +1372,15 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     const long ntw = tiles * Pw;
     auto launch = [&](auto kern) {
       C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      kern<<<(int)std::min<long>(ntw, sms0), qw::THREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
-          (int)N, (int)H, (int)S, (int)ntw, (int)Pw, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qmw, dmw, kmw, vmw, bmw, dbw,
-          lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
+      C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), kern, dim3((int)std::min<long>(ntw, sms0)), dim3(qw::THREADS), smem,
+                                    at::cuda::getCurrentCUDAStream(),
+                                    (int)N, (int)H, (int)S, (int)ntw, (int)Pw, (long)(B * H * S),
+                                    (float)(scale * 1.4426950408889634), (float)scale, qmw, dmw, kmw, vmw, bmw, dbw,
+                                    lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     if (rn == 5) launch(triattn_bwd_qw_sm90<5>); else launch(triattn_bwd_qw_sm90<3>);
-    if (Pw > 1) sum_slabs(slabw, dbias, Pw, sms0);
+    if (Pw > 1) { if (fresh) slab_sum(slabw, dbias, Pw, 0); else sum_slabs(slabw, dbias, Pw, sms0); }
     return dq;
   }
   if (TB_Q8 >= 2 || (TB_Q8 == 1 && S >= 512)) {
@@ -1362,11 +1409,13 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     static bool attr8 = false;
     if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
     const long nt8 = tiles8 * P8;
-    triattn_bwd_q8_sm90<<<(int)std::min<long>(nt8, sms), q8::THREADS, q8::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-        (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
-        lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
+    C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8::THREADS), q8::SMEM,
+                                  at::cuda::getCurrentCUDAStream(),
+                                  (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                  (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+                                  lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (P8 > 1) sum_slabs(slab8, dbias, P8, (int)sms);
+    if (P8 > 1) { if (fresh) slab_sum(slab8, dbias, P8, (l2h >> 2) & 1); else sum_slabs(slab8, dbias, P8, (int)sms); }
     return dq;
   }
   CUtensorMap qm = proj_map(q, qk::BQ, "q"), dm = proj_map(dout, qk::BQ, "dout"), km = proj_map(k, qk::BK, "k"), vm = proj_map(v, qk::BK, "v");
@@ -1383,9 +1432,9 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, qk::SMEM)); attr = true; }
   const long ntasks = tiles * P;
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
-  triattn_bwd_q_sm90<<<grid, qk::THREADS, qk::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q_sm90, dim3(grid), dim3(qk::THREADS), qk::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)N, (int)H, (int)S, (int)ntasks, (int)P, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
-      lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2));
+      lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (P > 1) { if (fresh) slab_sum(slab_buf, dbias, P, (l2h >> 2) & 1); else dbias.add_(slab_buf.sum(0)); }   // fixed-order sum of the slabs (dbias arrives zeroed unless fresh)
   return dq;

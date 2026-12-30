@@ -6,8 +6,18 @@
 //         bias operand, head-major.
 #include <torch/extension.h>
 #include <cuda_fp16.h>
+#include <cstdlib>
 #include "sm90.cuh"
+#include "../../../_pdl.cuh"
 using namespace sm90;
+
+namespace {
+inline bool mod_pdl_on(long L = 128) {
+  const char* v = std::getenv("FJE_TRIATTN_MOD_PDL");
+  if (v) return !(v[0] == '0' && v[1] == '\0');
+  return L <= 128;
+}
+}  // namespace
 
 namespace {
 constexpr int C = 128;                                    // d_pair
@@ -83,7 +93,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8: every consumer warp holds its fragments
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid < 2 * C) gb[tid] = tid < C ? LNW[tid] : LNB[tid - C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
@@ -95,8 +105,10 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
+    if (tid == 0) { prefetch_map(&xmap); prefetch_map(&wmap); prefetch_map(&wbmap); }
+    fjepdl::wait();
     if (tid == 0) {
-      prefetch_map(&xmap); prefetch_map(&wmap); prefetch_map(&wbmap);
+      fjepdl::trigger();
       expect_tx(wf, (WT + WBT) * 2);
       for (int kh = 0; kh < 2; ++kh) {
         for (int nb = 0; nb < 2; ++nb) load_2d(&wmap, sW + (kh * 4 * C + nb * 256) * 64 * 2, wf, kh * 64, nb * 256);
@@ -114,6 +126,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
@@ -360,7 +373,7 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8: every consumer warp is done with the stage
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (GLN && tid < 2 * C) gbeta[tid] = tid < C ? LNW[tid] : LNB[tid - C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
@@ -380,6 +393,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
         load_2d(&wmap, sW + kh * C * 128, wf, kh * 64, 0);
         if (GLN) load_2d(&wgmap, sWg + kh * C * 128, wf, kh * 64, 0);
       }
+      fjepdl::wait();
+      fjepdl::trigger();
       int st = 0, ph = 0;
       for (int bi = blockIdx.x / (L / BM); bi < ntiles / (L / BM); bi += gridDim.x / (L / BM)) {   // fixed j block per CTA
         const int t = bi * (L / BM) + (int)blockIdx.x % (L / BM);
@@ -391,6 +406,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
             load_pair(maps[a], sX + ((st * NA + a) * XT + kh * BM * 64) * 2, xf(st), kh * 64, t * BM, L, a == NA - 1 ? tr == 1 : a == NA - 2 ? tr == 2 : 0);
         if (++st == NX) { st = 0; ph ^= 1; }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
@@ -399,6 +416,7 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
+  fjepdl::wait();
   // the dropout scale of this lane's rows, cached: a CTA keeps one j block, and drop depends on (b, j) only
   uint32_t dfr[16][2];
   long dfb = -1;
@@ -585,7 +603,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
     bar_init(bars, 1);
@@ -596,8 +614,10 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
+    if (tid == 0) { prefetch_map(&dymap); prefetch_map(&gmap); prefetch_map(&omap); prefetch_map(&wmap); }
+    fjepdl::wait();
     if (tid == 0) {
-      prefetch_map(&dymap); prefetch_map(&gmap); prefetch_map(&omap); prefetch_map(&wmap);
+      fjepdl::trigger();
       expect_tx(wf, C * C * 2);
       for (int kh = 0; kh < 2; ++kh) load_2d(&wmap, sW + kh * C * 128, wf, kh * 64, 0);
       int st = 0, ph = 0;
@@ -621,6 +641,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
   float dwo[64];
 #pragma unroll
   for (int i = 0; i < 64; ++i) dwo[i] = 0.f;
+  fjepdl::wait();
   wait(wf, 0);
   uint32_t dfr[16][2];                                   // the cached dropout scale (see tri_tail_sm90)
   long dfb = -1;
@@ -775,7 +796,7 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
   auto rf = [&](int s) { return bar0 + 8 + 8 * (2 * NX + s); };
   auto re = [&](int s) { return bar0 + 8 + 8 * (2 * NX + NR + s); };        // count 2 (one per consumer warpgroup)
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   for (int i = tid; i < (NH + 1) * C; i += THREADS) prm[i] = i < NH * C ? WB[i] : LNW[i - NH * C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (bar0 - sW));
@@ -958,7 +979,7 @@ __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
   const uint32_t sX = sa(smb), sOnes = sX + NX * 3 * XT * 2, sDBT = sOnes + 8 * C * 2, bar0 = sDBT + 8 * C * 2;
   auto xf = [&](int s) { return bar0 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 * (NX + s); };                     // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const int pair = blockIdx.x & 1, splits = gridDim.x >> 1, split = blockIdx.x >> 1;
   for (int i = tid; i < 8 * C; i += THREADS) {             // ones | db^T (rows 0..3 hi, 4..7 lo, rewritten every tile)
     reinterpret_cast<uint16_t*>(smb + (sOnes - sX))[i] = 0x3F80u;
@@ -1117,6 +1138,8 @@ __global__ void __launch_bounds__(256) tri_grad_reduce(const float* __restrict__
   const int x = threadIdx.x & 31, y = threadIdx.x >> 5;
   const long i = (long)blockIdx.x * 32 + x;
   const long NM = 4L * C * C, NV = 8L * C + NH;
+  fjepdl::wait();
+  if (threadIdx.x == 0) fjepdl::trigger();
   float s = 0.f;
   if (i < NM) {
     const int t = (int)(i / (C * C)); const long e = i - (long)t * C * C;
@@ -1157,6 +1180,8 @@ __global__ void __launch_bounds__(256) tri_param_finish(const float* __restrict_
     const __nv_bfloat16* __restrict__ W4, const float* __restrict__ LNW, const float* __restrict__ LNB, const float* __restrict__ WBF,
     Outs<OutT> O, const float* __restrict__ DWO) {
   const int tid = threadIdx.x;
+  fjepdl::wait();
+  if (tid == 0) fjepdl::trigger();
   if (blockIdx.x >= 64 + C) {                      // blocks 192..207: gate_bwd's dWo fp32 -> the parameters' dtype
     const int i0 = (blockIdx.x - 64 - C) * 1024;
     for (int i = tid; i < 1024; i += 256) st_out(O.wo + i0 + i, DWO[i0 + i]);
@@ -1298,7 +1323,7 @@ __global__ void __launch_bounds__(fw::THREADS, 1) tri_front_wide_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 24 + 8 * s; };                       // count 4: every warp of the consumer holds its fragments
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const int grp = blockIdx.x & 3, G = gridDim.x >> 2, idx = blockIdx.x >> 2;
   constexpr int NS = 4 * CW + HB;                          // FOLD: S1 [NS] | S0 [NS]; entries = the q |
                                                            // k | v | g output columns, then the heads
@@ -1571,7 +1596,7 @@ __device__ __forceinline__ void hw_head(
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
   auto rf = [&](int s) { return bar0 + 8 + 8 * (2 * NX + s); };
   auto re = [&](int s) { return bar0 + 8 + 8 * (2 * NX + NR + s); };        // count 2 (one per consumer warpgroup)
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   for (int i = tid; i < (NH + 1) * C; i += THREADS) prm[i] = i < NH * C ? WB[i] : LNW[i - NH * C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (bar0 - sW));
@@ -1591,6 +1616,8 @@ __device__ __forceinline__ void hw_head(
       expect_tx(wf, 4 * C * C * 2);
       for (int kh = 0; kh < 2; ++kh)
         for (int nb = 0; nb < 2; ++nb) load_2d(&wmap, sW + (kh * 4 * C + nb * 256) * 128, wf, kh * 64, nb * 256);
+      fjepdl::wait();
+      fjepdl::trigger();
       int xs = 0, xph = 0, rs = 0, rph = 0;
       for (int t = 2 * idx + role, u = 0; t < ntiles; t += 2 * G, ++u) {
         hw_lag(SYNC, idx, u);
@@ -1615,6 +1642,8 @@ __device__ __forceinline__ void hw_head(
           if (++rs == NR) { rs = 0; rph ^= 1; }
         }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
@@ -1623,6 +1652,7 @@ __device__ __forceinline__ void hw_head(
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
+  fjepdl::wait();
   int xs = 0, xph = 0, rs = 0, rph = 0;
   for (int t = 2 * idx + role; t < ntiles; t += 2 * G) {
     // + the bias projection's share, fp32: db of this lane's two rows (4 heads each)
@@ -1751,7 +1781,7 @@ __device__ __forceinline__ void hw_wgrad(
   const uint32_t sX = sa(smb), sOnes = sX + NX * 3 * XT * 2, sDBT = sOnes + 8 * C * 2, bar0 = sDBT + 8 * C * 2;
   auto xf = [&](int s) { return bar0 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 * (NX + s); };                     // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const long slot = 2 * idx + pair;
   for (int i = tid; i < 8 * C; i += THREADS) {             // ones | db^T (rows 0..3 hi, 4..7 lo, rewritten every tile)
     reinterpret_cast<uint16_t*>(smb + (sOnes - sX))[i] = 0x3F80u;
@@ -1771,6 +1801,8 @@ __device__ __forceinline__ void hw_wgrad(
       const CUtensorMap* dm[4] = {&d0map, &d1map, &d2map, &d3map};
       const CUtensorMap* maps[3] = {&xmap, dm[2 * pair], dm[2 * pair + 1]};
       for (int a = 0; a < 3; ++a) prefetch_map(maps[a]);
+      fjepdl::wait();
+      fjepdl::trigger();
       int st = 0, ph = 0;
       for (int k = 0, t = 2 * idx; t < ntiles; ++k, t = 2 * (idx + (k >> 1) * G) + (k & 1)) {
         if (!(k & 1)) hw_lag(SYNC, idx, k >> 1);
@@ -1781,11 +1813,14 @@ __device__ __forceinline__ void hw_wgrad(
             load_pair(maps[a], sX + ((st * 3 + a) * XT + kh * BM * 64) * 2, xf(st), kh * 64, t * BM, L, a == 0 ? tr : 0);
         if (++st == NX) { st = 0; ph ^= 1; }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   const int T2 = tid - 128, dh = T2 >> 6, dr = (T2 & 63) * 2;   // db^T writer: head, row pair of the tile
@@ -1983,10 +2018,10 @@ std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, to
   const int ntiles = (int)(R / fr::BM);
   auto kern = qk8 ? (vtp == 2 ? tri_front_sm90<3, 2, true> : tri_front_sm90<3, 1, true>)
              : vtw ? (vtp == 2 ? tri_front_sm90<3, 2> : tri_front_sm90<3, 1>) : gate ? tri_front_sm90<4> : tri_front_sm90<3>;
-  kern<<<std::min(ntiles, num_sms(x.device().index())), fr::THREADS, fr::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), kern, dim3(std::min(ntiles, num_sms(x.device().index()))), dim3(fr::THREADS), fr::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, (float)eps, (float)(1.0 / scale), (int)trans, (int)h16, xm, wm, wbm, lw.data_ptr<float>(), lb.data_ptr<float>(), mp,
       qm, km, vm, gm, bias.data_ptr(), vtw ? reinterpret_cast<unsigned char*>(vt.data_ptr()) : nullptr, vtw ? vinv->data_ptr<float>() : nullptr,
-      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr);
+      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q, k, v, g, bias, vt};
 }
@@ -2052,10 +2087,10 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
   const int jb = (int)(L / tl::BM), grid = std::max(jb, std::min(ntiles, num_sms(x.device().index())) / jb * jb);   // a multiple of the j blocks
   // the update-only form is its own instantiation: the residual form (RES = true) is the kernel it always was
   auto tail = update ? (gln ? tri_tail_sm90<true, false> : tri_tail_sm90<false, false>) : (gln ? tri_tail_sm90<true, true> : tri_tail_sm90<false, true>);
-  tail<<<grid, tl::THREADS, gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tail, dim3(grid), dim3(tl::THREADS), gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, tr,
       bo.has_value() ? bo->data_ptr<float>() : nullptr, gb.has_value() ? gb->data_ptr<float>() : nullptr, gm, om, xm, wm, ym, wgm,
-      gln ? lnw->data_ptr<float>() : nullptr, gln ? lnb->data_ptr<float>() : nullptr, (float)eps);
+      gln ? lnw->data_ptr<float>() : nullptr, gln ? lnb->data_ptr<float>() : nullptr, (float)eps));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -2086,9 +2121,9 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
   const int ntiles = (int)(R / gb::BM);
   const int jb = (int)(L / gb::BM), grid = std::max(jb, std::min(ntiles, num_sms(dy.device().index())) / jb * jb);
   auto dwo = torch::empty({grid, C * C}, opt.dtype(torch::kFloat32));
-  tri_gate_bwd_sm90<<<grid, gb::THREADS, gb::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tri_gate_bwd_sm90, dim3(grid), dim3(gb::THREADS), gb::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, (int)trans, ym, gm, om, wm, dom, dgm, sm_,
-      delta.data_ptr<float>(), dwo.data_ptr<float>(), (int)want_seed);
+      delta.data_ptr<float>(), dwo.data_ptr<float>(), (int)want_seed));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dO, dG, delta, want_seed ? seed : torch::empty({0}, opt), dwo};
 }
@@ -2126,8 +2161,9 @@ std::vector<torch::Tensor> wgrad_finish(torch::Tensor slots, int splits, torch::
   auto fopt = slots.options();
   auto mt = torch::empty({4L * C * C}, fopt), vec = torch::empty({8L * C + NH}, fopt), dwo32 = torch::empty({C * C}, fopt);
   const long nred = 4L * C * C + 8L * C + NH + C * C;
-  tri_grad_reduce<<<(int)((nred + 31) / 32), 256, 0, stream>>>(slots.data_ptr<float>(), splits, dwo_part.data_ptr<float>(),
-      (int)(dwo_part.numel() / (C * C)), mt.data_ptr<float>(), vec.data_ptr<float>(), dwo32.data_ptr<float>());
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_grad_reduce, dim3((int)((nred + 31) / 32)), dim3(256), 0, stream,
+      slots.data_ptr<float>(), splits, dwo_part.data_ptr<float>(),
+      (int)(dwo_part.numel() / (C * C)), mt.data_ptr<float>(), vec.data_ptr<float>(), dwo32.data_ptr<float>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto lw = lnw.to(torch::kFloat32).contiguous(), lb = lnb.to(torch::kFloat32).contiguous(), wbf = wb.to(torch::kFloat32).contiguous();
   auto oopt = fp32_out ? w4.options().dtype(torch::kFloat32) : w4.options();
@@ -2137,13 +2173,15 @@ std::vector<torch::Tensor> wgrad_finish(torch::Tensor slots, int splits, torch::
   if (fp32_out) {
     Outs<float> O{{o8[0].data_ptr<float>(), o8[1].data_ptr<float>(), o8[2].data_ptr<float>(), o8[3].data_ptr<float>()}, o8[4].data_ptr<float>(),
                   o8[5].data_ptr<float>(), o8[6].data_ptr<float>(), o8[7].data_ptr<float>()};
-    tri_param_finish<float><<<64 + C + 16, 256, 0, stream>>>(mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
-        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>());
+    C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_param_finish<float>, dim3(64 + C + 16), dim3(256), 0, stream,
+        mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
+        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>()));
   } else {
     Outs<__nv_bfloat16> O{{bf16ptr(o8[0]), bf16ptr(o8[1]), bf16ptr(o8[2]), bf16ptr(o8[3])}, bf16ptr(o8[4]), bf16ptr(o8[5]), bf16ptr(o8[6]),
                           bf16ptr(o8[7])};
-    tri_param_finish<__nv_bfloat16><<<64 + C + 16, 256, 0, stream>>>(mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
-        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>());
+    C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_param_finish<__nv_bfloat16>, dim3(64 + C + 16), dim3(256), 0, stream,
+        mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
+        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>()));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {o8[0], o8[1], o8[2], o8[3], o8[4], o8[5], o8[6], o8[7]};
@@ -2203,9 +2241,9 @@ std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch:
   const int ntiles = (int)(R / hb::BM), G = std::max(1, std::min(ntiles / 2, num_sms(x.device().index()) / 4));   // ntiles is even (L % 128 == 0)
   auto slots = torch::empty({2L * G * wg::SLOT}, x.options().dtype(torch::kFloat32));
   auto sync = torch::zeros({G}, x.options().dtype(torch::kInt32));
-  tri_hw_bwd_sm90<<<4 * G, hb::THREADS, HW_SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tri_hw_bwd_sm90, dim3(4 * G), dim3(hb::THREADS), HW_SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, wm, ym, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>(),
-      slots.data_ptr<float>(), sync.data_ptr<int>());
+      slots.data_ptr<float>(), sync.data_ptr<int>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto g = wgrad_finish(slots, G, w4, wbf, lw, lnb, dwo_part, fp32_out);
   return {dpair, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]};

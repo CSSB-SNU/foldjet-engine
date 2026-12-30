@@ -802,6 +802,23 @@ def inference_wide(
 
 
 @functools.lru_cache(maxsize=None)
+def _core_train_cf():
+    """BF16 + FP32-softmax + base-2 LSE training forward cores derived from colabfold-cuda (shortBias200 / 3-row stream)."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_train_cf_v1",
+        sources=[str(_SRC / "triattn_train_cf_sm90.cu")],
+        extra_cuda_cflags=[*_flags()],
+        verbose=True,
+    )
+
+
+#: Route H100 training forward (L <= TRAIN_CF_MAX_L) through colabfold-cuda-derived BF16+LSE cores (FJE_TRIATTN_TRAIN_CF=0 disables for A/B).
+TRAIN_CF_CORE = os.environ.get("FJE_TRIATTN_TRAIN_CF", "1") != "0"
+TRAIN_CF_MAX_L = int(os.environ.get("FJE_TRIATTN_TRAIN_CF_MAX_L", "256"))
+
+
+@functools.lru_cache(maxsize=None)
 def _bwd(defs: tuple[str, ...] = ()):
     """The core backward kernels (delta, key side, query side); `defs` = extra -D knobs (experiments)."""
     ensure_cuda_home()
@@ -866,7 +883,14 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     if flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, H, D)
-    o, lse, _, _ = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
+    if TRAIN_CF_CORE and L <= TRAIN_CF_MAX_L and L % 64 == 0 and B <= 64 and q.dtype == torch.bfloat16:
+        cf = _core_train_cf()
+        if L <= 256:
+            o, lse = cf.triattn_short_train(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need, None, False)
+        else:
+            o, lse = cf.triattn_stream_train(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need, None, False)
+    else:
+        o, lse, _, _ = _core().triattn_fwd(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)
     drop = drop if drop is not None else empty.bfloat16()
     out = m.tri_tail(g, o.view(-1, C), x, wo16, drop, L, trans)
     if not SHARE_PACK:
