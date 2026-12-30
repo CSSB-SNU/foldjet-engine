@@ -61,6 +61,14 @@ def _gpu_info() -> dict[str, Any]:
     return {"available": True, "devices": devices}
 
 
+def _first_env(keys: Sequence[str]) -> str | None:
+    for key in keys:
+        value = os.environ.get(key)
+        if value:
+            return value
+    return None
+
+
 def _header_status() -> dict[str, str | None]:
     from foldjet_engine.kernels import _headers
 
@@ -70,7 +78,7 @@ def _header_status() -> dict[str, str | None]:
     }
     out: dict[str, str | None] = {}
     for name, pkg in _headers.PACKAGES.items():
-        found = next((os.environ[k] for k in env_overrides.get(name, ()) if os.environ.get(k)), None)
+        found = _first_env(env_overrides.get(name, ()))
         if found is None:
             local_path = _headers.local(pkg)
             found = str(local_path) if local_path is not None else None
@@ -116,6 +124,8 @@ def _recommendations(report: dict[str, Any]) -> list[str]:
             "Prebuilt kernel wheels target Linux x86_64 + CPython 3.12 + torch 2.13 cu129; "
             "kernels will JIT-compile on first use (requires matching nvcc and g++ 9-13)."
         )
+        if any(path is None for path in report["headers"].values()):
+            tips.append("Run 'foldjet-engine headers --fetch' to pre-cache CUTLASS/MathDx headers for JIT builds.")
     for dev in gpu["devices"]:
         extra = dev["prebuilt_extra"]
         if extra is None:
@@ -128,9 +138,10 @@ def _recommendations(report: dict[str, Any]) -> list[str]:
                 f'Prebuilt kernels for GPU {dev["index"]} ({dev["name"]}) are not yet installed/cached. '
                 f'Install ahead of time with: pip install "foldjet-engine[{extra}]"'
             )
-    if report["toolchain"]["nvcc"] is None and not all(
+    all_prebuilt_ready = all(
         d["prebuilt_installed"] or d["prebuilt_cached"] for d in gpu["devices"] if d["prebuilt_extra"] is not None
-    ):
+    )
+    if report["toolchain"]["nvcc"] is None and not all_prebuilt_ready:
         tips.append("nvcc not found in PATH: JIT compilation fallback will fail without a CUDA toolkit.")
     return tips
 
@@ -275,6 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="foldjet-engine",
         description="Inspect GPUs, prebuilt kernel wheels, headers, and available foldjet-engine modules.",
     )
+    version = _package_version("foldjet-engine") or _wheels.VERSION
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {version}")
     parser.set_defaults(func=_cmd_doctor, json=False, strict=False)
     sub = parser.add_subparsers(dest="command")
 

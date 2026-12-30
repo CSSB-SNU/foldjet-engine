@@ -117,8 +117,7 @@ class InitType(Enum):
         self.value(data)
 
 
-class BackendUnsupported(RuntimeError):
-    """A backend was asked for a call outside its stated range. Raised, never silently replaced by another backend."""
+from foldjet_engine.errors import BackendUnsupported
 
 
 class _EngineFP8Forward:

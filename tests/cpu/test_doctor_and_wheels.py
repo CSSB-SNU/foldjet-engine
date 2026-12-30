@@ -69,3 +69,8 @@ def test_doctor_report_and_cli(capsys):
     assert doctor.main(["headers", "--json"]) == 0
     h_parsed = json.loads(capsys.readouterr().out)
     assert "cutlass" in h_parsed
+
+    with pytest.raises(SystemExit) as exc_ver:
+        doctor.main(["--version"])
+    assert exc_ver.value.code == 0
+    assert "foldjet-engine" in capsys.readouterr().out

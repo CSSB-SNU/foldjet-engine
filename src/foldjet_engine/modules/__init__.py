@@ -8,6 +8,8 @@ programmatically, or run ``foldjet-engine modules`` from the CLI. See ``docs/mod
 the full per-module API reference.
 """
 
+from typing import TypeGuard
+
 from foldjet_engine.errors import KernelBuildError
 from foldjet_engine.modules.atom_dit import (
     AtomDiT,
@@ -191,13 +193,17 @@ __all__ = [
 ]
 
 
+def _is_backend_module(obj: object) -> TypeGuard[type[BackendModule]]:
+    return isinstance(obj, type) and issubclass(obj, BackendModule) and obj is not BackendModule
+
+
 def describe_modules() -> dict[str, tuple[str, ...]]:
     """Return ``{class_name: backends_tuple}`` for every exported :class:`BackendModule`."""
     out: dict[str, tuple[str, ...]] = {}
     ns = globals()
     for name in sorted(__all__):
         obj = ns.get(name)
-        if isinstance(obj, type) and issubclass(obj, BackendModule) and obj is not BackendModule:
+        if _is_backend_module(obj):
             out[name] = tuple(obj.backends)
     return out
 
@@ -218,7 +224,7 @@ def get_module(name: str) -> type[BackendModule]:
     """Look up an exported :class:`BackendModule` class by name, suggesting close matches on typos."""
     ns = globals()
     obj = ns.get(name)
-    if isinstance(obj, type) and issubclass(obj, BackendModule) and obj is not BackendModule:
+    if _is_backend_module(obj):
         return obj
     import difflib
 

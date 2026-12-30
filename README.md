@@ -5,6 +5,8 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0%20%2F%20BSD--3--Clause-green?style=flat-square)](LICENSE)
 
+[Install](#install) · [Quick Usage](#quick-usage) · [Results](#results) · [Modules](#modules) · [Docs](docs/README.md)
+
 > Latest version and changes: [Releases](https://github.com/CSSB-SNU/foldjet-engine/releases) · [CHANGELOG.md](CHANGELOG.md).
 > To reproduce the FoldJet bioRxiv preprint, use [foldjet-engine 1.0.2](https://github.com/CSSB-SNU/foldjet-engine/releases/tag/foldjet-engine-v1.0.2) with [FoldJet v0.1.0](https://github.com/CSSB-SNU/foldjet/releases/tag/v0.1.0).
 
@@ -24,10 +26,8 @@ pip install foldjet-engine                  # kernels for your GPU are fetched o
 foldjet-engine doctor                       # check GPU, prebuilt kernel wheels, headers, and ready backends
 ```
 
-Python >= 3.10, PyTorch >= 2.8, Triton >= 3.3, Linux x86-64. On CPython 3.12 with torch 2.13 / CUDA 12.9 the four cards below have prebuilt
-kernels and nothing compiles: one wheel per card, installed by the card's extra or fetched on first use; elsewhere a CUDA kernel is compiled on first use (needs an `nvcc`
-matching torch's CUDA). Other extras: `baselines` (cuEquivariance, for the `cueq` backend), `flash` (FlashAttention-4), `dev`.
-Details, offline header setup and troubleshooting: [docs/install.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/install.md).
+- **Requirements**: Linux x86-64, Python ≥ 3.10, PyTorch ≥ 2.8, Triton ≥ 3.3. Prebuilt kernels ship for CPython 3.12 + torch 2.13 / CUDA 12.9 (no compilation needed); other builds JIT-compile on first use (matching `nvcc` required).
+- **Optional extras**: `baselines` (`cueq`), `flash` (FlashAttention-4), `dev`. See [docs/install.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/install.md) for offline headers and troubleshooting.
 
 ## Supported cards
 
@@ -47,8 +47,8 @@ Every target shape of every class (the requirement tables) has a current accurac
 
 ```python
 import torch
+from foldjet_engine.errors import BackendUnsupported
 from foldjet_engine.modules import TriangleMultiplication
-from foldjet_engine.modules import BackendUnsupported
 
 ref = TriangleMultiplication(128).cuda().eval()              # backend="pytorch": the reference (same math, eager)
 tri = TriangleMultiplication(128, backend="cuda").cuda().eval()
@@ -74,6 +74,26 @@ builds that model's class (`TRIANGLE_MULTIPLICATION_MODELS`, `TOKEN_DIT_MODELS`;
 Mixed precision as the models run it (`master` in the requirements): fp32 parameters, bf16 activations, forward under
 `torch.autocast("cuda", torch.bfloat16)`; call `set_master_weights()` on a `MasterWeights` module after a bulk bf16 cast.
 
+## Results
+
+Per-module geometric-mean speedup vs the `pytorch` reference (eager PyTorch in the same CUDA graph, TF32 allowed). Full per-card tables and L / D sweeps are in each card's benchmark README.
+
+| | H100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md)) | A100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md)) |
+|---|---|---|
+| all classes | ![H100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/h100_sm90/summary.svg) | ![A100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/a100_sm80/summary.svg) |
+
+Representative rows (eval / train, Engine CUDA vs PyTorch; in parentheses: Anthropic and cuEquivariance eval speedups):
+
+| class | H100 eval | H100 train | A100 eval | A100 train |
+|---|---|---|---|---|
+| TriangleMultiplication | 9.76x (4.64x, 3.39x) | 8.67x | 7.63x (5.44x, 3.74x) | 6.21x |
+| TriangleAttention | 12.57x (6.53x, 3.11x) | 6.59x | 10.36x (5.49x, 3.19x) | 5.85x |
+| Transition | 4.37x (2.62x, —) | 3.14x | 3.56x (2.47x, —) | 2.52x |
+| AttentionPairBias | 4.54x (1.55x, 0.93x) | 3.41x | 4.33x (1.57x, 0.94x) | 2.28x |
+| TokenDiTProtenix | 3.56x (1.22x, 1.02x) | 2.50x | 2.54x (1.19x, 0.84x) | 1.73x |
+| AtomDiTOpenFold3 | 5.29x (1.19x, —) | 2.78x | 4.74x (1.21x, —) | 2.82x |
+| PairformerBlock | 12.83x (8.24x, —) | 7.84x | 9.57x (6.92x, —) | 6.19x |
+
 ## Backends
 
 | backend | what | accuracy rule |
@@ -93,7 +113,7 @@ each class ([docs/modules.md](https://github.com/CSSB-SNU/foldjet-engine/blob/ma
 
 ## Modules
 
-All 41 `BackendModule` classes live in `foldjet_engine.modules` (run `foldjet-engine modules` or see [docs/module_reference.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/module_reference.md) for the full constructor/shape reference):
+41 `BackendModule` classes are exported from `foldjet_engine.modules` (design models live in their named subpackages below). Run `foldjet-engine modules` or see [docs/module_reference.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/module_reference.md) for full constructor/shape signatures:
 
 | family | key classes | used by |
 |---|---|---|
@@ -102,32 +122,7 @@ All 41 `BackendModule` classes live in `foldjet_engine.modules` (run `foldjet-en
 | **Norms & Transitions** | `LayerNorm`, `RMSNorm`, `Transition`, `ConditionedTransition` | All predictors & design models |
 | **Token & Atom DiT** | `TokenDiT(model=...)`, `AtomDiT(model=...)`, `SWAAtomTransformer`, `InputFeatureEmbedder` | AF3, Boltz-2, Chai-1, ESMFold2, OpenDDE, OpenFold3, Protenix, RF3 |
 | **Diffusion & Loss** | `AugmentNoise`, `AlignEuler`, `PoolAtoms`, `SmoothLddtLoss`, `PairEmbed*`, `TokenPairInit` | AF3-style samplers, La-Proteina |
-| **Protein Design** | `ProteinMPNN`, `LigandMPNN`, `RFD4Trunk`, `ESMIF1`, `APNovoDenoiser` | ProteinMPNN, LigandMPNN, RFD4, ESM-IF1, AP-Novo |
-
-## Results
-
-Per-module speed, geometric mean over each class's requirement cases of the speedup vs the `pytorch` reference (the engine's
-reference implementation, eager PyTorch kernels in the same CUDA graph, TF32 allowed, not `torch.compile`d), from the speed tokens.
-Each card's README has the full table, the AF3-only table and per-class L / D sweeps.
-
-| | H100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/h100_sm90/README.md)) | A100 ([summary](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/a100_sm80/README.md)) |
-|---|---|---|
-| all classes | ![H100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/h100_sm90/summary.svg) | ![A100 summary](https://github.com/CSSB-SNU/foldjet-engine/raw/main/benchmarks/a100_sm80/summary.svg) |
-
-A few rows (eval / train, Engine CUDA vs PyTorch; in brackets the Anthropic and cuEquivariance eval speedups vs PyTorch):
-
-| class | H100 eval | H100 train | A100 eval | A100 train |
-|---|---|---|---|---|
-| TriangleMultiplication | 9.76x (4.64x, 3.39x) | 8.67x | 7.63x (5.44x, 3.74x) | 6.21x |
-| TriangleAttention | 12.57x (6.53x, 3.11x) | 6.59x | 10.36x (5.49x, 3.19x) | 5.85x |
-| Transition | 4.37x (2.62x, —) | 3.14x | 3.56x (2.47x, —) | 2.52x |
-| AttentionPairBias | 4.54x (1.55x, 0.93x) | 3.41x | 4.33x (1.57x, 0.94x) | 2.28x |
-| TokenDiTProtenix | 3.56x (1.22x, 1.02x) | 2.50x | 2.54x (1.19x, 0.84x) | 1.73x |
-| AtomDiTOpenFold3 | 5.29x (1.19x, —) | 2.78x | 4.74x (1.21x, —) | 2.82x |
-| PairformerBlock | 12.83x (8.24x, —) | 7.84x | 9.57x (6.92x, —) | 6.19x |
-
-These are module-level numbers on the requirement shapes, not end-to-end model speedups. Accuracy: every engine-backend accuracy token
-of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`, `light`, `err_backend`, `err_pytorch`, `tol`).
+| **Protein Design** | `RFD4Trunk`, `mpnn.{ProteinMPNN, LigandMPNN}`, `esm_if1.ESMIF1`, `apnovo.APNovoDenoiser` | ProteinMPNN, LigandMPNN, RFD4, ESM-IF1, AP-Novo |
 
 ## Documentation
 
@@ -143,28 +138,29 @@ of both cards is in `src/foldjet_engine/judge/tokens/<card>/` (`kind: accuracy`,
 | measure, issue judge tokens, know what must be re-measured | [docs/measure.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/measure.md), [docs/judge.md](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/judge.md) |
 | see what changed in a release, or how a release is made | [docs/release-notes/](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/README.md) |
 
-Developing the engine (not needed to use it). On a cluster every Python step runs on a compute node: the measurers need a GPU of the card, the prebuilder and the judge
-a CPU. Short form:
+<details>
+<summary>Developer commands (prebuild, judge, Slurm cycle)</summary>
 
 ```sh
-python -m foldjet_engine.kernels._prebuild --arch sm90a --list     # plan and what is missing (sm80, sm120a, sm100a likewise)
+python -m foldjet_engine.kernels._prebuild --arch sm90a --list     # plan and missing artifacts (sm80, sm120a, sm100a likewise)
 python -m foldjet_engine.judge --gpu h100_sm90 owed                # requirement cases without a current result
 tools/slurm/cycle.sh PLAN_DIR                                       # one plan -> prebuild -> measure -> issue cycle on Slurm
-tools/check.sh                                                      # the gate: ruff, pyright, CPU tests
+tools/check.sh                                                      # repository gate: ruff, pyright, CPU tests
 ```
+
+</details>
 
 ## Repository layout
 
 | path | what |
 |---|---|
-| `src/foldjet_engine/` | the package: `modules/` (the `BackendModule` classes), `kernels/` (kernel families, per-card integrations, build / prebuild / pretune), `requirements/` (what to serve), `measure/` (measurers, plotter), `judge/` (judge, tokens per card) |
-| `src/miniworld_engine/` | the pre-1.0.0 import name: an alias of `foldjet_engine` that warns |
-| `docs/` | documentation ([index](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md)); `h100/` design notes, `b200/` B200 development log, `release-notes/` |
+| `src/foldjet_engine/` | package: `modules/`, `kernels/`, `errors.py`, `wheels.py`, `doctor.py`, `requirements/`, `measure/`, `judge/` |
+| `docs/` | documentation ([index](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md)); `h100/` design notes, `release-notes/` |
 | `benchmarks/` | generated per-card speed figures and tables, the paper's data, experiment records ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/benchmarks/README.md)) |
 | `tests/` | `cpu/` (anywhere) and `gpu/` (per card) pytest suites |
 | `tools/` | the gate, the Slurm judge cycle, benchmark helpers ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/tools/README.md)) |
 | `third_party/` | pins and fetch scripts of the external baselines (upstream trees are not in git) ([README](https://github.com/CSSB-SNU/foldjet-engine/blob/main/third_party/README.md)) |
-| `licenses/` | third-party licence texts and notices |
+| `licenses/` | third-party license texts and notices |
 
 ## Acknowledgements
 
@@ -202,15 +198,11 @@ The engine builds on other people's work:
 
 ## License
 
-`MIT AND Apache-2.0 AND BSD-3-Clause`. The engine's own code is MIT (copyright 2026 Sanggeun Park, `LICENSE`); the code derived
-from Anthropic's uplifting-biomolecular-modeling release, and any file whose header says `SPDX-License-Identifier: Apache-2.0`, is
-Apache-2.0 (with Anthropic's `NOTICE`), and the FlashAttention-3 portions and the
-CUTLASS-instantiated object code in the prebuilt kernels are BSD-3-Clause; the ProteinMPNN and LigandMPNN implementations and the Triton attention kernels carry the MIT notices of ProteinMPNN,
-LigandMPNN and Triton's tutorial; the RFD4-Proteina trunk is BSD-3-Clause, with the MIT and Apache-2.0 notices of the upstream
-modules it restates.
-Details, per-file attributions and the licence texts are in
-[`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). The external release used by the `anthropic` backends is cloned
-locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).
+`MIT AND Apache-2.0 AND BSD-3-Clause`:
+
+- **Own code**: MIT (copyright 2026 Sanggeun Park, [LICENSE](LICENSE)).
+- **Derived code & kernels**: Apache-2.0 (Anthropic `uplifting-biomolecular-modeling` portions), BSD-3-Clause (FlashAttention-3 helpers, CUTLASS-instantiated object code, RFD4-Proteina trunk), and MIT (ProteinMPNN, LigandMPNN, Triton tutorial kernels).
+- **Attributions**: Full per-file notices are in [`licenses/THIRD_PARTY_NOTICES.md`](https://github.com/CSSB-SNU/foldjet-engine/blob/main/licenses/THIRD_PARTY_NOTICES.md). External `anthropic` baseline sources live locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed).
 
 ## Citation
 

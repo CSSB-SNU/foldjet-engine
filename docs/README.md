@@ -12,8 +12,8 @@ prebuilt kernels wheel (B200: two). Other CUDA cards run the `triton` and `pytor
 | [modules.md](modules.md) | the `BackendModule` contract, the backends, selectors, class versions, master weights, `make_inputs` |
 | [module_reference.md](module_reference.md) | every public class (generated from the code): constructor, forward signature and shapes, backends, version, parameters |
 | [init.md](init.md) | parameter initialisation: the init vocabulary, presets (`engine`, `miniworld`, `af3`), the `init:` config block, `apply_init` / `describe_init` |
-| [fp8.md](fp8.md) | the opt-in FP8 (e4m3) inference routes: the user switch is in "The `engine-fp8` backend" and "The lower-level switch"; the rest is a long dated log of the H100 and RTX 5090 routes (B200: [b200/fp8.md](b200/fp8.md)) |
-| [fp8_training.md](fp8_training.md) | the opt-in FP8 training routes (H100; all off by default), with their measurements (a dated log) |
+| [fp8.md](fp8.md) | opt-in FP8 (e4m3) inference routes (`engine-fp8` backend, H100 / RTX 5090; B200: [b200/fp8.md](b200/fp8.md)) |
+| [fp8_training.md](fp8_training.md) | opt-in FP8 training routes on H100 (off by default) |
 | [bias_logits.md](bias_logits.md) | the bias-only token DiT's pair-bias logit precision: `fp32` (default, training) and the opt-in inference mode `bf16` |
 | [env_switches.md](env_switches.md) | every `FOLDJET_ENGINE_*` variable (generated): the few user ones and the development switches, which are not a stable interface |
 
@@ -61,9 +61,9 @@ not measured by the current measurer.
 | LigandMPNN, StreamAddCast, ParallelResidual, the Boltz step-row ops (AtomEncoderIn, AtomTokenPool, AtomGatherAdd, AtomPositionHead), the RFD4 connections, RotaryQK, SwiGLUGate, GeometricAttentionCore, QKNormRotary, AddLayerNorm, ESMIF1DecoderStep, APNovoDenoiser | no design note of their own: the family table in [kernels.md](kernels.md#families), the class pages in [module_reference.md](module_reference.md) and the per-class history in [version_history/](version_history/) |
 
 <details>
-<summary>Internal &amp; historical logs (B200 port logs, rejected diffs, version history)</summary>
+<summary>Internal &amp; historical logs (B200 port logs, rejected diffs, version history, pre-2.5.0 archive)</summary>
 
-Kernel source comments cite these files by path (`docs/b200/<note>.md`, `docs/b200/rejected/*.diff`), so the folder stays where it is. Start with [b200/README.md](b200/README.md) for the per-module B200 notes and [b200/fp8.md](b200/fp8.md) for the B200 FP8 routes; per-class version logs live in [version_history/](version_history/).
+Kernel source comments cite these files by path (`docs/b200/<note>.md`, `docs/b200/rejected/*.diff`), so the folder stays where it is. Start with [b200/README.md](b200/README.md) for the per-module B200 notes and [b200/fp8.md](b200/fp8.md) for the B200 FP8 routes; per-class version logs live in [version_history/](version_history/). Pre-2.5.0 documentation lives in git history (`git show 65f37dc3c^:docs/...`).
 
 </details>
 
@@ -78,8 +78,4 @@ The RTX 5090 and A100 have no separate note folders: the A100 paths are named in
 | [../tools/](../tools/README.md) | the repository gate (`check.sh`), the Slurm judge cycle, benchmark helpers |
 | [../src/foldjet_engine/requirements/README.md](../src/foldjet_engine/requirements/README.md) | the rules of the requirement tables |
 | [../third_party/README.md](../third_party/README.md) | the external baselines (fetch scripts and pins; upstream trees not in git) |
-| [../licenses/THIRD_PARTY_NOTICES.md](../licenses/THIRD_PARTY_NOTICES.md) | licences and per-file attributions |
-
-The documentation from before the 2.5.0 redesign (dispatch, autotune, registry, pass tokens, other GPUs, dated records) described
-systems that no longer exist; it is in git history (`git show 65f37dc3c^:docs/...`, the parent of the commit that removed it). Source
-comments that still name such paths (`docs/gpus/...`, `docs/records/...`) point into that history.
+| [../licenses/THIRD_PARTY_NOTICES.md](../licenses/THIRD_PARTY_NOTICES.md) | licenses and per-file attributions |
