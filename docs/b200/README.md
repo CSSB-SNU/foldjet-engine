@@ -18,7 +18,7 @@ under `triton:b200_sm100` versions. Accuracy follows the engine standard (rms / 
 | class family | note | where the blocker table is |
 |---|---|---|
 | TriangleMultiplication, RF3, Bidirectional | [trimul.md](trimul.md) | "TriMul inference: blockers per case group" (inference); "Gaps" and the S90 training parts (training) |
-| TriangleAttention (all variants) | [triattn.md](triattn.md), [triattn_s90_inf_sol.md](triattn_s90_inf_sol.md) | "TriAttn inference: blockers per case group", "TriAttn training: blockers per case group"; per-case speed-of-light table in `triattn_s90_inf_sol.md` |
+| TriangleAttention (all variants) | [triattn.md](triattn.md) | "TriAttn inference: blockers per case group", "TriAttn training: blockers per case group" |
 | Transition, LayerNorm, RMSNorm, InputFeatureEmbedder | [transition.md](transition.md) | "S90 consolidation ... blockers per case group" (inference); "What bounds the small cases" (timer grid, launch floors) |
 | Atom DiT (local / sliding window), SWAAtomTransformer, ESMFold2 DiT | [atom-dit.md](atom-dit.md) | "Part 4 ... the backward / forward limits measured", "Part 20 ... what bounds the one-sample chain", "Ladder after this round" |
 | Token DiT family, AttentionPairBias | [token-dit.md](token-dit.md) | "Gaps (after round 3 part 3)" |
