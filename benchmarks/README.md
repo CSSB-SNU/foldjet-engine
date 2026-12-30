@@ -6,11 +6,6 @@ Two kinds of folders live here.
 |---|---|---|
 | `h100_sm90/`, `a100_sm80/`, `5090_sm120/` | **generated** | speed figures and tables per card, regenerated from the judge's speed tokens by `foldjet_engine.measure.plot` (below). There is no `b200_sm100/` folder yet. |
 | `paper/` | paper data | the paper's experiments E1-E6: drivers, raw records, CSVs, figures ([paper/README.md](paper/README.md), [PAPER_DATA_SUMMARY.md](paper/PAPER_DATA_SUMMARY.md), [PAPER_PREWORK_STATUS.md](paper/PAPER_PREWORK_STATUS.md)) |
-| `opm_win/` | experiment record | OuterProductMean at large MSA depth on the H100 vs the Anthropic kits: protocol, findings, rejected variants ([README](opm_win/README.md); release 2.5.11; named by a comment in `kernels/integrations/opm_train.py`) |
-| `opm_bigs/` | experiment record | OuterProductMean large-S profiling drivers and their job logs (release 2.5.11) |
-| `msa_depth/` | experiment record | OuterProductMean / MSAPairWeightedAveraging speed at large MSA depth (`bench_msa_depth.py`; release 2.5.11) |
-| `fp8_5090/` | experiment record | RTX 5090 FP8 rate probes and A-B drivers named in [docs/fp8.md](../docs/fp8.md) |
-| `fp8_e2e/` | experiment record | raw table `results_rf3_triattn.txt` named in [docs/fp8.md](../docs/fp8.md) |
 | `bias_logits_modes.py` | experiment driver | speed / memory of the bias-only token DiT logit modes ([docs/bias_logits.md](../docs/bias_logits.md)) |
 
 The experiment records are kept as they were run (paths inside job scripts may name the scratch trees they ran in); nothing in the
