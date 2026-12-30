@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/README.md
+    about: Read the install, module, and FP8 guides before opening an issue.

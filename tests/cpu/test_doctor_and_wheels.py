@@ -39,6 +39,8 @@ def test_modules_discovery_and_typo_hint():
     assert modules.get_module("TriangleMultiplication") is modules.TriangleMultiplication
     with pytest.raises(KeyError, match=r"Did you mean:.*TriangleMultiplication"):
         modules.get_module("TriangleMultiplicaton")
+    with pytest.raises(ValueError, match="Unknown backend"):
+        modules.list_modules("not-a-backend")
 
 
 def test_doctor_report_and_cli(capsys):
@@ -60,3 +62,10 @@ def test_doctor_report_and_cli(capsys):
     assert doctor.main(["modules", "--backend", "cuda", "--json"]) == 0
     m_parsed = json.loads(capsys.readouterr().out)
     assert "TriangleMultiplication" in m_parsed
+
+    assert doctor.main(["modules", "--backend", "bogus"]) == 2
+    assert "Unknown backend" in capsys.readouterr().err
+
+    assert doctor.main(["headers", "--json"]) == 0
+    h_parsed = json.loads(capsys.readouterr().out)
+    assert "cutlass" in h_parsed

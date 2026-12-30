@@ -2,10 +2,12 @@
 
 Usage::
 
-    foldjet-engine doctor [--json]
+    foldjet-engine doctor [--json] [--strict]
     foldjet-engine modules [--backend cuda|triton|pytorch|cueq|anthropic] [--json]
     foldjet-engine wheels [--json]
-    foldjet-engine headers [--fetch [cutlass|mathdx]]
+    foldjet-engine headers [--fetch [cutlass|mathdx]] [--json]
+
+Reported backends in ``doctor`` include ``pytorch``, ``cuda``, ``triton``, ``cueq``, ``flash_attn_4``, and ``anthropic``.
 
 Also runnable via ``python -m foldjet_engine.doctor``.
 """
@@ -17,13 +19,12 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import pathlib
 import platform
 import shutil
 import sys
 from collections.abc import Sequence
 from typing import Any
-
-import torch
 
 from foldjet_engine import wheels as _wheels
 
@@ -38,6 +39,8 @@ def _package_version(name: str) -> str | None:
 
 
 def _gpu_info() -> dict[str, Any]:
+    import torch
+
     if not torch.cuda.is_available():
         return {"available": False, "devices": []}
     devices = []
@@ -75,12 +78,21 @@ def _header_status() -> dict[str, str | None]:
     return out
 
 
+def _has_anthropic_kernels() -> bool:
+    """Detect the uplifting-biomolecular-modeling kernel kit (not the Anthropic LLM SDK)."""
+    env_root = os.environ.get("FOLDJET_ENGINE_ANTHROPIC_ROOT")
+    if env_root and pathlib.Path(env_root).is_dir():
+        return True
+    repo_upstream = pathlib.Path(__file__).resolve().parents[2] / "third_party" / "anthropic" / "upstream"
+    return repo_upstream.is_dir()
+
+
 def _backend_availability(gpu: dict[str, Any]) -> dict[str, bool]:
     has_gpu = bool(gpu.get("available"))
     has_triton = importlib.util.find_spec("triton") is not None
     has_cueq = importlib.util.find_spec("cuequivariance_torch") is not None
     has_fa4 = importlib.util.find_spec("flash_attn") is not None
-    has_anthropic = bool(os.environ.get("FOLDJET_ENGINE_ANTHROPIC_ROOT")) or importlib.util.find_spec("anthropic") is not None
+    has_anthropic = _has_anthropic_kernels()
     has_cuda_bundle = any(d.get("prebuilt_extra") is not None for d in gpu.get("devices", ()))
     return {
         "pytorch": True,
@@ -125,6 +137,8 @@ def _recommendations(report: dict[str, Any]) -> list[str]:
 
 def collect_report() -> dict[str, Any]:
     """Collect a structured environment, GPU, wheel, header, and backend report."""
+    import torch
+
     gpu = _gpu_info()
     report: dict[str, Any] = {
         "foldjet_engine_version": _package_version("foldjet-engine") or f"{_wheels.VERSION} (source)",
@@ -194,6 +208,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(format_report(report))
+    if getattr(args, "strict", False) and not report["gpu"]["available"]:
+        return 1
     return 0
 
 
@@ -217,7 +233,12 @@ def _cmd_modules(args: argparse.Namespace) -> int:
 
     table = _mods.describe_modules()
     if args.backend:
-        table = {k: v for k, v in table.items() if args.backend in v}
+        try:
+            names = set(_mods.list_modules(backend=args.backend))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        table = {k: v for k, v in table.items() if k in names}
     if args.json:
         print(json.dumps({k: list(v) for k, v in table.items()}, indent=2))
         return 0
@@ -232,12 +253,19 @@ def _cmd_headers(args: argparse.Namespace) -> int:
 
     if args.fetch is not None:
         targets = tuple(_headers.PACKAGES) if args.fetch == "all" else (args.fetch,)
-        for name in targets:
-            path = _headers.fetch(_headers.PACKAGES[name])
-            print(f"{name}: {path}")
+        fetched = {name: str(_headers.fetch(_headers.PACKAGES[name])) for name in targets}
+        if args.json:
+            print(json.dumps(fetched, indent=2))
+        else:
+            for name, path in fetched.items():
+                print(f"{name}: {path}")
         return 0
-    for name, path in _header_status().items():
-        print(f"{name}: {path or 'not found'}")
+    status = _header_status()
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        for name, path in status.items():
+            print(f"{name}: {path or 'not found'}")
     return 0
 
 
@@ -247,10 +275,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="foldjet-engine",
         description="Inspect GPUs, prebuilt kernel wheels, headers, and available foldjet-engine modules.",
     )
+    parser.set_defaults(func=_cmd_doctor, json=False, strict=False)
     sub = parser.add_subparsers(dest="command")
 
     p_doc = sub.add_parser("doctor", help="Diagnose GPU, prebuilt wheels, JIT toolchain, and available backends.")
     p_doc.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    p_doc.add_argument("--strict", action="store_true", help="Exit with code 1 if no CUDA GPU is available.")
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_whl = sub.add_parser("wheels", help="Show prebuilt kernel wheel bundles and install/cache status.")
@@ -271,12 +301,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Download headers into the local header cache.",
     )
+    p_hdr.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_hdr.set_defaults(func=_cmd_headers)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if not hasattr(args, "func"):
-        args.json = False
-        return _cmd_doctor(args)
     return int(args.func(args))
 
 

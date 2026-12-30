@@ -1,33 +1,26 @@
 # foldjet-engine
 
-[![CI](https://github.com/CSSB-SNU/foldjet-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/CSSB-SNU/foldjet-engine/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/foldjet-engine)](https://pypi.org/project/foldjet-engine/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/CSSB-SNU/foldjet-engine/ci.yml?style=flat-square&label=CI)](https://github.com/CSSB-SNU/foldjet-engine/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/foldjet-engine?style=flat-square)](https://pypi.org/project/foldjet-engine/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)](https://www.python.org/downloads/)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0%20%2F%20BSD--3--Clause-green?style=flat-square)](LICENSE)
 
 > Latest version and changes: [Releases](https://github.com/CSSB-SNU/foldjet-engine/releases) · [CHANGELOG.md](CHANGELOG.md).
 > To reproduce the FoldJet bioRxiv preprint, use [foldjet-engine 1.0.2](https://github.com/CSSB-SNU/foldjet-engine/releases/tag/foldjet-engine-v1.0.2) with [FoldJet v0.1.0](https://github.com/CSSB-SNU/foldjet/releases/tag/v0.1.0).
 
-GPU kernels for the building blocks of AlphaFold 3-style structure-prediction models: the pair stack (triangle multiplication and
-attention, outer product mean, MSA pair-weighted averaging, transitions, layer norms), the token and atom diffusion transformers of
-several model families, the diffusion sampler's glue, the smooth-lDDT loss, and ProteinMPNN. Each op is a PyTorch module with a
-**PyTorch reference** and interchangeable backends: the engine's own hand-written **CUDA** kernels, its portable **Triton** kernels,
-and two external baselines (Anthropic's released kernels, NVIDIA cuEquivariance). The repository also holds the tooling that says
-what each module must serve (requirements tables), measures accuracy against a float64 gold and speed under CUDA graphs, and decides,
-from human-managed version numbers, which results are current (the judge).
+**High-performance CUDA and Triton kernels for AlphaFold 3-family structure prediction and protein design** (up to **12.8x** faster than PyTorch on H100).
 
-Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): import `foldjet_engine` directly; legacy `MINIWORLD_*`
-environment names still warn and forward ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)) —
-for the names that are still environment variables; the development switches are no longer read from the environment at all
-(`foldjet_engine._switches`, [switch reference](docs/env_switches.md)).
+Every building block — triangle multiplication & attention, outer product mean, MSA pair-weighted averaging, token/atom diffusion transformers, smooth-lDDT loss, and ProteinMPNN — is exposed as a drop-in PyTorch module with a reference `pytorch` backend and interchangeable `cuda`, `triton`, `cueq`, and `anthropic` backends.
+
+Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): import `foldjet_engine` directly ([1.0.0 release notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md), [switch reference](docs/env_switches.md)).
 
 ## Install
 
 ```sh
-# the prebuilt kernels match torch 2.13 / CUDA 12.9 / CPython 3.12 (needs an NVIDIA driver for CUDA 12.9, R575 or newer):
+# Prebuilt kernels target torch 2.13 / CUDA 12.9 / CPython 3.12 (NVIDIA driver R575+):
 pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cu129
-pip install foldjet-engine                  # the kernels of your GPU are downloaded on first use (34-106 MB, once)
-# or with them: pip install "foldjet-engine[h100]"   (a100, rtx5090, b200; all = the four, for images and offline machines)
+pip install foldjet-engine                  # kernels for your GPU are fetched on first use (36-109 MB, once)
+# or preinstall with the package: pip install "foldjet-engine[h100]"   (a100, rtx5090, b200, or all)
 foldjet-engine doctor                       # check GPU, prebuilt kernel wheels, headers, and ready backends
 ```
 
@@ -243,14 +236,14 @@ locally under `third_party/anthropic/upstream/` (git-ignored, not redistributed)
 
 ## Citation
 
-A paper describing the engine is in preparation. Until then, please cite the repository:
+If you use `foldjet-engine` in your work, please cite the repository:
 
 ```bibtex
 @software{foldjet_engine,
   author  = {Park, Sanggeun},
   title   = {foldjet-engine: GPU kernels for AlphaFold 3-style modules},
   year    = {2026},
-  version = {1.0.2},
-  note    = {TODO: replace with the paper reference}
+  version = {1.0.5},
+  url     = {https://github.com/CSSB-SNU/foldjet-engine}
 }
 ```

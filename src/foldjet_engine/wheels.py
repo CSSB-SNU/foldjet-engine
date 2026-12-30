@@ -11,8 +11,6 @@ import platform
 import sys
 from typing import Any
 
-import torch
-
 from foldjet_engine.kernels import _kernel_wheels as _kw
 from foldjet_engine.kernels._kernel_wheels import (
     BUNDLES,
@@ -84,6 +82,8 @@ def platform_matches_prebuilt() -> bool:
 
 def status() -> dict[str, Any]:
     """Return a structured summary of prebuilt wheel availability on this machine."""
+    import torch
+
     bundles_info: dict[str, dict[str, Any]] = {}
     for arch, bundle in BUNDLES.items():
         bundles_info[arch] = {
