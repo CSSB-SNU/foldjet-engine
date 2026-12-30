@@ -849,25 +849,30 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
 #pragma unroll
       for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
     }
-    // gy = sum over the eight (t, half) K blocks: A = d half-tile rows 64 w .. (K-major), B = W4 rows o = 128 t + 64 half .. (MN-major)
+    // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps
     float gy[64];
+    int prev_rs = -1;
 #pragma unroll
-    for (int a = 0; a < 4; ++a)
+    for (int step = 0; step < 8; ++step) {
+      const int a = step >> 1, kh = step & 1;
+      wait(rf(rs), rph);
+      const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
+      wg_fence();
 #pragma unroll
-      for (int kh = 0; kh < 2; ++kh) {
-        wait(rf(rs), rph);
-        const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
-        wg_fence();
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk)
-          mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
-                            (a | kh | kk) ? 1u : 0u);
-        wg_commit();
-        wg_wait<0>();
-        fence_regs(gy);
-        if (T == 0) arrive(re(rs));                        // the warpgroup's GEMM on this half-tile retired
-        if (++rs == NR) { rs = 0; rph ^= 1; }
+      for (int kk = 0; kk < 4; ++kk)
+        mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
+                          (step | kk) ? 1u : 0u);
+      wg_commit();
+      if (prev_rs >= 0) {
+        wg_wait<1>();
+        if (T == 0) arrive(re(prev_rs));
       }
+      prev_rs = rs;
+      if (++rs == NR) { rs = 0; rph ^= 1; }
+    }
+    wg_wait<0>();
+    fence_regs(gy);
+    if (T == 0) arrive(re(prev_rs));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int c = 8 * i + 2 * t4;
@@ -1601,7 +1606,7 @@ __device__ __forceinline__ void hw_head(
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (bar0 - sW));
     bar_init(bars, 1);
-    for (int k = 0; k < NX; ++k) { bar_init(bars + 1 + k, 1); bar_init(bars + 1 + NX + k, 8); }
+    for (int k = 0; k < NX; ++k) { bar_init(bars + 1 + k, 1); bar_init(bars + 1 + NX + k, 2); }
     for (int k = 0; k < NR; ++k) { bar_init(bars + 1 + 2 * NX + k, 1); bar_init(bars + 1 + 2 * NX + NR + k, 2); }
     bar_init_fence();
   }
@@ -1664,25 +1669,30 @@ __device__ __forceinline__ void hw_head(
 #pragma unroll
       for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
     }
-    // gy = sum over the eight (t, half) K blocks: A = d half-tile rows 64 w .. (K-major), B = W4 rows o = 128 t + 64 half .. (MN-major)
+    // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps
     float gy[64];
+    int prev_rs = -1;
 #pragma unroll
-    for (int a = 0; a < 4; ++a)
+    for (int step = 0; step < 8; ++step) {
+      const int a = step >> 1, kh = step & 1;
+      wait(rf(rs), rph);
+      const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
+      wg_fence();
 #pragma unroll
-      for (int kh = 0; kh < 2; ++kh) {
-        wait(rf(rs), rph);
-        const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
-        wg_fence();
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk)
-          mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
-                            (a | kh | kk) ? 1u : 0u);
-        wg_commit();
-        wg_wait<0>();
-        fence_regs(gy);
-        if (T == 0) arrive(re(rs));                        // the warpgroup's GEMM on this half-tile retired
-        if (++rs == NR) { rs = 0; rph ^= 1; }
+      for (int kk = 0; kk < 4; ++kk)
+        mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
+                          (step | kk) ? 1u : 0u);
+      wg_commit();
+      if (prev_rs >= 0) {
+        wg_wait<1>();
+        if (T == 0) arrive(re(prev_rs));
       }
+      prev_rs = rs;
+      if (++rs == NR) { rs = 0; rph ^= 1; }
+    }
+    wg_wait<0>();
+    fence_regs(gy);
+    if (T == 0) arrive(re(prev_rs));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int c = 8 * i + 2 * t4;
@@ -1764,9 +1774,8 @@ __device__ __forceinline__ void hw_head(
       for (int kh = 0; kh < 2; ++kh) store_pair(&pmap, xst + kh * BM * 128 + 64 * w * 128, kh * 64, t * BM + 64 * w, L, tr);
       bulk_commit();
       bulk_wait_read<0>();
+      arrive(xe(xs));
     }
-    named_sync(3 + w, 128);
-    if (lane == 0) arrive(xe(xs));
     if (++xs == NX) { xs = 0; xph ^= 1; }
   }
 }

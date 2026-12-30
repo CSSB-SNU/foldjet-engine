@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(kv::THREADS, 1) triattn_bwd_kv_sm90(
   const uint32_t kvf = bar0, kve = bar0 + 8;                                     // K / V landed / count 8: fragments taken
   auto sf = [&](int s) { return bar0 + 16 + 8 * s; };
   auto se = [&](int s) { return bar0 + 16 + 8 * (NS + s); };                    // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sS));
     bar_init(bars, 1); bar_init(bars + 1, 8);
@@ -502,13 +502,12 @@ __global__ void __launch_bounds__(qk::THREADS, 1) triattn_bwd_q_sm90(
       s_[8 * i2 + 0] = a0.x; s_[8 * i2 + 1] = a0.y; s_[8 * i2 + 2] = a1.x; s_[8 * i2 + 3] = a1.y;
       s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
     }
-    uint32_t qa[2][4], oa[2][4];
-    frag(sQ(r), 0, qa[0]); frag(sQ(r), 1, qa[1]); frag(sD(r), 0, oa[0]); frag(sD(r), 1, oa[1]);
+    const uint32_t aq = sQ(r) + (uint32_t)(64 * w * D * 2), ad = sD(r) + (uint32_t)(64 * w * D * 2);
     wg_fence();
-    mma_rs_n64<0>(s_, qa[0], desc_k64(sKr(st, r)), 1u);
-    mma_rs_n64<0>(s_, qa[1], desc_k64(sKr(st, r) + 32), 1u);
-    mma_rs_n64<0>(dp, oa[0], desc_k64(sVr(st, r)), 0u);
-    mma_rs_n64<0>(dp, oa[1], desc_k64(sVr(st, r) + 32), 1u);
+    mma_ss_n64<0, 0>(s_, desc_k64(aq), desc_k64(sKr(st, r)), 1u);
+    mma_ss_n64<0, 0>(s_, desc_k64(aq + 32), desc_k64(sKr(st, r) + 32), 1u);
+    mma_ss_n64<0, 0>(dp, desc_k64(ad), desc_k64(sVr(st, r)), 0u);
+    mma_ss_n64<0, 0>(dp, desc_k64(ad + 32), desc_k64(sVr(st, r) + 32), 1u);
     wg_commit();
   };
   auto M = [&](int r) {                                   // dQ_r += dS K (the pending sub-step, stage mst)
@@ -765,7 +764,6 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
         bulk_wait<0>();
        }
       }
-      fjepdl::trigger();
       bulk_wait<0>();
       fjepdl::trigger();
     }
@@ -773,7 +771,6 @@ __global__ void __launch_bounds__(q8::THREADS, 1) triattn_bwd_q8_sm90(
   }
 
   reg_alloc<232>();
-  fjepdl::wait();
   fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
@@ -1040,7 +1037,6 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
           arrive(we(j));
         }
       }
-      fjepdl::trigger();
       bulk_wait<0>();
       fjepdl::trigger();
     }
@@ -1048,7 +1044,6 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
   }
 
   reg_alloc<232>();
-  fjepdl::wait();
   fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
@@ -1216,6 +1211,273 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
   wg_wait<0>();
   fence_regs(dq[1]);
   finish(1, off, 1 < lim);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// dQ and dbias for S > 512 (L = 768, 1024, ...): fine-grained per-row K/V barriers (8 KiB each instead of 72 KiB coarse stage) and
+// per-row Q/dO refill (released on j == KS - 1), power-of-2 ring (NB = 2, 2x4 KV slots = same 225 KiB SMEM as q8, 0 spills).
+namespace q8r {
+constexpr int BQ = 64, BK = 64, NB = 2, RW = 4, QR = 2 * RW, NS = 2;
+constexpr int QT = BQ * D * 2, KT = BK * D * 2, BT = BQ * BK * 2, DBT = 64 * 64 * 4;
+constexpr int THREADS = 384, HEAD = 1024;
+constexpr uint32_t OQ = HEAD, OB = OQ + QR * 2 * QT, OKV = OB + NB * BT, ODB = OKV + NS * QR * 2 * KT;
+constexpr int SMEM = 1024 + (int)(ODB + DBT);
+static_assert(SMEM <= 232448, "q8r smem");
+}  // namespace q8r
+
+__global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
+    int N, int H, int S, int ntasks, int P, int fresh, int l2h, long slabrows, float scl, float scale,
+    const __grid_constant__ CUtensorMap qmap,
+    const __grid_constant__ CUtensorMap dmap,
+    const __grid_constant__ CUtensorMap kmap,
+    const __grid_constant__ CUtensorMap vmap,
+    const __grid_constant__ CUtensorMap bmap,
+    const __grid_constant__ CUtensorMap dbmap,
+    const float* __restrict__ LSE, const float* __restrict__ DELTA,
+    __nv_bfloat16* __restrict__ DQ, long ldo) {
+  using namespace q8r;
+  const int QTILES = S / BQ, KS = S / BK, NG = (N + QR - 1) / QR;
+  extern __shared__ __align__(1024) unsigned char raw[];
+  const uint32_t base = (sa(raw) + 1023u) & ~1023u;
+  auto sQ = [&](int w, int r) { return base + OQ + (w * RW + r) * 2 * QT; };
+  auto sK = [&](int st, int w, int r) { return base + OKV + ((st * 2 + w) * RW + r) * 2 * KT; };
+  const uint32_t sDB = base + ODB;
+  auto bar = [&](int k) { return base + 8 * k; };
+  const uint32_t qf = bar(0), qe = bar(1);
+  auto kf = [&](int st, int w, int r) { return bar(2 + (st * 2 + w) * RW + r); };
+  auto ke = [&](int st, int w, int r) { return bar(18 + (st * 2 + w) * RW + r); };
+  auto bf = [&](int st) { return bar(34 + st); };
+  auto be = [&](int st) { return bar(36 + st); };
+  const uint32_t dbx = bar(38), dbf = bar(39), dbe = bar(40);
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
+  if (tid == 0) {
+    auto init = [&](uint32_t b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(b), "r"(c) : "memory"); };
+    init(qf, 1); init(qe, 8);
+    for (int w = 0; w < 2; ++w)
+      for (int r = 0; r < RW; ++r)
+        for (int s = 0; s < NS; ++s) { init(kf(s, w, r), 1); init(ke(s, w, r), 4); }
+    for (int s = 0; s < NB; ++s) { init(bf(s), 1); init(be(s), 8); }
+    init(dbx, 4); init(dbf, 4); init(dbe, 1);
+    bar_init_fence();
+  }
+  __syncthreads();
+  auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
+    const int tile = c / P; p = c % P;
+    qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
+    g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
+  };
+  auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
+
+  if (wg == 0) {
+    reg_dealloc<40>();
+    if (tid == 0) {
+      prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
+    }
+    fjepdl::wait();
+    if (tid == 0) {
+      const uint64_t pf_ = l2_pol_first(); (void)pf_;
+      int lt = 0, st = 0, ph = 0;
+      for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
+        for (int g = g0; g < g1; ++g, ++lt) {
+          wait(qe, (lt & 1) ^ 1);
+          expect_tx(qf, QR * 2 * QT);
+          for (int w = 0; w < 2; ++w)
+            for (int r = 0; r < RW; ++r) {
+              const int rw = row0(b, g * QR + RW * w + r);
+              LDQ(&qmap, sQ(w, r), qf, h * D, rw + qt * BQ);
+              LDQ(&dmap, sQ(w, r) + QT, qf, h * D, rw + qt * BQ);
+            }
+          for (int j = 0; j < KS; ++j) {
+            wait(be(st), ph ^ 1);
+            expect_tx(bf(st), BT);
+            LDQ(&bmap, base + OB + st * BT, bf(st), j * BK, (b * H + h) * S + qt * BQ);
+            for (int r = 0; r < RW; ++r) {
+              for (int w = 0; w < 2; ++w) {
+                const int rw = row0(b, g * QR + RW * w + r);
+                wait(ke(st, w, r), ph ^ 1);
+                expect_tx(kf(st, w, r), 2 * KT);
+                LDQ(&kmap, sK(st, w, r), kf(st, w, r), h * D, rw + j * BK);
+                LDQ(&vmap, sK(st, w, r) + KT, kf(st, w, r), h * D, rw + j * BK);
+              }
+            }
+            if (++st == NS) { st = 0; ph ^= 1; }
+          }
+        }
+      }
+    } else if (tid == 32) {
+      const uint64_t pl_ = l2_pol_last(); (void)pl_;
+      int u = 0;
+      for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
+        for (int g = g0; g < g1; ++g) {
+          for (int j = 0; j < KS; ++j, ++u) {
+            wait(dbf, u & 1);
+            for (int half = 0; half < 2; ++half) {
+              const int c1 = (int)((long)p * slabrows + (b * H + h) * S + qt * BQ), c2 = (j * BK + half * 32) >> 3;
+              if ((P > 1 || fresh) && g == g0) store_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
+              else if (!(TB_ABL & 8)) reduce_add_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
+            }
+            bulk_commit();
+            bulk_wait_read<0>();
+            arrive(dbe);
+          }
+          bulk_wait<0>();
+        }
+      }
+      bulk_wait<0>();
+      fjepdl::trigger();
+    }
+    return;
+  }
+
+  reg_alloc<232>();
+  fjepdl::wait();
+  const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
+  const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
+  int dbu = 0, lim = 0;
+  float dq[RW][16], lse[RW][2], dlt[RW][2], s_[32], dp[32], db[32];
+  uint32_t da[16];
+  int st = 0, ph = 0, mst = 0;
+  auto G = [&](int r) {
+    if (r == 0) wait(bf(st), ph);
+    wait(kf(st, w, r), ph);
+    const uint32_t bt = base + OB + st * BT + lrow * 128;
+#pragma unroll
+    for (int i2 = 0; i2 < 4; ++i2) {
+      uint32_t r4[4];
+      ldsm_x4(bt + ((((2 * i2 + lcol8) & 7) ^ x7) << 4), r4);
+      const float2 a0 = bf2f(r4[0]), a1 = bf2f(r4[1]), a2 = bf2f(r4[2]), a3 = bf2f(r4[3]);
+      s_[8 * i2 + 0] = a0.x; s_[8 * i2 + 1] = a0.y; s_[8 * i2 + 2] = a1.x; s_[8 * i2 + 3] = a1.y;
+      s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
+    }
+    const uint32_t aq = sQ(w, r), ak = sK(st, w, r);
+    wg_fence();
+    mma_ss_n64<0, 0>(s_, desc_k64(aq), desc_k64(ak), 1u);
+    mma_ss_n64<0, 0>(s_, desc_k64(aq + 32), desc_k64(ak + 32), 1u);
+    mma_ss_n64<0, 0>(dp, desc_k64(aq + QT), desc_k64(ak + KT), 0u);
+    mma_ss_n64<0, 0>(dp, desc_k64(aq + QT + 32), desc_k64(ak + KT + 32), 1u);
+    wg_commit();
+  };
+  auto M = [&](int r) {
+    const uint32_t ak = sK(mst, w, r);
+#pragma unroll
+    for (int kk = 0; kk < BK / 16; ++kk) {
+      const uint32_t a[4] = {da[4 * kk], da[4 * kk + 1], da[4 * kk + 2], da[4 * kk + 3]};
+      mma_rs_n32<1>(dq[r], a, desc_mn64(ak + kk * 1024, KT), 1u);
+    }
+    wg_commit();
+  };
+  auto X = [&](int r) {
+    const float live = r < lim ? 1.f : 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+      const int hf = (i >> 1) & 1;
+      const float p = ex2f(fmaf(s_[i], scl, -lse[r][hf]));
+      const float d = p * (dp[i] - dlt[r][hf]);
+      dp[i] = d;
+      db[i] = fmaf(d, live, db[i]);
+    }
+  };
+  auto pack = [&]() {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) da[i] = PACKP(dp[2 * i], dp[2 * i + 1]);
+  };
+  auto flush = [&]() {
+    if (w == 1) wait(dbe, (dbu & 1) ^ 1);
+    else wait(dbx, dbu & 1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+        const int row = 16 * wi + g8 + 8 * hf;
+        const uint32_t addr = sDB + (i >> 2) * 64 * 128 + (i & 3) * 64 * 32 + row * 32 + 8 * t4;
+        float x = 0.f, y = 0.f;
+        asm volatile("{ .reg .pred p; setp.eq.s32 p, %3, 0; @p ld.shared.v2.f32 {%0, %1}, [%2]; }\n" : "+f"(x), "+f"(y) : "r"(addr), "r"(w) : "memory");
+        asm volatile("st.shared.v2.f32 [%0], {%1, %2};\n" :: "r"(addr), "f"(x + db[4 * i + 2 * hf]), "f"(y + db[4 * i + 2 * hf + 1]) : "memory");
+      }
+    if (w == 0) fence_proxy_async();
+    __syncwarp();
+    if (lane == 0) arrive(w == 1 ? dbx : dbf);
+    ++dbu;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) db[i] = 0.f;
+  };
+  int lt = 0;
+  for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+    int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
+    for (int g = g0; g < g1; ++g, ++lt) {
+      lim = N - (g * QR + RW * w);
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int n = g * QR + RW * w + r;
+        const long li = ((long)(b * N + min(n, N - 1)) * H + h) * S + qt * BQ + 16 * wi + g8;
+        lse[r][0] = LSE[li]; lse[r][1] = LSE[li + 8]; dlt[r][0] = DELTA[li]; dlt[r][1] = DELTA[li + 8];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) dq[r][i] = 0.f;
+      }
+#pragma unroll
+      for (int i = 0; i < 32; ++i) db[i] = 0.f;
+      wait(qf, lt & 1);
+      G(0);
+      wg_wait<0>();
+      fence_regs(s_); fence_regs(dp);
+      X(0);
+      pack();
+      for (int j = 0; j < KS; ++j) {
+#pragma unroll
+        for (int r = 1; r < RW; ++r) {
+          G(r);
+          M(r - 1);
+          wg_wait<1>();
+          fence_regs(s_); fence_regs(dp);
+          X(r);
+          wg_wait<0>();
+          fence_regs(dq[r - 1]);
+          __syncwarp();
+          if (lane == 0) arrive(ke(mst, w, r - 1));
+          pack();
+        }
+        if (lane == 0) arrive(be(st));
+        flush();
+        if (++st == NS) { st = 0; ph ^= 1; }
+        if (j + 1 < KS) {
+          G(0);
+          M(RW - 1);
+          wg_wait<1>();
+          fence_regs(s_); fence_regs(dp);
+          X(0);
+          wg_wait<0>();
+          fence_regs(dq[RW - 1]);
+          __syncwarp();
+          if (lane == 0) arrive(ke(mst, w, RW - 1));
+          if (++mst == NS) mst = 0;
+          pack();
+        }
+      }
+      M(RW - 1);
+      wg_wait<0>();
+#pragma unroll
+      for (int r = 0; r < RW; ++r) fence_regs(dq[r]);
+      __syncwarp();
+      if (lane == 0) { arrive(ke(mst, w, RW - 1)); arrive(qe); }
+      if (++mst == NS) mst = 0;
+#pragma unroll
+      for (int r = 0; r < RW; ++r) {
+        const int n = g * QR + RW * w + r;
+        if (n >= N) continue;
+        const long rbase = (long)row0(b, n) + qt * BQ + 16 * wi + g8;
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          uint32_t in[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) in[i] = pack2(dq[r][4 * i + 2 * hf] * scale, dq[r][4 * i + 2 * hf + 1] * scale);
+          const uint4 v = quad_transpose(in, lane);
+          *reinterpret_cast<uint4*>(DQ + (rbase + 8 * hf) * ldo + h * D + 8 * t4) = v;
+        }
+      }
+    }
+  }
 }
 
 // dbias += slab 0 + slab 1 + ... (fixed order), 4 elements a thread
@@ -1406,14 +1668,26 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     torch::Tensor slab8 = P8 > 1 ? torch::empty({P8, B, H, S, S}, dbias.options()) : dbias;   // a task's first group stores: not zeroed
     CUtensorMap dbm8 = make_map<3>(slab8.data_ptr(), {8, (uint64_t)(P8 * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                    CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
-    static bool attr8 = false;
-    if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
+    const char* q8r_env = std::getenv("FJE_TRIATTN_BWD_Q8R");
+    const bool use_q8r = !(q8r_env && q8r_env[0] == '0' && q8r_env[1] == '\0');
     const long nt8 = tiles8 * P8;
-    C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8::THREADS), q8::SMEM,
-                                  at::cuda::getCurrentCUDAStream(),
-                                  (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
-                                  (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
-                                  lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
+    if (use_q8r) {
+      static bool attr8r = false;
+      if (!attr8r) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8r_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8r::SMEM)); attr8r = true; }
+      C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8r_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8r::THREADS), q8r::SMEM,
+                                    at::cuda::getCurrentCUDAStream(),
+                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                    (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+                                    lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
+    } else {
+      static bool attr8 = false;
+      if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
+      C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8::THREADS), q8::SMEM,
+                                    at::cuda::getCurrentCUDAStream(),
+                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                    (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
+                                    lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (P8 > 1) { if (fresh) slab_sum(slab8, dbias, P8, (l2h >> 2) & 1); else sum_slabs(slab8, dbias, P8, (int)sms); }
     return dq;
