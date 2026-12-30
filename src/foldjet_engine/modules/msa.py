@@ -567,7 +567,7 @@ class OuterProductMean(BackendModule, MasterWeights):
             left, right = left * mask[..., None], right * mask[..., None]
             n = msa.shape[2]
             pair = small_s.pair_update(
-                left[0], right[0], self.to_out.weight.to(left.dtype), self.to_out.bias, mask[0], float(self.count_offset)
+                left[0], right[0], self.to_out.weight.to(left.dtype), self.to_out.bias, mask[0], float(self.count_offset or 0.0)
             ).view(1, n, n, -1)
         if residual is not None:
             return residual + pair.to(residual.dtype)
@@ -1052,7 +1052,8 @@ class MSAPairWeightedAveraging(BackendModule, MasterWeights):
         from foldjet_engine.kernels.integrations import pwa_train
 
         if _h100_batch(msa):  # B > 1: one sample at a time (forward_cuda), each as its B == 1 call
-            return pwa_train.refusal(*_sample(0, msa, pair), *self._widths())
+            msa0, pair0 = _sample(0, msa, pair)
+            return pwa_train.refusal(msa0, pair0, *self._widths())
         if _pair_short(msa, pair, self._widths()):  # a stack-padded MSA: the pair is padded to its width by _forward_cuda (the padded keys must be masked)
             if mask is None:
                 return "a pair shorter than the MSA (a stack-padded MSA) needs the key mask"
@@ -1338,7 +1339,12 @@ class _AF2MSAAttentionBase(BackendModule, MasterWeights):
 
             if column.ENABLED and column.refusal(x, rows=B * R, length=Kp, n_head=H, d_head=D) is None:
                 km = None if mask is None else h100.key_bias(mask.reshape(B * R, Kp), B * R, Kp, x.device)
-                flat = column.attention(*(t.reshape(B * R, Kp, H, D) for t in (query, key, value)), km)
+                flat = column.attention(
+                    query.reshape(B * R, Kp, H, D),
+                    key.reshape(B * R, Kp, H, D),
+                    value.reshape(B * R, Kp, H, D),
+                    km,
+                )
                 out = self.to_out(sigmoid_gate(self.to_gate(x), flat.reshape(B, R, Kp, H * D)))
                 return out[:, :, :K] if Kp != K else out
 

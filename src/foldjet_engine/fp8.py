@@ -243,7 +243,7 @@ def serves_sm100(slot: str) -> bool:
 _MODULES: dict[str, tuple[Any, ...]] = {}
 
 
-def _atom_b200():
+def _atom_b200() -> Any:
     """The B200 atom DiT e4m3 rows module (``b200_atom.f8``) on a B200, else None."""
     if arch() != "sm100" or not serves_sm100("atom_dit"):
         return None
@@ -264,7 +264,7 @@ def _modules() -> tuple[Any, ...]:
     from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as ta
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_fp8 as tm
 
-    mods = dict(zip(SLOTS, (ta, tm, opm, pwa, tr, td, ad), strict=True))
+    mods: dict[str, Any] = dict(zip(SLOTS, (ta, tm, opm, pwa, tr, td, ad), strict=True))
     # RTX 5090: the SM120_ROUTES modules take their slots (every slot listed there; a slot without an entry keeps the H100 module, whose
     # serves() is False off sm_90)
     if a == "sm120":

@@ -372,6 +372,7 @@ class _FeatB200(torch.autograd.Function):
                 if dwk:
                     K.dwf(((6 if not esm else 5 + 16) * 8, 1, 1), (1024, 1, 1), dp, posk, charge, element, fmask, res["dw"], int(m), int(esm), int(fl))
                 else:
+                    assert f is not None
                     torch.mm(dp.t(), f[:, :nf], out=res["dw"])
 
             def rest():
@@ -689,7 +690,7 @@ class InputFeatureEmbedder(BackendModule):
                     cur.wait_event(glue[3])
                 if glue[4] is not None:
                     cur.wait_event(glue[4][-1])
-            if rope_side:
+            if rope_side and s2r is not None:
                 cur0.wait_stream(s2r)
             single = self.atom_transformer(single, single, params)
             on = self.atom_out_norm
@@ -749,7 +750,7 @@ class InputFeatureEmbedder(BackendModule):
                 None,
                 int(pos32.dtype == bf),  # bf16 positions read in place (flag bit 0); W^T the cached form
             )
-        if rope_side:
+        if rope_side and s2r is not None:
             cur0.wait_stream(s2r)
         single = self.atom_transformer(single, single, params)
         on = self.atom_out_norm
@@ -765,10 +766,12 @@ class InputFeatureEmbedder(BackendModule):
             mm_ = single.numel() // 128
             acc_pre = torch.empty(b, n_token, self.d_token + 1, device=dev, dtype=torch.float32)
             yn = torch.empty_like(single)
+            on_w = on.weight.detach().float().contiguous() if isinstance(on, LayerNorm) and on.weight is not None else single
+            on_b = on.bias.detach().float().contiguous() if isinstance(on, LayerNorm) and on.bias is not None else single
             with torch.cuda.device(dev), torch.autocast("cuda", enabled=False):
                 K.outnorm(
                     (min((mm_ + 7) // 8, 16 * num_sms()), 1, 1), (256, 1, 1), single, atom_mask.contiguous(),
-                    on.weight.detach().float().contiguous() if nmode == 1 else single, on.bias.detach().float().contiguous() if nmode == 1 else single,
+                    on_w, on_b,
                     yn, int(mm_), int(nmode), int(single.dtype == bf), eps_n, acc_pre, int(acc_pre.numel() // 4) if acc_pre.numel() % 4 == 0 else 0,
                 )
             if acc_pre.numel() % 4:
@@ -777,7 +780,7 @@ class InputFeatureEmbedder(BackendModule):
         else:
             single = self.atom_out_norm(single).to(single.dtype)
         lin0 = self.atom_single_rep_to_token_single[0]
-        if _EVAL_RW and single.dtype == bf and lin0.bias is None and lin0.weight.dtype == torch.float32:
+        if _EVAL_RW and isinstance(lin0, nn.Linear) and single.dtype == bf and lin0.bias is None and lin0.weight.dtype == torch.float32:
             # the master read-out weight's bf16 form made once per weight version (inference form: a graph replay runs no cast launch)
             wrb = eval_form("ife_b200_rw_bf16", [lin0.weight], lambda: lin0.weight.detach().to(bf).contiguous())
             per_atom = F.linear(single, wrb)

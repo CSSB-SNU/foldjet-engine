@@ -231,6 +231,7 @@ class PairformerBlock(BackendModule, MasterWeights):
         pair = self._parallel_pair(pair_in, mask) if self.config.parallel else self._sequential_pair(pair, mask)
         if not self.config.d_single:
             return pair
+        assert single is not None
         # A parallel block's single reads the pair ENTERING it; a sequential one the pair its own track just produced.
         logits_pair = pair_in if self.config.parallel else pair
         if single.dtype != logits_pair.dtype:  # a wider single track (fp32) beside a bf16 pair: the single attention reads the pair in the single's dtype
@@ -309,8 +310,22 @@ class PairformerBlock(BackendModule, MasterWeights):
         cut copy and mask; a caller that pads the pair ONCE (zero pair, False mask) and cuts after the last block runs the same kernels at the same
         shapes (the route is then the unpadded one at that length), bit-identical in the real region. ``None``: no such agreement (or not the H100
         CUDA route): call the blocks as they are."""
-        if self.tri_multi_outgoing is None or self.tri_atten_starting is None or self.config.d_single or any(
-            m.backend != "cuda" for m in (self.tri_multi_outgoing, self.tri_multi_incoming, self.tri_atten_starting, self.tri_atten_ending, self.transition_pair)
+        if (
+            self.tri_multi_outgoing is None
+            or self.tri_multi_incoming is None
+            or self.tri_atten_starting is None
+            or self.tri_atten_ending is None
+            or self.config.d_single
+            or any(
+                m.backend != "cuda"
+                for m in (
+                    self.tri_multi_outgoing,
+                    self.tri_multi_incoming,
+                    self.tri_atten_starting,
+                    self.tri_atten_ending,
+                    self.transition_pair,
+                )
+            )
         ):
             return None
         if pair.ndim != 4 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != 64 or not pair.is_cuda or pair.dtype != torch.bfloat16:
