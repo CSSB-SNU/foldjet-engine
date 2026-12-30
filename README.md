@@ -1,5 +1,10 @@
 # foldjet-engine
 
+[![CI](https://github.com/CSSB-SNU/foldjet-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/CSSB-SNU/foldjet-engine/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/foldjet-engine)](https://pypi.org/project/foldjet-engine/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green.svg)](LICENSE)
+
 > Latest version and changes: [Releases](https://github.com/CSSB-SNU/foldjet-engine/releases) · [CHANGELOG.md](CHANGELOG.md).
 > To reproduce the FoldJet bioRxiv preprint, use [foldjet-engine 1.0.2](https://github.com/CSSB-SNU/foldjet-engine/releases/tag/foldjet-engine-v1.0.2) with [FoldJet v0.1.0](https://github.com/CSSB-SNU/foldjet/releases/tag/v0.1.0).
 
@@ -11,8 +16,8 @@ and two external baselines (Anthropic's released kernels, NVIDIA cuEquivariance)
 what each module must serve (requirements tables), measures accuracy against a float64 gold and speed under CUDA graphs, and decides,
 from human-managed version numbers, which results are current (the judge).
 
-Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): `import miniworld_engine` and the `MINIWORLD_*` variables still work,
-with a warning ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)) —
+Formerly **miniworld-engine** (3.0.12 = foldjet-engine 1.0.0): import `foldjet_engine` directly; legacy `MINIWORLD_*`
+environment names still warn and forward ([1.0.0 notes](https://github.com/CSSB-SNU/foldjet-engine/blob/main/docs/release-notes/RELEASE_NOTES_1.0.0.md)) —
 for the names that are still environment variables; the development switches are no longer read from the environment at all
 (`foldjet_engine._switches`, [switch reference](docs/env_switches.md)).
 

@@ -1,13 +1,18 @@
-# The part of tools/check.sh that is green on every commit: ruff over src, tools and tests, and the second ruff
-# pass that reaches inside the blanket-ignored kernel bodies for the defect rules. Formatting, types and the tests
-# need the pixi environment (torch, triton, a CUDA toolchain) or a GPU, so they stay in tools/check.sh, which is
-# run inside a Slurm job -- never on a login node.
-name: ci
+# Fast CI checks that run on GitHub Actions without a GPU:
+#   - ruff lint (package + second pass for defect rules inside kernel bodies)
+#   - docs/env_switches.md freshness
+#   - namespace-package & packaging metadata invariants
+# Full CPU + GPU test suites run on Slurm via `tools/check.sh`.
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -15,6 +20,7 @@ concurrency:
 
 jobs:
   lint:
+    name: Lint & Switch Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +29,29 @@ jobs:
           run-install: false
       - name: ruff check
         run: pixi exec ruff@0.16 check src tools tests
-      - name: ruff check - the defect rules inside the blanket-ignored kernel bodies
+      - name: ruff check - defect rules inside kernel bodies
         run: pixi exec ruff@0.16 check --isolated --select F --ignore F401,F841,F821,F722 src/foldjet_engine
       - name: docs/env_switches.md is up to date
         run: tools/env_switches.sh --check
+
+  packaging:
+    name: Packaging Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify namespace-package invariant and entry points
+        run: |
+          python - <<'PY'
+          import pathlib, tomllib
+
+          assert not pathlib.Path("src/foldjet_engine/__init__.py").exists(), (
+              "foldjet_engine must remain a namespace package for kernel wheel extras"
+          )
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          assert data["project"]["name"] == "foldjet-engine"
+          assert data["project"]["scripts"]["foldjet-engine"] == "foldjet_engine.doctor:main"
+          print("Packaging invariants OK:", data["project"]["version"])
+          PY

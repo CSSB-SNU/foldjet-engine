@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a kernel bug, accuracy mismatch, build error, or wheel issue.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the module/kernel, input shape, dtype, and observed error.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment report (`foldjet-engine doctor --json`)
+      description: Paste the output of `foldjet-engine doctor --json`.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer & logs
+      render: text
