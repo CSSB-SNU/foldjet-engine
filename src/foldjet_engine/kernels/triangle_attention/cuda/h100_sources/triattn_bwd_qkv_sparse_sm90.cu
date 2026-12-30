@@ -377,23 +377,7 @@ __global__ void __launch_bounds__(qkws::THREADS, 1) triattn_bwd_qkv_sparse_sm90(
     int b, h, kt, g0, g1, p; decode(t, b, h, kt, g0, g1, p);
     const int bh_kt = (b * H + h) * KTILES + kt;
     const int nact = N_ACT[bh_kt];
-    if (nact == 0) {
-      // Inactive key tile: zero out DK, DV for this (b, h, kt, g in [g0, g1))
-      for (int g = g0; g < g1; ++g) {
-#pragma unroll
-        for (int r = 0; r < RW; ++r) {
-          const int n = g * QR + RW * w + r;
-          if (n >= N) continue;
-          const long rbase = (long)row0(b, n) + kt * BK + 16 * wi + g8;
-          const uint4 z = make_uint4(0, 0, 0, 0);
-          *reinterpret_cast<uint4*>(DK + rbase * ldo + h * D + 8 * t4) = z;
-          *reinterpret_cast<uint4*>(DK + (rbase + 8) * ldo + h * D + 8 * t4) = z;
-          *reinterpret_cast<uint4*>(DV + rbase * ldo + h * D + 8 * t4) = z;
-          *reinterpret_cast<uint4*>(DV + (rbase + 8) * ldo + h * D + 8 * t4) = z;
-        }
-      }
-      continue;
-    }
+    if (nact == 0) continue;
 
     for (int g = g0; g < g1; ++g, ++lg) {
       const bool first = (g == g0), last_g = (g + 1 == g1);
