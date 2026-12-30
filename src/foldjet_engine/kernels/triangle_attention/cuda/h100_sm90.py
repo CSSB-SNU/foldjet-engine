@@ -900,6 +900,21 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     return out.view(B, L, L, C), (q, k, v, g, sbias, o, lse, w4, wo16.clone() if wo16.data_ptr() == wo.data_ptr() else wo16)
 
 
+@functools.lru_cache(maxsize=None)
+def _bwd_qkv_win():
+    """Key-owned windowed single-pass TriAttn backward (S in {256, 384, 512}): replaces bwd_kv + bwd_qw in one kernel."""
+    ensure_cuda_home()
+    return load_extension(
+        name="triattn_h100_bwd_qkv_win_v1",
+        sources=[str(_SRC / "triattn_bwd_qkv_win_sm90.cu")],
+        extra_cuda_cflags=[*_flags()],
+        verbose=True,
+    )
+
+
+#: Route H100 training backward (S in {256, 384, 512}) through key-owned windowed single-pass kernel (FJE_TRIATTN_BWD_QKV_WIN=0 disables for A/B).
+BWD_QKV_WIN = os.environ.get("FJE_TRIATTN_BWD_QKV_WIN", "1") != "0"
+
 #: training backward: the head backward and the parameter gradients in one launch (``tri_hw_bwd``: the five tensors both read come from
 #: DRAM once, dpair is written once); False: ``tri_head_bwd`` then ``tri_wgrad`` (the previous form, tests and A/B). A call with frozen
 #: weights (``wgrad=False``) takes the separate form whatever this says: it wants the head backward without the parameter gradients.
@@ -928,8 +943,11 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not hw)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
-    dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, fresh=FRESH_DBIAS)
+    if BWD_QKV_WIN and L in (256, 512):
+        dq, dk, dv = _bwd_qkv_win().triattn_bwd_qkv_win(q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, FRESH_DBIAS)
+    else:
+        dk, dv = bw.triattn_bwd_kv(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
+        dq = bwd_q(bw, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, fresh=FRESH_DBIAS)
     dq, dk, dv = dq.view(-1, C), dk.view(-1, C), dv.view(-1, C)
     if flip:  # the core's dbias is in the flipped frame; the front's backward wants the frame the front projected in
         dbias = dbias.transpose(-1, -2).contiguous()
