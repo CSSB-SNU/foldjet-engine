@@ -18,6 +18,7 @@ from foldjet_engine.kernels.trimul_inproj.cuda import h100_wide_training as WIDE
 BIDIR_K1_V2 = os.environ.get("FJE_BIDIR_K1_V2", "1") != "0"
 BIDIR_B1_V2 = os.environ.get("FJE_BIDIR_B1_V2", "1") != "0"
 BIDIR_B7_V2 = os.environ.get("FJE_BIDIR_B7_V2", "1") != "0"
+BIDIR_B1B7_V4 = os.environ.get("FJE_BIDIR_B1B7_V4", "1") != "0"
 
 _BIDIR_FP8_CACHE: dict = {}
 _ZT_FP8_STATES: dict = {}
@@ -501,6 +502,33 @@ def backward(
 
         d = _data(leaves, mask, ds, packed=packed, for_backward=True)
         d["master_weights"] = fp32_dw
+        if (
+            BIDIR_B1B7_V4
+            and ab.dtype != torch.float8_e4m3fn
+            and n >= 384
+            and n % 64 == 0
+            and x.shape[0] == 1
+            and all(w.shape == (256, 128) and w.dtype == torch.bfloat16 and w.is_contiguous() for w in leaves[1:5])
+        ):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_b1_b7_v4 as V4
+
+            b1 = V4.B1DxnGatePlan(dict(d, x=xn), dy, tri, stats, defines={"MASTER_FP32": int(fp32_dw)})
+            dxn_buf, dwg, dt, dgo, dbo, dwp = b1()
+            dl, dr = _contract_grads(ab, dt, n, direction, site_ptr=d["wp"].data_ptr())
+            b7 = V4.B7V4Plan(d, dy, dl, dr, dxn_buf, xn=xn)
+            dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
+            from ._h100_pack import dense_native
+
+            return [
+                dx.reshape_as(x),
+                b7.dw,
+                dense_native(dwg.t()) if T.preserve_d128_training() else dwg.t().contiguous(),
+                dwp,
+                dgi,
+                dbi,
+                dgo,
+                dbo,
+            ]
         if ab.dtype == torch.float8_e4m3fn and direction == 0 and x.shape[0] == 1 and mask.ndim == 1 and n in (384, 768):
             from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
             from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
