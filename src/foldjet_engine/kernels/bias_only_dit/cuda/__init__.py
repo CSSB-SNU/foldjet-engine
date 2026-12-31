@@ -1062,8 +1062,8 @@ def prebuild(target, rows):
         served = {"bfloat16" if r["dtype"] == "master" else r["dtype"] for r in rows}
         if served:
             yield sm80._ext
-        # the 64-query inference core of an odd multiple of 64 tokens (RTX 5090 only)
-        if target.arch == "sm120" and "bfloat16" in served:
+        # the 64-query inference core of an odd multiple of 64 tokens (99 KB smem cards: RTX 5090 / A5000 / A6000)
+        if target.arch in ("sm120", "sm86") and "bfloat16" in served:
             yield sm80._n64_ext
         if "bfloat16" in served:
             yield functools.partial(_rows_ext, False)

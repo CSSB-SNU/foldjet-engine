@@ -90,8 +90,8 @@ def prebuild(target, rows):
             yield chai_sm80.ext
             yield ogemm_sm80.ext  # the masked grouped product
         return
-    # RTX 5090: its builds (the Chai-1 passes included) are planned by kernels/integrations (kernels/_msa_card.prebuild_sm120)
-    if target.arch == "sm120":
+    # RTX 5090 / RTX A5000, A6000: their builds (the Chai-1 passes included) are planned by kernels/integrations (kernels/_msa_card.prebuild_sm120)
+    if target.arch in ("sm120", "sm86"):
         return
     # B200: opm_sm100 / chai_sm100 (kernels/integrations plans their extensions); the sm_90a gather / Chai-1 builds never load
     if target.arch == "sm100":
