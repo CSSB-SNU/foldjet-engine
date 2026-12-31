@@ -75,6 +75,19 @@ def ext_tail_front_train():
     return _load("pair_block_tail_front_train_sm90_v1", "tail_front_train_sm90.cu")
 
 
+@functools.lru_cache(maxsize=None)
+def ext_trimul_k3_transition_train():
+    return _load("pair_block_trimul_k3_transition_train_sm90_v1", "trimul_k3_transition_train_sm90.cu")
+
+
+def trimul_k3_transition_train(x, tri, wg, wo, gi, bi, go, bo, wa, wb, wst, tgw, tgb, eps_tm: float, eps_tr: float):
+    """MiniWorld training boundary fusion: Bidirectional TriMul K3 + Pair Transition forward in one BF16 kernel.
+    Returns (out, y, xn_tm, ro_tm, xn_tr, rstd_tr, c1_tr) without reading y back from HBM."""
+    return ext_trimul_k3_transition_train().trimul_k3_transition_train(
+        x, tri, wg, wo, gi, bi, go, bo, wa, wb, wst, tgw, tgb, float(eps_tm), float(eps_tr)
+    )
+
+
 def tail_front_train(x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, length: int, eps2: float, scale: float, flip: bool):
     """Training Boundary C fusion: starting-node TriAttn tail + ending-node TriAttn front in one BF16 kernel.
     Returns (y, q2, k2, v2, g2, sbias2) all in BF16 without reading y back from HBM."""

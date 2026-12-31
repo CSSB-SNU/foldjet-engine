@@ -112,6 +112,33 @@ __global__ void update_fp8_scale_kernel(float* __restrict__ next_amax, float* __
   }
 }
 
+// Update delayed scale from K1's scaled amax (where K1 writes max |v * inv_scale| into scaled_amax).
+// Also fills the per-channel qinv vector [n_ch] in-place so K1 stays 100% CUDA-Graph safe.
+__global__ void update_k1_fp8_scale_kernel(
+    float* __restrict__ scaled_amax,
+    float* __restrict__ scale,
+    float* __restrict__ qinv_vec,
+    int n_ch) {
+  __shared__ float new_inv;
+  if (threadIdx.x == 0) {
+    float sa = *scaled_amax;
+    *scaled_amax = 0.f;
+    float s = *scale;
+    if (sa > 0.f) {
+      float true_amax = sa * s;
+      float raw = fmaxf((true_amax * 2.0f) / 448.f, 9.313225746154785e-10f);
+      s = exp2f(ceilf(log2f(raw)));
+      *scale = s;
+    }
+    new_inv = 1.f / s;
+  }
+  __syncthreads();
+  const float inv_s = new_inv;
+  for (int i = threadIdx.x; i < n_ch; i += blockDim.x) {
+    qinv_vec[i] = inv_s;
+  }
+}
+
 // Pure FP8 (e4m3) 64x64 tiled transpose: q[B, L, L] -> qt[B, L, L] (256 MB total at B=128, L=1024 -> ~80 us).
 __global__ void __launch_bounds__(256) transpose_e4m3_kernel(
     const uint8_t* __restrict__ q,
@@ -160,6 +187,16 @@ void update_fp8_scale(torch::Tensor next_amax, torch::Tensor scale, torch::Tenso
   auto stream = at::cuda::getCurrentCUDAStream();
   update_fp8_scale_kernel<<<1, 1, 0, stream>>>(
       next_amax.data_ptr<float>(), scale.data_ptr<float>(), inv_scale.data_ptr<float>());
+}
+
+void update_k1_fp8_scale(torch::Tensor scaled_amax, torch::Tensor scale, torch::Tensor qinv_vec) {
+  TORCH_CHECK(qinv_vec.is_cuda() && qinv_vec.is_contiguous() && qinv_vec.dtype() == torch::kFloat32,
+              "qinv_vec must be contiguous CUDA fp32");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int n_ch = (int)qinv_vec.numel();
+  update_k1_fp8_scale_kernel<<<1, 128, 0, stream>>>(
+      scaled_amax.data_ptr<float>(), scale.data_ptr<float>(), qinv_vec.data_ptr<float>(), n_ch);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 torch::Tensor transpose_e4m3(torch::Tensor q) {
@@ -217,4 +254,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("quant_dual_e4m3", &quant_dual_e4m3, "Single-pass BF16 -> FP8 (e4m3) quantize + transpose + delayed amax");
   m.def("transpose_e4m3", &transpose_e4m3, "Tiled 64x64 FP8 (e4m3) transpose");
   m.def("update_fp8_scale", &update_fp8_scale, "Update delayed FP8 scale from next_amax");
+  m.def("update_k1_fp8_scale", &update_k1_fp8_scale, "Update delayed K1 FP8 scale and qinv vector from scaled_amax");
 }

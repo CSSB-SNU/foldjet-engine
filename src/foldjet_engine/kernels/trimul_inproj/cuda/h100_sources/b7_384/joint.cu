@@ -261,20 +261,23 @@ TMN_DEVI void consumer_compute(const Params& p,uint8_t* sm,uint64_t* bar,const f
   allsync(); // All LN source reads finish before in-place dx stores.
   float* tmp=reinterpret_cast<float*>(lnsm+32768);
   static_for<8>([&](auto qq){constexpr int q=decltype(qq)::value;
-   static_for<2>([&](auto pp){constexpr int pair=decltype(pp)::value;int j=pair*2,c=q*16+2*(lane%4)+8*pair;
+   int mat=lane/8;
+   uint32_t off=swz128(w*16+lane%8+8*(mat&1),(2*(q%4)+(mat>>1))*16);
+   uint8_t* out=lnsm+(q/4)*8192;uint8_t* res=lnsm+16384+(q/4)*8192;
+   uint32_t rv[4],ov[4];ldsm_x4(rv,smem_u32(res)+off);
+   static_for<2>([&](auto pp){constexpr int pair=decltype(pp)::value;int c=q*16+2*(lane%4)+8*pair;
     float xaa=__fmul_rn(__fsub_rn(bf16lo(raw[q][pair*2]),mu[0]),rs[0]),xab=__fmul_rn(__fsub_rn(bf16hi(raw[q][pair*2]),mu[0]),rs[0]);
     float xba=__fmul_rn(__fsub_rn(bf16lo(raw[q][pair*2+1]),mu[1]),rs[1]),xbb=__fmul_rn(__fsub_rn(bf16hi(raw[q][pair*2+1]),mu[1]),rs[1]);
     float da=acc[q*8+pair*4],db=acc[q*8+pair*4+1],dc=acc[q*8+pair*4+2],dd=acc[q*8+pair*4+3],ga=gamma[c],gb=gamma[c+1];
     uint32_t oa=pack_bf16((__fmul_rn(da,ga)-fmaf(xaa,c1[0],c2[0]))*rs[0],(__fmul_rn(db,gb)-fmaf(xab,c1[0],c2[0]))*rs[0]);
     uint32_t ob=pack_bf16((__fmul_rn(dc,ga)-fmaf(xba,c1[1],c2[1]))*rs[1],(__fmul_rn(dd,gb)-fmaf(xbb,c1[1],c2[1]))*rs[1]);
-    uint8_t* out=lnsm+(q/4)*8192;uint8_t* res=lnsm+16384+(q/4)*8192;
-    uint32_t resa=pair_get(res,ra,c%64),resb=pair_get(res,rb,c%64);
-    *reinterpret_cast<uint32_t*>(out+swz128(ra,(c%64)*2))=pack_bf16(bf16lo(oa)+bf16lo(resa),bf16hi(oa)+bf16hi(resa));
-    *reinterpret_cast<uint32_t*>(out+swz128(rb,(c%64)*2))=pack_bf16(bf16lo(ob)+bf16lo(resb),bf16hi(ob)+bf16hi(resb));
+    ov[pair*2]=pack_bf16(bf16lo(oa)+bf16lo(rv[pair*2]),bf16hi(oa)+bf16hi(rv[pair*2]));
+    ov[pair*2+1]=pack_bf16(bf16lo(ob)+bf16lo(rv[pair*2+1]),bf16hi(ob)+bf16hi(rv[pair*2+1]));
     float dga=da*xaa+dc*xba,dgb=db*xab+dd*xbb,dba=da+dc,dbb=db+dd;
     for(int sh=4;sh<32;sh*=2){dga+=__shfl_xor_sync(0xffffffff,dga,sh);dgb+=__shfl_xor_sync(0xffffffff,dgb,sh);dba+=__shfl_xor_sync(0xffffffff,dba,sh);dbb+=__shfl_xor_sync(0xffffffff,dbb,sh);}
     if(lane<4){tmp[w*256+c]=dga;tmp[w*256+c+1]=dgb;tmp[w*256+128+c]=dba;tmp[w*256+128+c+1]=dbb;}
    });
+   stsm_x4(smem_u32(out)+off,ov[0],ov[1],ov[2],ov[3]);
   });allsync();
   run_g+=(tmp[tid]+tmp[256+tid])+(tmp[512+tid]+tmp[768+tid]);
   run_b+=(tmp[128+tid]+tmp[384+tid])+(tmp[640+tid]+tmp[896+tid]);

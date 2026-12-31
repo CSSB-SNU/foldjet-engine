@@ -3,6 +3,24 @@ import torch
 from types import SimpleNamespace
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
+_COUNTS_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _persistent_counts(device, count: int) -> torch.Tensor:
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev, stream, count)
+    buf = _COUNTS_CACHE.get(key)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            from ._h100_pack import zeros_native
+
+            zeros = zeros_native if T.preserve_d128_training() else torch.zeros
+            return zeros(2 + count, device=device, dtype=torch.int32)
+        buf = torch.zeros(2 + count, device=device, dtype=torch.int32)
+        _COUNTS_CACHE[key] = buf
+    return buf
+
 R = T.SOURCES / "b1"
 SP = SimpleNamespace(P7=T.SOURCES / "common", T=T)
 
@@ -113,10 +131,7 @@ class Plan(T.CooperativePlan):
         )
         self.partw = torch.empty((count, 49152), device=x.device)
         self.partln = torch.empty((count, 512), device=x.device)
-        from ._h100_pack import zeros_native
-
-        zeros = zeros_native if T.preserve_d128_training() else torch.zeros
-        self.counts = zeros(2 + count, device=x.device, dtype=torch.int32)
+        self.counts = _persistent_counts(x.device, count)
         self.bind(dy, xhat, rstd)
 
     def bind(self, dy, xhat, rstd):

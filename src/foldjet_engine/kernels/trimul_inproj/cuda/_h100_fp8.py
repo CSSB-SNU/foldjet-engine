@@ -59,7 +59,13 @@ def quantize(ab: torch.Tensor, scale: torch.Tensor, chunk: int = 8) -> torch.Ten
 # ---------------------------------------------------------------------------------------------------------------------- cuBLASLt e4m3
 _lt = None
 REQUESTED = 8  # heuristic candidates kept (algo sweeps ask for more)
-ALGO_INDEX: dict = {}  # (n, batch) -> index of the heuristic candidate used (default 0)
+# Measured H100 cuBLASLt e4m3 heuristic picks (fast_accum=True, cold-L2):
+#   (1024, 128): idx 3 = 220.8 us vs idx 0 = 231.6 us (-10.8 us / call)
+#   (1280, 128): idx 3 = 380.4 us vs idx 0 = 420.2 us (-39.8 us / call)
+ALGO_INDEX: dict = {
+    (1024, 128): 3,
+    (1280, 128): 3,
+}  # (n, batch) -> index of the heuristic candidate used (default 0)
 FAST_ACCUM = (
     _sw.ENV.get("FOLDJET_ENGINE_TRIMUL_FP8_FASTACC") == "1"
     # cuBLASLt fast accumulation (opt-in: contraction 1.07-1.08x at L>=1024, error vs fp32 +0.03% on top of the 0.17% bf16 output rounding;
@@ -232,12 +238,35 @@ def _quant_mod():
         ensure_cuda_home()
         src = Path(__file__).resolve().parent / "_h100_fp8_quant.cu"
         _quant_ext = load_extension(
-            name="trimul_h100_fp8_quant_v1",
+            name="trimul_h100_fp8_quant_v2",
             sources=[str(src)],
             extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a", "--use_fast_math"],
             verbose=False,
         )
     return _quant_ext
+
+
+_K1_FP8_SCALES: dict = {}
+
+
+def get_k1_fp8_state(site_key):
+    """Return (scale [1], qinv_vec [C], scaled_amax [1]) if calibrated for site_key, else None."""
+    return _K1_FP8_SCALES.get(site_key)
+
+
+def init_k1_fp8_state(site_key, device, channels: int = 512):
+    """Create initial (scale=1, qinv=1, scaled_amax=0) state for direct-FP8 K1."""
+    s = torch.ones(1, dtype=torch.float32, device=device)
+    qinv = torch.ones(channels, dtype=torch.float32, device=device)
+    amax = torch.zeros(1, dtype=torch.float32, device=device)
+    state = (s, qinv, amax)
+    _K1_FP8_SCALES[site_key] = state
+    return state
+
+
+def update_k1_fp8_scale(state) -> None:
+    s, qinv, amax = state
+    _quant_mod().update_k1_fp8_scale(amax, s, qinv)
 
 
 def quant_dual_e4m3_delayed(x: torch.Tensor, site_key) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

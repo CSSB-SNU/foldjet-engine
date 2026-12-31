@@ -475,3 +475,196 @@ def forward_attention_pair_train(starting, ending, pair: torch.Tensor, mask: tor
         *ta._params(starting),
         *ta._params(ending),
     )
+
+
+# --------------------------------------------------------------------------------------------- Training MiniWorld TriMul K3 + Transition Fusion
+TRAIN_TRIMUL_TRANS_FUSE = os.environ.get("FJE_PAIR_BLOCK_TRAIN_TRIMUL_TRANS_FUSE", "1") != "0"
+
+
+def train_trimul_transition_refusal(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+    """None when MiniWorld training fusion serves ``trans(tri_multi(pair, mask))``."""
+    if not (TRAIN_FUSE and TRAIN_TRIMUL_TRANS_FUSE):
+        return "disabled"
+    if not torch.is_grad_enabled():
+        return "not training"
+    if not (
+        pair.requires_grad
+        or any(p.requires_grad for p in tri_multi.parameters())
+        or any(p.requires_grad for p in trans.parameters())
+    ):
+        return "no gradients required"
+    if (why := _pair_refusal(pair)) is not None:
+        return why
+    if not pair.is_contiguous() or pair.shape[1] != pair.shape[2] or pair.shape[1] % 64 != 0:
+        return "pair must be contiguous square [B, L, L, 128] with L % 64 == 0"
+    if getattr(tri_multi, "dead", False) or getattr(tri_multi, "backend", "pytorch") != "cuda":
+        return "not a live cuda BidirectionalTriangleMultiplication"
+    if tri_multi.training and tri_multi.p_drop > 0.0:
+        return "live dropout"
+    if tri_multi.d_hidden != 128 or tri_multi.ln_pair.eps != 1e-5 or tri_multi.ln_out.eps != 1e-5:
+        return "d_hidden 128 and LayerNorm eps 1e-5 required"
+    if mask is not None and mask.ndim != 2:
+        return "only 2D token mask supported"
+    from foldjet_engine.kernels.integrations import trimul_h100
+
+    if not trimul_h100.serves(tri_multi, pair):
+        return "trimul_h100 does not serve this call"
+    chunk, _ = trimul_h100._plan(tri_multi, pair, False)
+    if chunk < pair.shape[0]:
+        return "sample-chunked trimul path"
+    if trans.dead or trans.d_hidden != 128 or trans.n != 4 or getattr(trans, "backend", "pytorch") != "cuda":
+        return "pair Transition must be live d 128 / n 4 on cuda backend"
+    if trans.ln_in.weight is None or trans.ln_in.bias is None:
+        return "Transition LayerNorm has no affine"
+    mats = (trans.expand_a.weight, trans.expand_b.weight, trans.squeeze.weight)
+    if any(p.dtype not in (torch.bfloat16, torch.float32) for p in mats) or len({p.dtype for p in mats}) != 1:
+        return "Transition projections must share one dtype, bfloat16 or float32"
+    from foldjet_engine.kernels.transition.cuda import fp8_sm90a, fused_sm90a
+
+    if fp8_sm90a.POLICY is not None:
+        return "opt-in FP8 Transition route is armed"
+    if not fused_sm90a.supported(pair, mats[0], mats[2]):
+        return "fused sm90a Transition does not support this call"
+    return None
+
+
+class _TriMulTransitionTrainFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, eps_tm: float, eps_tr: float, pair: torch.Tensor, mask: torch.Tensor, *params):
+        from foldjet_engine.kernels.pair_block import cuda as pbc
+        from foldjet_engine.kernels.transition.cuda import fused_sm90a
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_pack as HP
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_training as HT
+
+        # params[:10]: wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo
+        # params[10:15]: tgw, tgb, wa, wb, ws
+        tm_orig = params[:10]
+        tgw, tgb, wa_orig, wb_orig, ws_orig = params[10:15]
+        x = pair.contiguous()
+        B, n, _, C = x.shape
+        rows = B * n
+
+        if mask.numel() == 0:
+            pair_mask = torch.ones(rows, device=x.device, dtype=torch.bool)
+        else:
+            pair_mask = mask.reshape(-1)
+            if pair_mask.dtype != torch.bool:
+                pair_mask = pair_mask != 0
+
+        tm_weights = list(tm_orig[:6])
+        tm_master = any(w.dtype == torch.float32 for w in tm_weights)
+        tm_native = T.preserve_training(C) or T.d128_training(x, bidirectional=True)
+        unit_scale = HP.training_unit_scale(x) if tm_native else x.new_ones((rows, C))
+
+        if tm_native:
+            tm_w_bf16 = list(HP.cast_training_weights(tm_weights))
+        elif tm_master:
+            tm_w_bf16 = [torch.empty_like(w, dtype=x.dtype) for w in tm_weights]
+            torch._foreach_copy_(tm_w_bf16, tm_weights)
+        else:
+            tm_w_bf16 = [w.contiguous() for w in tm_weights]
+
+        gi, bi, go, bo = [t.float().contiguous() for t in tm_orig[6:10]]
+        tm_leaves_bf16 = [x, *tm_w_bf16, gi, bi, go, bo]
+
+        # 1. TriMul K1 + cuBLAS contraction
+        with T.native_context(x.device), T.preserved_d128_context(T.d128_training(x, bidirectional=True)):
+            d = HT._data(tm_leaves_bf16, pair_mask, unit_scale)
+            ab = HT._front(d)
+            tri = HT._contract(ab, n, 0, site_ptr=d["wp"].data_ptr())
+            w1 = d["w1"]
+
+        # 2. Transition weight prep
+        wa, wb, ws, wst = fused_sm90a._cuda_prepare(wa_orig, wb_orig, ws_orig)
+        wa, wb, ws = wa.contiguous(), wb.contiguous(), ws.contiguous()
+        tgw_f, tgb_f = tgw.float().contiguous(), tgb.float().contiguous()
+
+        # 3. Fused TriMul K3 + Transition forward
+        out, y, xn_tm, ro_tm, xn_tr, rstd_tr, c1_tr = pbc.trimul_k3_transition_train(
+            x, tri, tm_w_bf16[4], tm_w_bf16[5], gi, bi, go, bo,
+            wa, wb, wst, tgw_f, tgb_f, eps_tm, eps_tr,
+        )
+
+        ctx.cfg = (eps_tm, eps_tr, tm_master, tm_native, (tgw.dtype, tgb.dtype, wa_orig.dtype, wb_orig.dtype, ws_orig.dtype))
+        ctx.tm_orig_dtypes = [x.dtype, *(p.dtype for p in tm_orig)]
+        ctx.save_for_backward(
+            x, pair_mask, unit_scale, *tm_orig, *tm_w_bf16,
+            ab, tri, xn_tm, ro_tm, w1,
+            y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        from foldjet_engine.kernels.transition.cuda import fused_sm90a
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_pack as HP
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_training as HT
+
+        _eps_tm, _eps_tr, tm_master, tm_native, tr_dtypes = ctx.cfg
+        gdt, bdt, adt, bwdt, sdt = tr_dtypes
+        s = ctx.saved_tensors
+        x, pair_mask, unit_scale = s[0], s[1], s[2]
+        tm_orig = list(s[3:13])
+        tm_w_bf16 = list(s[13:19])
+        ab, tri, xn_tm, ro_tm, w1 = s[19:24]
+        y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws = s[24:32]
+
+        # 1. Transition backward
+        dy_flat = dy.reshape(-1, dy.shape[-1]).contiguous()
+        if fused_sm90a.FROZEN_BWD and not any(ctx.needs_input_grad[14:19]):
+            (dy_tm,) = fused_sm90a._bwd_frozen_launch(dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws)
+            tr_pgrads = (None, None, None, None, None)
+        else:
+            dy_tm, dgam, dbeta, dwa, dwb, dws = fused_sm90a._bwd_launch(
+                dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws, adt == torch.float32
+            )
+            tr_pgrads = (dgam.to(gdt), dbeta.to(bdt), dwa.to(adt), dwb.to(bwdt), dws.to(sdt))
+
+        # 2. TriMul backward
+        tm_leaves_bf16 = [x, *tm_w_bf16, *tm_orig[6:10]]
+        empty_f32 = x.new_empty((0,), dtype=torch.float32)
+        grads = HT.backward(
+            tm_leaves_bf16, pair_mask, unit_scale,
+            [ab, tri, xn_tm, ro_tm, w1, empty_f32],
+            dy_tm.reshape_as(x), tm_master, tm_native, 0,
+        )
+        grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+        orig_leaves = [x, *tm_orig]
+        if tm_native:
+            grads = HP.native_training_grads(grads, orig_leaves)
+        else:
+            grads = [g.to(t.dtype) for g, t in zip(grads, orig_leaves, strict=True)]
+        return (None, None, grads[0], None, *grads[1:], *tr_pgrads)
+
+
+def forward_trimul_transition_train(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Training ``trans(tri_multi(pair, mask))`` with K3 + Transition fused via ``trimul_k3_transition_train_sm90``."""
+    m = mask.contiguous() if mask is not None else pair.new_empty(0, dtype=torch.bool)
+    tm_params = (
+        tri_multi.to_left.weight,
+        tri_multi.to_left_gate.weight,
+        tri_multi.to_right.weight,
+        tri_multi.to_right_gate.weight,
+        tri_multi.to_gate.weight,
+        tri_multi.to_out.weight,
+        tri_multi.ln_pair.weight,
+        tri_multi.ln_pair.bias,
+        tri_multi.ln_out.weight,
+        tri_multi.ln_out.bias,
+    )
+    tr_params = (
+        trans.ln_in.weight,
+        trans.ln_in.bias,
+        trans.expand_a.weight,
+        trans.expand_b.weight,
+        trans.squeeze.weight,
+    )
+    return _TriMulTransitionTrainFn.apply(
+        float(tri_multi.ln_pair.eps),
+        float(trans.ln_in.eps),
+        pair.contiguous(),
+        m,
+        *tm_params,
+        *tr_params,
+    )
