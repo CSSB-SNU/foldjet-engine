@@ -52,6 +52,8 @@ NS = (4, 2)
 #: False (``FJE_TRANSITION_FROZEN_BWD=0``, or set before a graph is captured: the A/B switch): a call in which no parameter requires grad runs
 #: the full backward (weight role and partial reductions) like any other
 FROZEN_BWD = _sw.ENV.get("FJE_TRANSITION_FROZEN_BWD", "1") != "0"
+#: True (default): zero-redundant-recompute unified 128-CTA backward (n=4, D=128, M>=16384) using Hopper TMA reduce-add.
+UNIFIED_BWD = os.environ.get("FJE_TRANSITION_UNIFIED_BWD", "1") != "0"
 
 
 @functools.lru_cache(maxsize=1)
@@ -388,9 +390,15 @@ def _bwd_launch(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns (dx, dgamma, dbeta, dWa, dWb, dWs); ``dx`` already carries the residual branch."""
     args = (dy, x, xn, rstd, c1, gamma, wa, wb, ws, fp32_dw)
-    config = _select_schedule(args, backward=True, save=True)
     if _is_fake(dy, x):
         return _bwd_launch_fake(*args)
+    if UNIFIED_BWD and wa.shape == (512, 128) and dy.shape[0] >= 16384 and dy.shape[0] % 128 == 0 and num_sms(dy.device) >= 128:
+        from . import unified_bwd_sm90a
+
+        dxn_mode = int(os.environ.get("FJE_UNIFIED_BWD_DXN_MODE", "4"))
+        repl = int(os.environ.get("FJE_UNIFIED_BWD_REPL", "16"))
+        return tuple(unified_bwd_sm90a._ext(dxn_mode, repl).transition_bwd_unified_sm90a(*args))
+    config = _select_schedule(args, backward=True, save=True)
     return tuple(_ext(config["ctas"], config["dw_repl"], True, wa.shape[0] // 128).transition_fused_bwd_native(*args))
 
 
