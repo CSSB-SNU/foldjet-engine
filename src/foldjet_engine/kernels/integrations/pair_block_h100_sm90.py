@@ -479,6 +479,20 @@ def forward_attention_pair_train(starting, ending, pair: torch.Tensor, mask: tor
 
 # --------------------------------------------------------------------------------------------- Training MiniWorld TriMul K3 + Transition Fusion
 TRAIN_TRIMUL_TRANS_FUSE = os.environ.get("FJE_PAIR_BLOCK_TRAIN_TRIMUL_TRANS_FUSE", "1") != "0"
+TRAIN_TRIMUL_TRANS_BWD_FUSE = os.environ.get("FJE_PAIR_BLOCK_TRAIN_TRIMUL_TRANS_BWD_FUSE", "1") != "0"
+_ZT_FP8_STATES: dict = {}
+
+
+def _get_zt_fp8_state(key, device):
+    st = _ZT_FP8_STATES.get(key)
+    if st is None:
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+
+        if len(_ZT_FP8_STATES) >= 64:
+            _ZT_FP8_STATES.pop(next(iter(_ZT_FP8_STATES)))
+        st = F8.BidirFP8State.create(device, headroom=1.25, fast_accum=True)
+        _ZT_FP8_STATES[key] = st
+    return st
 
 
 def train_trimul_transition_refusal(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
@@ -568,11 +582,35 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
         gi, bi, go, bo = [t.float().contiguous() for t in tm_orig[6:10]]
         tm_leaves_bf16 = [x, *tm_w_bf16, gi, bi, go, bo]
 
-        # 1. TriMul K1 + cuBLAS contraction
+        # 1. TriMul K1 + contraction (Zero-Transpose FP8 when FJE_TRIMUL_FP8=1 at L=384/768, else pure BF16)
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
+        use_zt_fp8 = bool(_S.TRIMUL_FP8 and B == 1 and pair_mask.ndim == 1 and n in (384, 768))
+        fp8_key = (tm_orig[5].data_ptr(), n, x.device.index) if use_zt_fp8 else None
         with T.native_context(x.device), T.preserved_d128_context(T.d128_training(x, bidirectional=True)):
             d = HT._data(tm_leaves_bf16, pair_mask, unit_scale)
-            ab = HT._front(d)
-            tri = HT._contract(ab, n, 0, site_ptr=d["wp"].data_ptr())
+            if use_zt_fp8:
+                from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+                from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+                st = _get_zt_fp8_state(fp8_key, x.device)
+                ab = F8.front_bidir_fp8(
+                    x,
+                    d["mask"],
+                    d["gi"],
+                    d["bi"],
+                    wq=tm_w_bf16[:4],
+                    inv_scale=st.inv_scale[:4],
+                    amax=st.amax[:4],
+                    save_xn=False,
+                )
+                tri = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+                s_lo, s_li, s_ro, s_ri = st.scale[0, 0:1], st.scale[1, 0:1], st.scale[2, 0:1], st.scale[3, 0:1]
+                TC8.contract_tc8_bidir(ab[:128], ab[256:384], tri[:128], s_lo, s_ro, "nt", fast_accum=st.fast_accum)
+                TC8.contract_tc8_bidir(ab[128:256], ab[384:], tri[128:], s_li, s_ri, "tn", fast_accum=st.fast_accum)
+            else:
+                ab = HT._front(d)
+                tri = HT._contract(ab, n, 0, site_ptr=d["wp"].data_ptr())
             w1 = d["w1"]
 
         # 2. Transition weight prep
@@ -586,7 +624,7 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
             wa, wb, wst, tgw_f, tgb_f, eps_tm, eps_tr,
         )
 
-        ctx.cfg = (eps_tm, eps_tr, tm_master, tm_native, (tgw.dtype, tgb.dtype, wa_orig.dtype, wb_orig.dtype, ws_orig.dtype))
+        ctx.cfg = (eps_tm, eps_tr, tm_master, tm_native, (tgw.dtype, tgb.dtype, wa_orig.dtype, wb_orig.dtype, ws_orig.dtype), fp8_key)
         ctx.tm_orig_dtypes = [x.dtype, *(p.dtype for p in tm_orig)]
         ctx.save_for_backward(
             x, pair_mask, unit_scale, *tm_orig, *tm_w_bf16,
@@ -601,7 +639,7 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
         from foldjet_engine.kernels.trimul_inproj.cuda import _h100_pack as HP
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_training as HT
 
-        _eps_tm, _eps_tr, tm_master, tm_native, tr_dtypes = ctx.cfg
+        _eps_tm, _eps_tr, tm_master, tm_native, tr_dtypes, fp8_key = ctx.cfg
         gdt, bdt, adt, bwdt, sdt = tr_dtypes
         s = ctx.saved_tensors
         x, pair_mask, unit_scale = s[0], s[1], s[2]
@@ -609,27 +647,99 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
         tm_w_bf16 = list(s[13:19])
         ab, tri, xn_tm, ro_tm, w1 = s[19:24]
         y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws = s[24:32]
+        n = x.shape[1]
 
-        # 1. Transition backward
         dy_flat = dy.reshape(-1, dy.shape[-1]).contiguous()
-        if fused_sm90a.FROZEN_BWD and not any(ctx.needs_input_grad[14:19]):
-            (dy_tm,) = fused_sm90a._bwd_frozen_launch(dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws)
-            tr_pgrads = (None, None, None, None, None)
-        else:
-            dy_tm, dgam, dbeta, dwa, dwb, dws = fused_sm90a._bwd_launch(
-                dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws, adt == torch.float32
-            )
-            tr_pgrads = (dgam.to(gdt), dbeta.to(bdt), dwa.to(adt), dwb.to(bwdt), dws.to(sdt))
-
-        # 2. TriMul backward
         tm_leaves_bf16 = [x, *tm_w_bf16, *tm_orig[6:10]]
         empty_f32 = x.new_empty((0,), dtype=torch.float32)
-        grads = HT.backward(
-            tm_leaves_bf16, pair_mask, unit_scale,
-            [ab, tri, xn_tm, ro_tm, w1, empty_f32],
-            dy_tm.reshape_as(x), tm_master, tm_native, 0,
-        )
-        grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+
+        # Fused Backward Boundary: Transition unified dxn_only -> fused (Transition LN_bwd + TriMul B1) -> contracts -> B7
+        if (
+            fp8_key is None
+            and TRAIN_TRIMUL_TRANS_BWD_FUSE
+            and fused_sm90a.UNIFIED_BWD
+            and HT.BIDIR_B1_V2
+            and HT.BIDIR_B7_V2
+            and n >= 768
+            and n % 64 == 0
+            and any(ctx.needs_input_grad[14:19])
+            and wa.shape == (512, 128)
+        ):
+            from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_bwd as TRB1
+            from foldjet_engine.kernels.transition.cuda import unified_bwd_sm90a as UBWD
+            from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_b7_v2 as B7V2
+
+            dxn_mode = int(os.environ.get("FJE_UNIFIED_BWD_DXN_MODE", "4"))
+            repl = int(os.environ.get("FJE_UNIFIED_BWD_REPL", "16"))
+            dxn_buf, dwa, dwb, dws = UBWD._ext(dxn_mode, repl).transition_bwd_unified_dxn_only(
+                dy_flat, y, xn_tr, wa, wb, ws, adt == torch.float32
+            )
+            with T.native_context(x.device), T.preserved_d128_context(tm_native):
+                d = HT._data(tm_leaves_bf16, pair_mask, unit_scale, packed=w1, for_backward=True)
+                d["master_weights"] = tm_master
+                dy_tm, dgam, dbeta, dg, dwg, dt, dgo, dbo, dwp = TRB1.Plan(
+                    dict(d, x=xn_tm),
+                    dxn_buf,
+                    y,
+                    dy_flat,
+                    rstd_tr,
+                    c1_tr,
+                    tgw_f,
+                    tri,
+                    ro_tm,
+                    defines={"MASTER_FP32": int(tm_master)},
+                )()
+                dxn_buf.zero_()
+                dl, dr = HT._contract_grads(ab, dt, n, 0, site_ptr=d["wp"].data_ptr())
+                b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
+                dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
+                grads = [
+                    dx.reshape_as(x),
+                    *(w.t() for w in b7.dw.unbind()),
+                    HP.dense_native(dwg.t()) if T.preserve_d128_training() else dwg.t().contiguous(),
+                    dwp,
+                    dgi,
+                    dbi,
+                    dgo,
+                    dbo,
+                ]
+            tr_pgrads = (dgam.to(gdt), dbeta.to(bdt), dwa.to(adt), dwb.to(bwdt), dws.to(sdt))
+        else:
+            # 1. Transition backward
+            if fused_sm90a.FROZEN_BWD and not any(ctx.needs_input_grad[14:19]):
+                (dy_tm,) = fused_sm90a._bwd_frozen_launch(dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws)
+                tr_pgrads = (None, None, None, None, None)
+            else:
+                dy_tm, dgam, dbeta, dwa, dwb, dws = fused_sm90a._bwd_launch(
+                    dy_flat, y, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws, adt == torch.float32
+                )
+                tr_pgrads = (dgam.to(gdt), dbeta.to(bdt), dwa.to(adt), dwb.to(bwdt), dws.to(sdt))
+
+            # 2. TriMul backward
+            if fp8_key is not None:
+                from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
+                from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+                st = _get_zt_fp8_state(fp8_key, x.device)
+                with T.native_context(x.device), T.preserved_d128_context(tm_native):
+                    grads = TC8._zt_bidir_fp8_bwd(
+                        tm_leaves_bf16,
+                        pair_mask,
+                        unit_scale,
+                        (ab, tri, xn_tm, ro_tm, w1),
+                        dy_tm.reshape_as(x),
+                        st,
+                        fp32_dw=tm_master,
+                    )
+            else:
+                grads = HT.backward(
+                    tm_leaves_bf16, pair_mask, unit_scale,
+                    [ab, tri, xn_tm, ro_tm, w1, empty_f32],
+                    dy_tm.reshape_as(x), tm_master, tm_native, 0,
+                )
+                grads = [grads[0], *(w.t() for w in grads[1].unbind()), *grads[2:]]
+
         orig_leaves = [x, *tm_orig]
         if tm_native:
             grads = HP.native_training_grads(grads, orig_leaves)

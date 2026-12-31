@@ -34,7 +34,7 @@ def _is_fake(*tensors) -> bool:
 def _ext(dxn_mode: int = 4, repl: int = 16):
     ensure_cuda_home()
     return load_extension(
-        name=f"transition_bwd_unified_sm90a_m{dxn_mode}_r{repl}_v5",
+        name=f"transition_bwd_unified_sm90a_m{dxn_mode}_r{repl}_v6",
         sources=[str(_dir / "transition_bwd_unified_sm90a.cu")],
         extra_cuda_cflags=[
             *host_flags(),

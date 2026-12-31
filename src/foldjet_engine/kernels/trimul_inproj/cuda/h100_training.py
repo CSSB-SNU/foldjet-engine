@@ -20,6 +20,26 @@ BIDIR_B1_V2 = os.environ.get("FJE_BIDIR_B1_V2", "1") != "0"
 BIDIR_B7_V2 = os.environ.get("FJE_BIDIR_B7_V2", "1") != "0"
 
 _BIDIR_FP8_CACHE: dict = {}
+_ZT_FP8_STATES: dict = {}
+
+
+def _get_zt_fp8_state(key, device):
+    st = _ZT_FP8_STATES.get(key)
+    if st is None:
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+
+        if len(_ZT_FP8_STATES) >= 64:
+            _ZT_FP8_STATES.pop(next(iter(_ZT_FP8_STATES)))
+        st = F8.BidirFP8State.create(device, headroom=1.25, fast_accum=True)
+        _ZT_FP8_STATES[key] = st
+    return st
+
+
+def _use_zt_fp8(n: int, x: torch.Tensor, mask: torch.Tensor, direction: int = 0) -> bool:
+    """Zero-Transpose tc8_bidir_sm90 FP8 beats BF16 at both L=384 (-36 us) and L=768 (-163 us) with upd_rms <= 3.7%."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
+    return bool(_S.TRIMUL_FP8 and direction == 0 and x.shape[-1] == 128 and x.shape[0] == 1 and mask.ndim == 1 and n in (384, 768))
 
 
 def _cache_bidir_fp8(ab: torch.Tensor, entry) -> None:
@@ -349,7 +369,7 @@ def _forward_fake(leaves, mask, ds, direction=0):
     if WIDE.supports(d, n):
         return [torch.empty_like(x), *WIDE.saved_like(x, selected=T.bidi_training(x))]
     rows = x.shape[0] * n  # batched samples: planes [c, B n, n], statistics [2 B n n]
-    ab_dtype = torch.float8_e4m3fn if _use_direct_fp8(n, x, mask) else x.dtype
+    ab_dtype = torch.float8_e4m3fn if (_use_direct_fp8(n, x, mask) or _use_zt_fp8(n, x, mask, direction)) else x.dtype
     return [
         torch.empty_like(x),
         x.new_empty((4 * d, rows, n), dtype=ab_dtype),
@@ -375,6 +395,12 @@ def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, di
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_output as O
 
         d = _data(leaves, mask, ds)
+        if _use_zt_fp8(n, x, mask, direction):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+            st = _get_zt_fp8_state((d["wp"].data_ptr(), n, x.device.index), x.device)
+            y, ab, tri, xn, ro, w1 = TC8._zt_bidir_fp8_fwd(leaves, mask, ds, st)
+            return [y, ab, tri, xn, ro, w1, x.new_empty((0,), dtype=torch.float32)]
         if _use_direct_fp8(n, x, mask):
             site = (d["wp"].data_ptr(), direction, n, n)
             ab, scale = _front_fp8(d, site)
@@ -475,6 +501,37 @@ def backward(
 
         d = _data(leaves, mask, ds, packed=packed, for_backward=True)
         d["master_weights"] = fp32_dw
+        if ab.dtype == torch.float8_e4m3fn and direction == 0 and x.shape[0] == 1 and mask.ndim == 1 and n in (384, 768):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+            st = _get_zt_fp8_state((d["wp"].data_ptr(), n, x.device.index), x.device)
+            b1 = F8.B1FP8Plan(dict(d, x=xn), dy, tri, stats, st.inv_scale[4:6], st.amax[4:6], master=fp32_dw)
+            dg, dwg, dt8, dgo, dbo, dwp = b1()
+            dl = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+            dr = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+            s_lo, s_li, s_ro, s_ri = st.scale[0, 0:1], st.scale[1, 0:1], st.scale[2, 0:1], st.scale[3, 0:1]
+            s_dto, s_dti = st.scale[4, 0:1], st.scale[5, 0:1]
+            fa = st.fast_accum
+            TC8.contract_tc8_bidir(ab[384:], dt8[128:], dl[128:], s_ri, s_dti, "nt", fast_accum=fa)
+            TC8.contract_tc8_bidir(ab[128:256], dt8[128:], dr[128:], s_li, s_dti, "nn", fast_accum=fa)
+            TC8.contract_tc8_bidir(dt8[:128], ab[256:384], dl[:128], s_dto, s_ro, "nn", fast_accum=fa)
+            TC8.contract_tc8_bidir(dt8[:128], ab[:128], dr[:128], s_dto, s_lo, "tn", fast_accum=fa)
+            b7 = B7V2.Plan(d, dy, dl, dr, dg, xn=xn)
+            dx, dwl, dwlg, dwr, dwrg, dgi, dbi = b7()
+            F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, st.sat, headroom=st.headroom, length=n)
+            from ._h100_pack import dense_native
+
+            return [
+                dx.reshape_as(x),
+                b7.dw,
+                dense_native(dwg.t()) if T.preserve_d128_training() else dwg.t().contiguous(),
+                dwp,
+                dgi,
+                dbi,
+                dgo,
+                dbo,
+            ]
         if BIDIR_B1_V2 and n >= 128 and n % 64 == 0:
             b1 = B1V2.Plan(dict(d, x=xn), dy, tri, stats, defines={"MASTER_FP32": int(fp32_dw)})
         else:

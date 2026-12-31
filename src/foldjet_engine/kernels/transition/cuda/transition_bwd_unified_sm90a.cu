@@ -743,7 +743,77 @@ std::vector<torch::Tensor> transition_bwd_unified_sm90a(
   return {dx, dgam, dbeta, dWa, dWb, dWs};
 }
 
+std::vector<torch::Tensor> transition_bwd_unified_dxn_only(
+    torch::Tensor dy, torch::Tensor x, torch::Tensor xn,
+    torch::Tensor wa, torch::Tensor wb, torch::Tensor ws, bool fp32_dw) {
+  using namespace unified_bwd;
+  c10::cuda::CUDAGuard guard(x.device());
+  expect(cudaSetDevice(x.get_device()) == cudaSuccess, "CUDA context initialization failed");
+  const int64_t M = x.size(0), D = x.size(1), H = wa.size(0);
+  expect(dy.is_cuda() && dy.is_contiguous() && dy.scalar_type() == torch::kBFloat16, "dy must be contiguous cuda bf16");
+  expect(x.is_cuda() && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x must be contiguous cuda bf16");
+  expect(xn.is_cuda() && xn.is_contiguous() && xn.scalar_type() == torch::kBFloat16, "xn must be contiguous cuda bf16");
+  expect(D == D_ && H == H_, "built for D=128, H=512 only");
+  expect(M % WGR == 0, "M must be a multiple of 64");
+  expect(wa.is_contiguous() && wb.is_contiguous() && ws.is_contiguous(), "weights must be contiguous");
+  expect(ws.size(0) == D_ && ws.size(1) == H_, "ws must be [128, 512]");
+
+  auto f32 = x.options().dtype(torch::kFloat32);
+  auto partw = torch::empty({NCTA * 3 * HS * D_}, f32);
+  auto dWa = torch::empty(wa.sizes(), fp32_dw ? f32 : wa.options());
+  auto dWb = torch::empty(wb.sizes(), fp32_dw ? f32 : wb.options());
+  auto dWs = torch::empty(ws.sizes(), fp32_dw ? f32 : ws.options());
+  auto dxn_buf = get_zeroed_dxn_buf(x, M);
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  static const bool ready = [] {
+    cudaError_t e = cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(transition_bwd_unified_sm90a_kernel),
+        cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+    if (e != cudaSuccess)
+      throw std::runtime_error(std::string("transition_bwd_unified_sm90a smem opt-in: ") + cudaGetErrorString(e));
+    return true;
+  }();
+  (void)ready;
+
+  const auto& mdy = tile_map(dy, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
+  const auto& mxn = tile_map(xn, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
+  const auto& mws = tile_map(ws, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, H_, D_, 64, 128);
+  const auto& mwa = tile_map(wa, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
+  const auto& mwb = tile_map(wb, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
+#if DXN_MODE == 4
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
+#else
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4, D_, M, 32, 64);
+#endif
+
+  transition_bwd_unified_sm90a_kernel<<<NCTA, 384, SMEM_BYTES, stream>>>(
+      mdy, mxn, mws, mwa, mwb, mdxn,
+      dxn_buf.data_ptr(), partw.data_ptr<float>(),
+      static_cast<int>(M), static_cast<int>(M / WGR));
+
+  const int work = 3 * NSL * HS * D_;
+  if (fp32_dw) {
+    reduce_partials_unified_k<float><<<(work + 255) / 256, 256, 0, stream>>>(
+        partw.data_ptr<float>(),
+        dWa.data_ptr<float>(), dWb.data_ptr<float>(), dWs.data_ptr<float>(),
+        nullptr, 0, nullptr, nullptr);
+  } else {
+    reduce_partials_unified_k<__nv_bfloat16><<<(work + 255) / 256, 256, 0, stream>>>(
+        partw.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dWa.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(dWb.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(dWs.data_ptr()),
+        nullptr, 0, nullptr, nullptr);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  return {dxn_buf, dWa, dWb, dWs};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("transition_bwd_unified_sm90a", &transition_bwd_unified_sm90a,
         "Zero-redundant-recompute unified sm_90a Transition backward (D=128, H=512, pure BF16)");
+  m.def("transition_bwd_unified_dxn_only", &transition_bwd_unified_dxn_only,
+        "Unified sm_90a Transition backward returning dxn_buf + dW (for fused LN_bwd + TriMul B1)");
 }

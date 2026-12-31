@@ -1,13 +1,18 @@
 // PairformerBlock training boundary kernel for H100 (sm_90a), d_pair 128, bf16:
 // Bidirectional TriangleMultiplication output projection + residual (save_k3) fused with Pair Transition forward (n=4, H=512).
 //
-// Architecture v2 (sm_90a, 0-spill):
+// Architecture KDA (sm_90a, 384 threads = 1 PWG + 2 CWG, 0-spill):
 //   - 3 warpgroups (384 threads): WG 0 = 4-warp async TMA producer (X, TRI, AB/Wo ring, Ws^T ring); WG 1..2 = 2 consumers (64 rows each)
-//   - Dynamic register reallocation: reg_dealloc<40> (producer) / reg_alloc<232> (consumers) -> 0B stack frame, 0B spill stores/loads
-//   - Resident Wg (32 KB) + SMEM-staged LayerNorm params (gi, bi, tgw, tgb, 2 KB)
-//   - L2::evict_first on streaming reads (x, tri) and write-only TMA outputs (xn_tm, y, xn_tr, out); L2::evict_last on weights; st.global.cs on fp32 stats
-//   - Overlapped LN_in(x) under Wo (16 WGMMAs), overlapped xn_tm TMA store under Wg, overlapped xn_tr TMA store under expand(0)
-//   - Early TRI prefetch at j == 1, strict warpgroup turns (bar.sync 5/6, 256) in Transition, single-thread (wtid == 0) empty-barrier arrivals
+//   - Dynamic register reallocation: reg_dealloc<40> (producer) / reg_alloc<232> (2 consumers) -> 0B stack frame, 0B spill
+//   - Resident Wg (32 KB) + SMEM-staged LayerNorm params (gi, bi, tgw, tgb, 2 KB); pfTmaps
+//   - KDA Stage 1A/1B overlap: LN_in(x) overlaps under [Wo0, Wo1]; after wg_wait<1>() completes Wo0, Wg is issued immediately
+//     while Wo1 is still in flight on Tensor Cores (eliminating the Wo -> Wg drain bubble), with xn_tm TMA store overlapped under [Wo1, Wg]
+//   - KDA Stage 2 Transition pipeline:
+//       * Zero bar.sync 5/6 serialization between compute warpgroups (62.6%+ SM tensor throughput vs v2's 54.3%)
+//       * down(j) issued immediately on B_WS_FULL without blocking on B_AB_FULL[j+1]
+//       * expand(j+1) overlapped with down(j) via wg_wait<1>()
+//       * Overlapped xn_tr TMA store under expand(0), early TRI prefetch at j == 1
+//   - L2::evict_first on streaming I/O; L2::evict_last on weights; st.global.cs on fp32 stats
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <torch/extension.h>
@@ -15,19 +20,11 @@
 #include "sm90.cuh"
 using namespace sm90;
 
-namespace tmtr {
+namespace tmtr_kda {
 constexpr int HT = 16384, AB_B = 32768, TRI_B = 32768;
 constexpr int NCH = 8, NCW = 2, NSLOT = 2, NTHR = (NCW + 1) * 128;
 constexpr int AB_PER_TILE = 2 + NCH;  // 2 x 32KB for Wo + 8 x 32KB for [Wa_j; Wb_j] = 10
 
-// Shared memory layout (231,560 B <= 232,448 B):
-//   [0 .. 65536)      : 2-slot AB/Wo ring (2 x 32 KB)
-//   [65536 .. 98304)  : 2-slot Ws^T ring (2 x 16 KB)
-//   [98304 .. 131072) : Resident Wg (32 KB)
-//   [131072 .. 163840): X buffers (2 x 16 KB, reused for y and out)
-//   [163840 .. 229376): TRI buffers (2 x 32 KB; once fx is in regs, +0 stages xn_tm and +16384 stages xn_tr)
-//   [229376 .. 231424): LN params gi, bi, tgw, tgb (4 x 128 x 4 B = 2048 B)
-//   [231424 .. 231560): 17 mbarriers (136 B)
 constexpr int F_AB = 0;
 constexpr int F_WS = F_AB + NSLOT * AB_B;
 constexpr int F_WG = F_WS + NSLOT * HT;
@@ -46,8 +43,17 @@ constexpr int B_WS_FULL = B_AB_EMPTY + 8 * NSLOT;
 constexpr int B_WS_EMPTY = B_WS_FULL + 8 * NSLOT;
 constexpr int NBAR = 1 + 4 * NCW + 4 * NSLOT;  // 17
 constexpr int SMEM = F_BAR + NBAR * 8;
-static_assert(SMEM <= 232448, "trimul_k3_transition_train shared memory budget");
+static_assert(SMEM <= 232448, "trimul_k3_transition_train_kda shared memory budget");
 static_assert(F_X % 1024 == 0 && F_TRI % 1024 == 0 && F_WG % 1024 == 0, "128B-swizzled tiles");
+
+template <class... M>
+__device__ __forceinline__ void pfTmaps(const M*... m) {
+  const void* const ms[] = {static_cast<const void*>(m)...};
+#pragma unroll
+  for (const void* x : ms) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory");
+  }
+}
 
 __device__ __forceinline__ float sigmoid_t(float x) {
   float t;
@@ -100,7 +106,6 @@ __device__ __forceinline__ void stg_cs(float* p, float v) {
   asm volatile("st.global.cs.f32 [%0], %1;\n" :: "l"(p), "f"(v) : "memory");
 }
 
-// Fragment LayerNorm over K = 256 channels (KS = 16), gamma/beta via L1 __ldg.
 __device__ __forceinline__ float4 ln_frag_256(uint32_t (&af)[16][4], const float* __restrict__ gm_p,
                                               const float* __restrict__ bt_p, int t4, float eps) {
   constexpr float invC = 1.f / 256.f;
@@ -139,7 +144,6 @@ __device__ __forceinline__ float4 ln_frag_256(uint32_t (&af)[16][4], const float
   return make_float4(mu0, r0, mu1, r1);
 }
 
-// Fragment LayerNorm over K = 128 channels (KS = 8), gamma/beta from SMEM (zero global loads).
 __device__ __forceinline__ float4 ln_frag_128_smem(uint32_t (&af)[8][4], uint32_t sg, uint32_t sb, int t4, float eps) {
   constexpr float invC = 1.f / 128.f;
   float s0 = 0.f, s1 = 0.f;
@@ -176,9 +180,9 @@ __device__ __forceinline__ float4 ln_frag_128_smem(uint32_t (&af)[8][4], uint32_
   }
   return make_float4(mu0, r0, mu1, r1);
 }
-}  // namespace tmtr
+}  // namespace tmtr_kda
 
-__global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90(
+__global__ void __launch_bounds__(tmtr_kda::NTHR, 1) trimul_k3_transition_train_kda_sm90(
     const __grid_constant__ CUtensorMap mx,       // x [M][128] bf16, box (64, 64)
     const __grid_constant__ CUtensorMap mtri,     // tri [256][B*L][L] bf16, 3D dims (L, B*L, 256), box (64, 1, 64)
     const __grid_constant__ CUtensorMap mwo,      // Wo [128][256] bf16, box (64, 128)
@@ -197,7 +201,7 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
     float* __restrict__ rstd_tr,                  // [M] fp32
     float* __restrict__ c1_tr,                    // [M] fp32 (= mean_tr * rstd_tr)
     int L, int M, int tiles, float eps_tm, float eps_tr) {
-  using namespace tmtr;
+  using namespace tmtr_kda;
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t su = sa(sm);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -222,9 +226,7 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
   }
 
   if (tid == 0) {
-    prefetch_map(&mx); prefetch_map(&mtri); prefetch_map(&mwo); prefetch_map(&mwg);
-    prefetch_map(&mwa); prefetch_map(&mwb); prefetch_map(&mwst);
-    prefetch_map(&mxn_tm); prefetch_map(&my); prefetch_map(&mxn_tr); prefetch_map(&mout);
+    pfTmaps(&mx, &mtri, &mwo, &mwg, &mwa, &mwb, &mwst, &mxn_tm, &my, &mxn_tr, &mout);
     bar_init(reinterpret_cast<uint64_t*>(sm + B_WG_FULL), 1);
     for (int c = 0; c < NCW; ++c) {
       bar_init(reinterpret_cast<uint64_t*>(sm + B_P_FULL + 8 * c), 1);
@@ -333,18 +335,9 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
   const int lrow = 16 * w4 + r8 + 8 * (mat & 1), lcol8 = lane >> 4;
   const int tokc = 16 * w4 + ((mat & 1) ? 8 : 0);
 
-  auto at = [&](uint32_t base, int kb) {
+  auto at = [&](uint32_t base, int kb) __attribute__((always_inline)) {
     const int c16 = 2 * kb + lcol8;
     return base + (c16 >> 3) * 8192 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4);
-  };
-
-  auto turn_take = [&](bool first_turn) {
-    if (cw == 1) named_sync(5, 256);
-    else if (!first_turn) named_sync(6, 256);
-  };
-  auto turn_pass = [&](bool last_turn) {
-    if (cw == 0) named_arrive(5, 256);
-    else if (!last_turn) named_arrive(6, 256);
   };
 
   wait(su + B_WG_FULL, 0);
@@ -354,15 +347,16 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
     const bool valid = tIdx < tiles;
     const int t = valid ? tIdx : tiles - 1;
     const uint32_t it_ph = (uint32_t)(it & 1);
-    auto abPh = [&](int q) -> uint32_t { return it_ph ^ (uint32_t)((q >> 1) & 1); };
+    auto abPh = [&](int q) __attribute__((always_inline)) -> uint32_t { return it_ph ^ (uint32_t)((q >> 1) & 1); };
 
     // =========================================================================
-    // STAGE 1A: LN_out(tri) + Wo GEMM (16 WGMMAs) WITH LN_in(x) OVERLAPPED UNDER Wo!
+    // STAGE 1A + 1B: KDA Wo0 -> Wo1 -> LN_in(x) -> Wg overlapped under Wo1 -> xn_tm store!
     // =========================================================================
     float accP[64];
-    uint32_t fz[8][4];
+    float accG[64];
     {
       uint32_t fx[16][4];
+      uint32_t fz[8][4];
       wait(su + B_TRI_FULL + 8 * cw, it_ph);
 #pragma unroll
       for (int ks = 0; ks < 16; ++ks) {
@@ -370,7 +364,7 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
         const uint32_t addr = uTri + (uint32_t)krow * 128u + (((uint32_t)(tokc * 2)) ^ (((uint32_t)krow & 7u) << 4));
         ldsm_x4_t(addr, fx[ks]);
       }
-      const float4 st_out = tmtr::ln_frag_256(fx, go, bo, t4, eps_tm);
+      const float4 st_out = tmtr_kda::ln_frag_256(fx, go, bo, t4, eps_tm);
       if (t4 == 0 && valid) {
         const int rA = t * 64 + 16 * w4 + (lane >> 2);
         const int rB = rA + 8;
@@ -381,7 +375,6 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
       }
 
       const uint64_t dAB = desc_k128(su + F_AB);
-      tmtr::initF(accP);
       wait(su + B_AB_FULL + 0, abPh(0));
       fence_regs(accP);
       wg_fence();
@@ -400,29 +393,19 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
       }
       wg_commit();
 
-      // Overlap LN_in(x) under Wo (16 WGMMAs in flight!)
+      // Overlap LN_in(x) under [Wo0, Wo1] (16 WGMMAs in flight!)
       wait(su + B_P_FULL + 8 * cw, it_ph);
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) ldsm_x4(at(uX, kb), fz[kb]);
-      (void)tmtr::ln_frag_128_smem(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
+      (void)tmtr_kda::ln_frag_128_smem(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
 
+      // Complete Wo0 (fx[0..7] now dead) and immediately issue Wg while Wo1 is STILL running!
       wg_wait<1>();
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) fence_regs(fx[ks]);
       if (wtid == 0) arrive(su + B_AB_EMPTY + 0);
 
-      wg_wait<0>();
-      fence_regs(accP);
-#pragma unroll
-      for (int ks = 0; ks < 16; ++ks) fence_regs(fx[ks]);
-      if (wtid == 0) arrive(su + B_AB_EMPTY + 8);
-    }  // fx[16][4] is dead
-
-    // =========================================================================
-    // STAGE 1B: Wg GEMM (8 WGMMAs, resident F_WG) + overlapped xn_tm TMA store
-    // =========================================================================
-    float accG[64];
-    {
       const uint64_t dWg = desc_k128(su + F_WG);
-      tmtr::initF(accG);
       fence_regs(accG);
       wg_fence();
 #pragma unroll
@@ -431,8 +414,8 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
       }
       wg_commit();
 
-      // Overlap staging + TMA store of xn_tm into uTri + 0 while Wg GEMM is in flight
-      // (wg_wait<0>() above already synced all 128 threads after ldsm_x4_t on uTri!)
+      // Stage + TMA store xn_tm while [Wo1, Wg] are BOTH in flight!
+      // (wg_wait<1>() above already synced all 128 threads after ldsm_x4_t on uTri!)
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) stsm_x4(at(uTri, kb), fz[kb][0], fz[kb][1], fz[kb][2], fz[kb][3]);
       fence_proxy_async();
@@ -443,11 +426,19 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
         bulk_commit();
       }
 
+      // Complete Wo1 -> release AB[1] (TMA immediately starts loading Wa_1/Wb_1!)
+      wg_wait<1>();
+      fence_regs(accP);
+#pragma unroll
+      for (int ks = 8; ks < 16; ++ks) fence_regs(fx[ks]);
+      if (wtid == 0) arrive(su + B_AB_EMPTY + 8);
+
+      // Complete Wg
       wg_wait<0>();
       fence_regs(accG);
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) fence_regs(fz[ks]);
-    }  // fz[8][4] is dead
+    }  // fx[16][4] and fz[8][4] are dead
 
     // K3 Epilogue: y = bf16(fmaf(accP * sigmoid(accG), 1.0f, x))
     uint32_t af[8][4];
@@ -462,7 +453,7 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           const int ai = 4 * (2 * kb + (e >> 1)) + 2 * (e & 1);
-          const float s0 = tmtr::sigmoid_t(accG[ai]), s1 = tmtr::sigmoid_t(accG[ai + 1]);
+          const float s0 = tmtr_kda::sigmoid_t(accG[ai]), s1 = tmtr_kda::sigmoid_t(accG[ai + 1]);
           af[kb][e] = pack2(fmaf(accP[ai], s0, bflo(xr[u][e])), fmaf(accP[ai + 1], s1, bfhi(xr[u][e])));
         }
       }
@@ -478,11 +469,10 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
     }
 
     // =========================================================================
-    // STAGE 2: Pair Transition with strict warpgroup Tensor Core turns
-    // Overlap xn_tr staging + TMA store UNDER expand(0)!
+    // STAGE 2: Pair Transition — KDA Async Pipeline (ZERO bar.sync 5/6!)
     // =========================================================================
     {
-      const float4 st_tr = tmtr::ln_frag_128_smem(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
+      const float4 st_tr = tmtr_kda::ln_frag_128_smem(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
       if (t4 == 0 && valid) {
         const int rA = t * 64 + 16 * w4 + (lane >> 2);
         const int rB = rA + 8;
@@ -495,26 +485,22 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
 
     const uint64_t dAB = desc_k128(su + F_AB);
     const uint64_t dW2 = gdesc(su + F_WS, 8192, 1024, 1);
-    tmtr::initF(accP);
     uint32_t fh[4][4];
-    auto issueExpand = [&](int j, bool first_turn) {
+    auto issueExpand = [&](int j) __attribute__((always_inline)) {
       const int q = 2 + j;
       const int s = q & 1;
       wait(su + B_AB_FULL + 8 * s, abPh(q));
       fence_regs(accP);
-      tmtr::initF(accG);
       fence_regs(accG);
-      if (first_turn) turn_take(true);
       wg_fence();
 #pragma unroll
       for (int ks = 0; ks < 8; ++ks) {
         mma_rs_n128<0>(accG, af[ks], desc_off(dAB, (uint32_t)(s * AB_B + (ks >> 2) * 16384 + (ks & 3) * 32)), ks > 0 ? 1u : 0u);
-        if (ks == 6) turn_pass(false);
       }
       wg_commit();
     };
 
-    issueExpand(0, true);
+    issueExpand(0);
 
     // Stage xn_tr into uTri + 16384 and issue TMA store WHILE expand(0) is in flight!
 #pragma unroll
@@ -550,14 +536,13 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
         for (int r = 0; r < 2; ++r) {
           const int e = 4 * g + 2 * r;
           fh[g >> 1][2 * (g & 1) + r] = pack2(
-              accG[e] * tmtr::sigmoid_t(accG[e]) * accG[e + 32],
-              accG[e + 1] * tmtr::sigmoid_t(accG[e + 1]) * accG[e + 33]);
+              accG[e] * tmtr_kda::sigmoid_t(accG[e]) * accG[e + 32],
+              accG[e + 1] * tmtr_kda::sigmoid_t(accG[e + 1]) * accG[e + 33]);
         }
       }
 
+      // Issue down(j) immediately without waiting for AB[j+1] or other CW!
       wait(su + B_WS_FULL + 8 * s, (uint32_t)((j >> 1) & 1));
-      if (j + 1 < NCH) wait(su + B_AB_FULL + 8 * ((j + 1) & 1), abPh(2 + j + 1));
-      turn_take(false);
       fence_regs(accP);
       wg_fence();
       const uint64_t bd = desc_off(dW2, (uint32_t)(s * HT));
@@ -568,9 +553,7 @@ __global__ void __launch_bounds__(tmtr::NTHR, 1) trimul_k3_transition_train_sm90
       wg_commit();
 
       if (j + 1 < NCH) {
-        issueExpand(j + 1, false);
-      } else {
-        turn_pass(true);
+        issueExpand(j + 1);
       }
     }
     wg_wait<0>();
@@ -680,7 +663,7 @@ std::vector<torch::Tensor> trimul_k3_transition_train(
   auto c1_tr = torch::empty({M}, x.options().dtype(at::kFloat));
 
   const int tiles = (int)(M / 64);
-  const int passes = (tiles + tmtr::NCW - 1) / tmtr::NCW;
+  const int passes = (tiles + tmtr_kda::NCW - 1) / tmtr_kda::NCW;
   const int dev = x.get_device();
   const int grid = std::min(passes, num_sms(dev));
 
@@ -699,12 +682,12 @@ std::vector<torch::Tensor> trimul_k3_transition_train(
 
   static bool attr = false;
   if (!attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(trimul_k3_transition_train_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, tmtr::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(trimul_k3_transition_train_kda_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, tmtr_kda::SMEM));
     attr = true;
   }
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
   auto f = [](const torch::Tensor& t) { return t.data_ptr<float>(); };
-  trimul_k3_transition_train_sm90<<<grid, tmtr::NTHR, tmtr::SMEM, st>>>(
+  trimul_k3_transition_train_kda_sm90<<<grid, tmtr_kda::NTHR, tmtr_kda::SMEM, st>>>(
       mx, mtri, mwo, mwg, mwa, mwb, mwst, mxn_tm, my, mxn_tr, mout,
       f(gi), f(bi), f(go), f(bo), f(tgw), f(tgb),
       ro_tm.data_ptr<float>(), rstd_tr.data_ptr<float>(), c1_tr.data_ptr<float>(),
@@ -716,7 +699,7 @@ std::vector<torch::Tensor> trimul_k3_transition_train(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("trimul_k3_transition_train", &trimul_k3_transition_train,
-        "sm90 MiniWorld training boundary: Bidirectional TriMul K3 + Pair Transition forward, bf16, d_pair 128",
+        "sm90 MiniWorld training boundary (KDA 0-spill): Bidirectional TriMul K3 + Pair Transition forward, bf16, d_pair 128",
         py::arg("x"), py::arg("tri"), py::arg("wg"), py::arg("wo"),
         py::arg("gi"), py::arg("bi"), py::arg("go"), py::arg("bo"),
         py::arg("wa"), py::arg("wb"), py::arg("wst"),
