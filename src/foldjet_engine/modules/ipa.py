@@ -281,8 +281,8 @@ class InvariantPointAttention(BackendModule, MasterWeights):
         reason = self._supports_kernels(single, pair, mask, rotations, translations)
         if reason is not None:
             return reason
-        if torch.cuda.get_device_capability(single.device) != (9, 0):
-            return "the IPA kernels are H100 (sm_90a) only; other cards run the 'triton' backend"
+        if torch.cuda.get_device_capability(single.device) not in ((9, 0), (8, 6)):
+            return "the IPA CUDA kernels support H100 (sm_90a) and RTX A5000 / A6000 (sm_86); other cards run the 'triton' backend"
         from foldjet_engine.kernels.ipa.cuda.function import MAX_LENGTH
 
         if single.shape[1] > MAX_LENGTH:

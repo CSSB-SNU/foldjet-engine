@@ -444,7 +444,7 @@ def qkvg_bwd(
 
 
 def _is_a100(index: int) -> bool:
-    return _capability(index) in ((8, 0), (12, 0))  # 12.0: RTX 5090, sm_120a build (kernels/_sm120.py)
+    return _capability(index) in ((8, 0), (8, 6), (12, 0))  # 8.6 / 12.0: RTX A5000, A6000 / RTX 5090, sm_86 / sm_120a builds (kernels/_sm120.py)
 
 
 @functools.lru_cache(maxsize=8)
@@ -530,27 +530,36 @@ def train_cfg(m: int) -> dict:
 
 # ------------------------------------------------------------------------------------------------------------- RTX 5090: the fused
 # inference stages
-@functools.lru_cache(maxsize=1)
-def _ext_sm120():
-    """The sm_120a-only extension of the fused bf16 inference stages within 99 KB (``fused_sm120.cu``: qkvg on CTA pairs, the FFN on 32-unit weight chunks)."""
+@functools.lru_cache(maxsize=2)
+def _ext_sm120_for(arch: str):
+    """The 99 KB-smem extension of the fused bf16 inference stages (``fused_sm120.cu``) for ``sm120`` or ``sm86``."""
     ensure_cuda_home()
     from foldjet_engine.kernels._nvcc import load_extension as _load
 
+    gencode = "-gencode=arch=compute_86,code=sm_86" if arch == "sm86" else "-gencode=arch=compute_120a,code=sm_120a"
+    extra_defs = ["-DMWE_SM120=1", "-DMWE_SM86=1"] if arch == "sm86" else ["-DMWE_SM120=1"]
     return _load(
-        name="swa_dit_fused_sm120",
+        name=f"swa_dit_fused_{arch}",
         sources=[str(_dir / "fused_sm120.cu")],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
             "-O3",
-            "-gencode=arch=compute_120a,code=sm_120a",
-            "-DMWE_SM120=1",
+            gencode,
+            *extra_defs,
             f"-I{_dir}",
             "-Xcompiler=-fno-gnu-unique",
         ],
         extra_cflags=["-std=c++17", "-O3", "-fno-gnu-unique"],
         verbose=False,
     )
+
+
+def _ext_sm120():
+    """The 99 KB-smem fused extension for the active build arch (``sm86`` or ``sm120``)."""
+    from foldjet_engine.kernels import _sm120 as _s
+
+    return _ext_sm120_for("sm86" if _s.building_sm86() else "sm120")
 
 
 #: RTX 5090 launch shapes of ``block_infer_sm120`` by the row count M (rows <= the bound): the qkvg kernel's (cfg, nsplit of a half's 4
@@ -665,27 +674,36 @@ def qkvg_bwd_sm120(qi, pq, pk, dqh, dkh, dvh, dg, dq1, mod, cos, sin, wt, dmod, 
     return dq, dp
 
 
-@functools.lru_cache(maxsize=1)
-def _ext_wgrad5_sm120():
-    """The sm_120a extension of the five grouped weight-gradient GEMMs (``wgrad5_sm120.cu``)."""
+@functools.lru_cache(maxsize=2)
+def _ext_wgrad5_sm120_for(arch: str):
+    """The 99 KB-smem extension of the five grouped weight-gradient GEMMs (``wgrad5_sm120.cu``) for ``sm120`` or ``sm86``."""
     ensure_cuda_home()
     from foldjet_engine.kernels._nvcc import load_extension as _load
 
+    gencode = "-gencode=arch=compute_86,code=sm_86" if arch == "sm86" else "-gencode=arch=compute_120a,code=sm_120a"
+    extra_defs = ["-DMWE_SM120=1", "-DMWE_SM86=1"] if arch == "sm86" else ["-DMWE_SM120=1"]
     return _load(
-        name="swa_wgrad5_sm120",
+        name=f"swa_wgrad5_{arch}",
         sources=[str(_dir / "wgrad5_sm120.cu")],
         extra_cuda_cflags=[
             *host_flags(),
             "-std=c++17",
             "-O3",
-            "-gencode=arch=compute_120a,code=sm_120a",
-            "-DMWE_SM120=1",
+            gencode,
+            *extra_defs,
             f"-I{_dir}",
             "-Xcompiler=-fno-gnu-unique",
         ],
         extra_cflags=["-std=c++17", "-O3", "-fno-gnu-unique"],
         verbose=False,
     )
+
+
+def _ext_wgrad5_sm120():
+    """The grouped weight-gradient GEMM extension for the active build arch (``sm86`` or ``sm120``)."""
+    from foldjet_engine.kernels import _sm120 as _s
+
+    return _ext_wgrad5_sm120_for("sm86" if _s.building_sm86() else "sm120")
 
 
 #: rows of K a variant of :func:`wgrad5_sm120` needs to be a multiple of (splits x 32)

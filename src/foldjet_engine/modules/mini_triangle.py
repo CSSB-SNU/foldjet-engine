@@ -81,8 +81,8 @@ class MiniTriangularUpdate(BackendModule, MasterWeights):
     def _supports_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> str | None:
         if not pair.is_cuda:
             return "the cuda backend runs on CUDA tensors"
-        if torch.cuda.get_device_capability(pair.device) != (9, 0):
-            return "the cuda backend is the H100 (sm_90a) path"
+        if torch.cuda.get_device_capability(pair.device) not in ((9, 0), (8, 6)):
+            return "the cuda backend supports H100 (sm_90a) and RTX A5000 / A6000 (sm_86)"
         if pair.dtype not in (torch.bfloat16, torch.float32):
             return f"dtype {pair.dtype}: bf16 or fp32 activations"
         if pair.dim() != 4 or pair.shape[1] != pair.shape[2] or pair.shape[-1] != self.d_pair:

@@ -78,8 +78,8 @@ class TokenDistanceEncoder(BackendModule):
     def _supports_cuda(self, coords: torch.Tensor, rpe: torch.Tensor) -> str | None:
         if not rpe.is_cuda:
             return "the cuda backend runs on CUDA tensors"
-        if torch.cuda.get_device_capability(rpe.device) != (9, 0):
-            return "the cuda backend is the H100 (sm_90a) path"
+        if torch.cuda.get_device_capability(rpe.device) not in ((9, 0), (8, 6)):
+            return "the cuda backend supports H100 (sm_90a) and RTX A5000 / A6000 (sm_86)"
         if coords.dim() != 4 or coords.shape[1] != 4 or coords.shape[-1] != 3:
             return f"coords must be [B, 4, N, 3], got {tuple(coords.shape)}"
         if rpe.dim() != 4 or rpe.shape[-1] != self.d_rpe:

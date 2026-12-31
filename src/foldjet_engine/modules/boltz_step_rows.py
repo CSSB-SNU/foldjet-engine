@@ -57,8 +57,8 @@ def token_segments(tok: torch.Tensor, n_tokens: int) -> Segments:
 def _h100(device: torch.device) -> str | None:
     if device.type != "cuda":
         return "the kernels run on CUDA tensors only"
-    if _devcap(device) != (9, 0):
-        return f"the CUDA kernels are the H100 (sm_90a) build, got sm_{_devcap(device)[0]}{_devcap(device)[1]}"
+    if _devcap(device) not in ((9, 0), (8, 6)):
+        return f"the CUDA kernels are built for H100 (sm_90a) and RTX A5000 / A6000 (sm_86), got sm_{_devcap(device)[0]}{_devcap(device)[1]}"
     return None
 
 

@@ -112,7 +112,7 @@ def attention_fwd(qh, kh, vh, seqused, half_window: int, out_dtype: torch.dtype 
     if (
         inference
         and is_global(half_window)
-        and _sm120.is_sm120(qh.device)
+        and _sm120.is_small_smem(qh.device)
         and GLOBAL_SM120
         and (qh.shape[0] > 1 or qh.shape[2] < GLOBAL_SM120_SINGLE_MAX)
     ):
@@ -126,7 +126,7 @@ def attention_fwd(qh, kh, vh, seqused, half_window: int, out_dtype: torch.dtype 
         and out_dtype == _BF
         and GLOBAL_TRAIN_SM120
         and qh.shape[2] <= GLOBAL_TRAIN_SM120_MAX_S
-        and _sm120.is_sm120(qh.device)
+        and _sm120.is_small_smem(qh.device)
     ):
         n, _, s, _ = qh.shape  # training: the sm_120a kernel with its lse ([N, 4, S] natural log) for the backward of the same file
         o = torch.empty(n * s, C, device=qh.device, dtype=_BF)
@@ -158,7 +158,7 @@ def attention_bwd(qh, kh, vh, o, d_o, lse, delta, seqused, half_window: int):
     if not is_global(half_window):
         return sm80.attn_bwd(qh, kh, vh, d_o, lse, delta, seqused)
     n, _, s, _ = qh.shape
-    if GLOBAL_TRAIN_SM120 and _sm120.is_sm120(qh.device) and lse.dim() == 3:  # the lse of the sm_120a forward ([N, 4, S] fp32)
+    if GLOBAL_TRAIN_SM120 and _sm120.is_small_smem(qh.device) and lse.dim() == 3:  # the lse of the sm_120a forward ([N, 4, S] fp32)
         dq, dk, dv = (torch.empty_like(qh) for _ in range(3))
         sm80._ext_sm120().swa_attn_global_bwd(qh, kh, vh, d_o, lse, delta, seqused.contiguous(), dq, dk, dv)
         return dq, dk, dv
@@ -229,7 +229,7 @@ def _fwd_fp32(q, mod, cos, sin, seqused, wqkv, wg, wo, wu, wd, half_window: int,
     bf = q.dtype == _BF
     act = q.dtype
     mm = torch.mm if bf else _mm
-    if bf and save and TRAIN_FUSED_SM120_MIN_ROWS is not None and m >= TRAIN_FUSED_SM120_MIN_ROWS and _sm120.is_sm120(dev):
+    if bf and save and TRAIN_FUSED_SM120_MIN_ROWS is not None and m >= TRAIN_FUSED_SM120_MIN_ROWS and _sm120.is_small_smem(dev):
         return sm80.block_infer_sm120(
             q, mod, cos, sin, seqused.contiguous(), wqkv, wg, wo, wu, wd, FP32_EPS, FP32_EPS, is_global(half_window), True
         )
@@ -315,7 +315,7 @@ def _bwd_fp32(
     dmod = dmod_out if dmod_out is not None else torch.empty(mod.shape, device=dev, dtype=_F32)
     f = forms or {}
     fused = (
-        bf and BWD_FUSED_SM120 and "wdt" in f and "wot" in f and _sm120.is_sm120(dev)
+        bf and BWD_FUSED_SM120 and "wdt" in f and "wot" in f and _sm120.is_small_smem(dev)
     )  # the RTX 5090: the sm_80 kernels whose weights fit its 99 KB
     if fused:  # stages 6 + 7 and their two products: the FFN backward's gate kernel (a streamed 72 KB weight ring)
         dffn, hh, dab = sm80.ffn_bwd_gate_sm120(dy.reshape(m, C), y, ffn, mod, wu, f["wdt"], dmod, n, s)
@@ -533,7 +533,7 @@ def _mod_bwd(dmod: torch.Tensor, c: torch.Tensor, a: torch.Tensor, wmod: torch.T
     tc = sm80.train_cfg(c.shape[0])
     bf = c.dtype == _BF
     gemm = tc.get("mod_bwd_gemm") or (
-        bf and MOD_BWD_GEMM_SM120 and _sm120.is_sm120(c.device)
+        bf and MOD_BWD_GEMM_SM120 and _sm120.is_small_smem(c.device)
     )  # the RTX 5090: cuBLAS at every row count (L 5120: 12 % of the step)
     if bf and not gemm:
         return sm80.mod_bwd(dmod, c, a, wmod, dw_dtype=_F32, **tc.get("mod_bwd", {}))
@@ -567,7 +567,7 @@ def block(x, cond, cos, sin, seqused, half_window: int, weights) -> torch.Tensor
     x, c, cos, sin, ws = _prepare(x, cond, cos, sin, weights, save=False)
     with torch.autocast("cuda", enabled=False):
         mod = _mod_fwd(c, ws[0], False)[0]
-        if _sm120.is_sm120(x.device):
+        if _sm120.is_small_smem(x.device):
             glob = is_global(half_window)
             if (
                 x.dtype == _BF and (not glob or GLOBAL_SM120) and FUSED_SM120 and x.shape[0] * x.shape[1] >= sm80.FUSED_MIN_ROWS_SM120
@@ -624,7 +624,7 @@ _FWD_SAVES = ("qh", "kh", "vh", "g", "o", "lse", "q1", "x", "pq", "pk", "att", "
 def _chunk_samples(x: torch.Tensor, half_window: int) -> int | None:
     """Samples per chunk of the fp32 training stages on the RTX 5090 (window attention: FlashAttention-2's varlen lse of a global window is not per sample), or None (one call over every sample)."""
     n, s, _ = x.shape
-    if x.dtype != _F32 or is_global(half_window) or not CHUNK_ROWS_SM120 or not _sm120.is_sm120(x.device) or n * s < CHUNK_MIN_ROWS_SM120:
+    if x.dtype != _F32 or is_global(half_window) or not CHUNK_ROWS_SM120 or not _sm120.is_small_smem(x.device) or n * s < CHUNK_MIN_ROWS_SM120:
         return None
     nsub = max(1, CHUNK_ROWS_SM120 // s)
     return nsub if nsub < n else None
@@ -688,7 +688,7 @@ class SWABlockA100(torch.autograd.Function):
             x, c, cos, sin, ws = _prepare(x, cond, cos, sin, raw)
         with torch.autocast("cuda", enabled=False):
             mod, a = _mod_fwd(c, ws[0], True)
-            fwd = _fwd_bf16 if x.dtype == _BF and not _sm120.is_sm120(x.device) else _fwd_fp32
+            fwd = _fwd_bf16 if x.dtype == _BF and not _sm120.is_small_smem(x.device) else _fwd_fp32
             nsub = _chunk_samples(x, half_window)
             if nsub is not None:
                 outputs = _fwd_fp32_chunked(x, mod, cos, sin, seqused, *ws[1:], half_window, nsub)
@@ -707,7 +707,7 @@ class SWABlockA100(torch.autograd.Function):
         forms = dict(zip(ctx.form_keys, rest[len(rest) - nf :], strict=True))
         with torch.autocast("cuda", enabled=False):
             args = (dy.to(x.dtype).contiguous(), x, mod, cos, sin, seqused, *weights, *saves, half_window)
-            if x.dtype == _BF and not _sm120.is_sm120(x.device):
+            if x.dtype == _BF and not _sm120.is_small_smem(x.device):
                 dx, dmod, *dw = _bwd_bf16(*args, forms=forms)
             elif (nsub := _chunk_samples(x, half_window)) is not None:  # the RTX 5090, fp32: chunks of samples (``_fwd_fp32_chunked``)
                 dx, dmod, *dw = _bwd_fp32_chunked(*args[:-1], half_window=half_window, nsub=nsub)

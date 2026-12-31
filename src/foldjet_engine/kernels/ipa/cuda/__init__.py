@@ -16,12 +16,17 @@ import torch
 from foldjet_engine.kernels._compile import opaque
 
 _dir = Path(__file__).parent
-_ARCH = {"sm90": "90a"}
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
 
 
 @functools.lru_cache(maxsize=None)
-def ext(arch: str = "sm90"):
-    """The extension of ``arch`` (only ``"sm90"``)."""
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
@@ -32,6 +37,11 @@ def ext(arch: str = "sm90"):
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
+
+
+def ext(arch: str | None = None):
+    """The extension of ``arch`` (``"sm90"`` or ``"sm86"``; defaults to the active device/build arch)."""
+    return _ext_for(_default_arch() if arch is None else arch)
 
 
 def _forward_fake(qf, kf, bias, maskf, w, d_hidden, scalar_weight, logit_scale):
@@ -68,8 +78,7 @@ def prebuild(target):
 
 
 @functools.lru_cache(maxsize=None)
-def fused_ext(arch: str = "sm90"):
-    """The fused read-out / projection-side extension of ``arch`` (``ipa_tc.cu``; only ``"sm90"``)."""
+def _fused_ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
@@ -80,3 +89,8 @@ def fused_ext(arch: str = "sm90"):
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
+
+
+def fused_ext(arch: str | None = None):
+    """The fused read-out / projection-side extension of ``arch`` (``ipa_tc.cu``; ``"sm90"`` or ``"sm86"``)."""
+    return _fused_ext_for(_default_arch() if arch is None else arch)

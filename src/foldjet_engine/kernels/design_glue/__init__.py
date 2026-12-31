@@ -62,7 +62,7 @@ def esmc_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Te
 
 def prebuild(target):
     """The build of the design glue (kernels/_prebuild.py, family ``design_glue``): one multi-arch extension; fixed list (``_prebuild.FIXED_LISTS``)."""
-    if target.arch in ("sm80", "sm90", "sm100"):
+    if target.arch in ("sm80", "sm86", "sm90", "sm100"):
         yield _ext
         yield _esmc_ext
 
