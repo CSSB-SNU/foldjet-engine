@@ -117,6 +117,23 @@ TMN_DEVI uint32_t b7_mask_bits(const Params& p, int t) {
 #endif
 }
 
+template <class... M>
+TMN_DEVI void pfTmaps(const M*... m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const void* const ms[] = {static_cast<const void*>(m)...};
+#pragma unroll
+  for (const void* x : ms) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory");
+  }
+#endif
+}
+
+TMN_DEVI float fast_sigmoid(float a) {
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * a));
+  return fmaf(0.5f, t, 0.5f);
+}
+
 TMN_DEVI void store2d(const CUtensorMap* map, const void* src, int c, int r) {
 #if B7_EVICT_FIRST
   asm volatile(
@@ -251,7 +268,7 @@ TMN_DEVI void pair_glu(float (&a)[32], uint8_t* s, uint8_t* sg, uint32_t ma, uin
       asm("mul.rn.bf16x2 %0,%1,%2;" : "=r"(masked) : "r"(dy[j]), "r"(m));
       uint32_t gr = pack_bf16(a[q * 8 + j * 2], a[q * 8 + j * 2 + 1]);
       uint32_t pr = pack_bf16(a[(q + 2) * 8 + j * 2], a[(q + 2) * 8 + j * 2 + 1]);
-      float ga = math::sigmoid(bf16lo(gr)), gb = math::sigmoid(bf16hi(gr));
+      float ga = fast_sigmoid(bf16lo(gr)), gb = fast_sigmoid(bf16hi(gr));
       float pa = bf16lo(pr), pb = bf16hi(pr);
       float dpa = bf16lo(masked) * ga, dpb = bf16hi(masked) * gb;
       dg[j] = pack_bf16(((bf16lo(masked) * pa) * ga) * (1.f - ga),
@@ -316,7 +333,7 @@ TMN_DEVI void source_producer(const Params& p, uint8_t* sm, uint64_t* bar) {
       for (int c = 0; c < 2; ++c) multicast_2d(dst + c * 8192, &p.xn, bar + slot, c * 64, tile * 64);
     }
 #else
-    for (int c = 0; c < 2; ++c) tma_load_2d(dst + c * 8192, &p.xn, bar + slot, c * 64, tile * 64);
+    for (int c = 0; c < 2; ++c) tma_load_2d_el(dst + c * 8192, &p.xn, bar + slot, c * 64, tile * 64);
 #endif
     tma_load_2d_ef(dst + 16384, rank < 8 ? &p.dl : &p.dr, bar + slot, tile * 64, (rank % 8) * 32);
   }
@@ -900,6 +917,11 @@ void b7_joint(__grid_constant__ const Params p) {
     beta[threadIdx.x] = p.beta[threadIdx.x];
   }
   if (threadIdx.x == 0) {
+    if (rank < SOURCES) {
+      pfTmaps(&p.xn, &p.wp, rank < 8 ? &p.dl : &p.dr);
+    } else {
+      pfTmaps(&p.dg, &p.wgate, &p.x, &p.res, &p.dx, &p.wt[0], &p.wt[1], &p.wt[2], &p.wt[3]);
+    }
     for (int i = 0; i < 40; ++i) {
       int cnt = 1;
       if (B7_MULTICAST && rank < SOURCES && i >= 32 && i < 36) cnt = B7_HW_CLUSTER;
@@ -915,7 +937,7 @@ void b7_joint(__grid_constant__ const Params p) {
   if (rank < SOURCES) {
     if (threadIdx.x == 0) {
       mbar_arrive_expect_tx(bar + 18, 16384);
-      for (int k = 0; k < 2; ++k) tma_load_2d(sm + 81920 + k * 8192, &p.wp, bar + 18, k * 64, rank * 64);
+      for (int k = 0; k < 2; ++k) tma_load_2d_el(sm + 81920 + k * 8192, &p.wp, bar + 18, k * 64, rank * 64);
     }
     mbar_wait(bar + 18, 0);
     __syncthreads();

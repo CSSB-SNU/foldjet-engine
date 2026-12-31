@@ -143,6 +143,37 @@ TMN_DEVI void mma128_rs(float (&d)[64], const uint32_t (&a)[4], uint32_t desc_lo
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(desc_lo), "r"(desc_hi), "r"(off16), "r"(accumulate));
 }
 
+template <class... M>
+TMN_DEVI void pfTmaps(const M*... m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const void* const ms[] = {static_cast<const void*>(m)...};
+#pragma unroll
+  for (const void* x : ms) {
+    asm volatile("prefetch.tensormap [%0];\n" :: "l"(x) : "memory");
+  }
+#endif
+}
+
+TMN_DEVI void tma_load_2d_el(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
+  asm volatile(
+      "{\n .reg .b64 pol;\n createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
+      " cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%3, %4}], [%2], pol;\n}\n"
+      :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1) : "memory");
+}
+
+TMN_DEVI void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+TMN_DEVI void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
 TMN_DEVI void tma_reduce_add_2d(const CUtensorMap* map, const void* src, int c0, int c1) {
   asm volatile("cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group [%0, {%2, %3}], [%1];\n"
                :: "l"(map), "r"(smem_u32(src)), "r"(c0), "r"(c1) : "memory");
@@ -328,11 +359,11 @@ TMN_DEVI void unified_grad_wg(const UnifiedPar& p, uint8_t* sm, UnifiedBars* b,
 
   if (wtid == 0) {
     mbar_expect_rlx(&b->w_full, 49152);
-    tma_load_2d(sm + W_WS, p.ws, &b->w_full, slice * HS, 0);
+    tma_load_2d_el(sm + W_WS, p.ws, &b->w_full, slice * HS, 0);
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
-      tma_load_2d(sm + W_WAB + c * 16384, p.wa, &b->w_full, c * 64, slice * HS);
-      tma_load_2d(sm + W_WAB + c * 16384 + 8192, p.wb, &b->w_full, c * 64, slice * HS);
+      tma_load_2d_el(sm + W_WAB + c * 16384, p.wa, &b->w_full, c * 64, slice * HS);
+      tma_load_2d_el(sm + W_WAB + c * 16384 + 8192, p.wb, &b->w_full, c * 64, slice * HS);
     }
   }
   if (lane == 0) {
@@ -412,6 +443,7 @@ transition_bwd_unified_sm90a_kernel(
 
   UnifiedBars* b = reinterpret_cast<UnifiedBars*>(sm + V_BAR);
   if (tid == 0) {
+    pfTmaps(&mdy, &mxn, &mws, &mwa, &mwb, &mdxn);
     mbar_init(&b->w_full, 1);
     for (int k = 0; k < V_NIN; ++k) mbar_init(&b->in_full[k], 4);
     for (int k = 0; k < 2; ++k) {
@@ -500,6 +532,7 @@ ln_bwd_only_k(const void* __restrict__ dxn_buf,
   sg[warp][c + 0] = dg0; sg[warp][c + 1] = dg1; sg[warp][c + 2] = dg2; sg[warp][c + 3] = dg3;
   sb[warp][c + 0] = db0; sb[warp][c + 1] = db1; sb[warp][c + 2] = db2; sb[warp][c + 3] = db3;
   __syncthreads();
+  pdl_trigger();
   if (warp == 0) {
     float* out_row = dgbw + (size_t)blockIdx.x * 256 + c;
     *reinterpret_cast<float4*>(out_row) = make_float4(
@@ -535,6 +568,7 @@ __global__ void reduce_partials_unified_k(const float* __restrict__ ws,
   constexpr int B_WS = 2 * NSL * HS * D_ / 256;
   constexpr int B_AFF = 3 * NSL * HS * D_ / 256;
   if (blockIdx.x >= B_AFF) {
+    pdl_wait();
     const int c = (blockIdx.x - B_AFF) * 32 + (tid & 31);
     const int part = tid >> 5;
     float g = 0.f, b = 0.f;
@@ -604,14 +638,15 @@ EncodeTiled encoder() {
   return fn;
 }
 
-using Key = std::array<uint64_t, 6>;
+using Key = std::array<uint64_t, 7>;
 
 const CUtensorMap& tile_map(const torch::Tensor& t, CUtensorMapDataType dt, uint32_t elem_bytes,
                             uint32_t d_inner, uint32_t d_outer,
-                            uint32_t box_inner, uint32_t box_outer) {
+                            uint32_t box_inner, uint32_t box_outer,
+                            CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   static std::map<Key, CUtensorMap> cache;
   static std::mutex lock;
-  const Key key{reinterpret_cast<uint64_t>(t.data_ptr()), (uint64_t)dt, d_inner, d_outer, box_inner, box_outer};
+  const Key key{reinterpret_cast<uint64_t>(t.data_ptr()), (uint64_t)dt, d_inner, d_outer, box_inner, box_outer, (uint64_t)l2p};
   std::lock_guard<std::mutex> guard(lock);
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
@@ -625,9 +660,24 @@ const CUtensorMap& tile_map(const torch::Tensor& t, CUtensorMapDataType dt, uint
     throw std::runtime_error("cudaSetDevice failed before cuTensorMapEncodeTiled");
   CUresult r = encoder()(&map, dt, 2, t.data_ptr(), dims, strides, box, elem,
                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                         CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                         l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS) throw std::runtime_error("cuTensorMapEncodeTiled failed");
   return cache.emplace(key, map).first->second;
+}
+
+template <typename... KA, typename... A>
+inline void pdl_launch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, A&&... args) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
 
 torch::Tensor get_zeroed_dxn_buf(const torch::Tensor& ref, int64_t M) {
@@ -697,15 +747,15 @@ std::vector<torch::Tensor> transition_bwd_unified_sm90a(
   }();
   (void)ready;
 
-  const auto& mdy = tile_map(dy, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
-  const auto& mxn = tile_map(xn, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
-  const auto& mws = tile_map(ws, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, H_, D_, 64, 128);
-  const auto& mwa = tile_map(wa, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
-  const auto& mwb = tile_map(wb, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
+  const auto& mdy = tile_map(dy, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  const auto& mxn = tile_map(xn, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  const auto& mws = tile_map(ws, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, H_, D_, 64, 128, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  const auto& mwa = tile_map(wa, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  const auto& mwb = tile_map(wb, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
 #if DXN_MODE == 4
-  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 #else
-  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4, D_, M, 32, 64);
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4, D_, M, 32, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 #endif
 
   transition_bwd_unified_sm90a_kernel<<<NCTA, 384, SMEM_BYTES, stream>>>(
@@ -721,23 +771,27 @@ std::vector<torch::Tensor> transition_bwd_unified_sm90a(
       reinterpret_cast<__nv_bfloat16*>(dx.data_ptr()),
       dgbw.data_ptr<float>(), static_cast<int>(M));
 
-  // Reset dxn_buf at 3.2 TB/s HBM3 SOL for next call (CUDA-graph safe!)
-  C10_CUDA_CHECK(cudaMemsetAsync(dxn_buf.data_ptr(), 0, dxn_buf.numel() * dxn_buf.element_size(), stream));
-
   const int work = 3 * NSL * HS * D_ + 4 * 256;
   if (fp32_dw) {
-    reduce_partials_unified_k<float><<<(work + 255) / 256, 256, 0, stream>>>(
-        partw.data_ptr<float>(),
+    pdl_launch(
+        reduce_partials_unified_k<float>, dim3((work + 255) / 256), dim3(256), 0, stream,
+        static_cast<const float*>(partw.data_ptr<float>()),
         dWa.data_ptr<float>(), dWb.data_ptr<float>(), dWs.data_ptr<float>(),
-        dgbw.data_ptr<float>(), affine_rows, dgam.data_ptr<float>(), dbeta.data_ptr<float>());
+        static_cast<const float*>(dgbw.data_ptr<float>()), affine_rows,
+        dgam.data_ptr<float>(), dbeta.data_ptr<float>());
   } else {
-    reduce_partials_unified_k<__nv_bfloat16><<<(work + 255) / 256, 256, 0, stream>>>(
-        partw.data_ptr<float>(),
+    pdl_launch(
+        reduce_partials_unified_k<__nv_bfloat16>, dim3((work + 255) / 256), dim3(256), 0, stream,
+        static_cast<const float*>(partw.data_ptr<float>()),
         reinterpret_cast<__nv_bfloat16*>(dWa.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(dWb.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(dWs.data_ptr()),
-        dgbw.data_ptr<float>(), affine_rows, dgam.data_ptr<float>(), dbeta.data_ptr<float>());
+        static_cast<const float*>(dgbw.data_ptr<float>()), affine_rows,
+        dgam.data_ptr<float>(), dbeta.data_ptr<float>());
   }
+
+  // Reset dxn_buf at 3.2 TB/s HBM3 SOL for next call (CUDA-graph safe!)
+  C10_CUDA_CHECK(cudaMemsetAsync(dxn_buf.data_ptr(), 0, dxn_buf.numel() * dxn_buf.element_size(), stream));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return {dx, dgam, dbeta, dWa, dWb, dWs};
@@ -776,15 +830,15 @@ std::vector<torch::Tensor> transition_bwd_unified_dxn_only(
   }();
   (void)ready;
 
-  const auto& mdy = tile_map(dy, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
-  const auto& mxn = tile_map(xn, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
-  const auto& mws = tile_map(ws, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, H_, D_, 64, 128);
-  const auto& mwa = tile_map(wa, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
-  const auto& mwb = tile_map(wb, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64);
+  const auto& mdy = tile_map(dy, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  const auto& mxn = tile_map(xn, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  const auto& mws = tile_map(ws, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, H_, D_, 64, 128, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  const auto& mwa = tile_map(wa, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+  const auto& mwb = tile_map(wb, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, H_, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
 #if DXN_MODE == 4
-  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64);
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, D_, M, 64, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 #else
-  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4, D_, M, 32, 64);
+  const auto& mdxn = tile_map(dxn_buf, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4, D_, M, 32, 64, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 #endif
 
   transition_bwd_unified_sm90a_kernel<<<NCTA, 384, SMEM_BYTES, stream>>>(

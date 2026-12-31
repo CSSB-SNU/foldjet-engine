@@ -22,10 +22,10 @@ from . import h100_bidir_fp8_fused as F8
 from . import h100_output as O
 from . import h100_training as HT
 
-SMEM_L384_K128 = 2 * 3 * 192 * 128 + 4 * 64 * 128 + 2 * (3 * 64 * 64 * 2) + 1024          # 230,400 B
-SMEM_L384_TN   = 2 * 6 * 192 * 64 + 4 * 4096 + 2 * 4096 + 2 * (3 * 64 * 64 * 2) + 1024    # 222,208 B
-SMEM_L768_K128 = 6 * 128 * 128 + 3 * 192 * 128 + 3 * (2 * 64 * 64 * 2) + 1024             # 222,208 B
-SMEM_L768_TN   = 12 * 192 * 64 + 3 * 128 * 64 + 2 * 2 * 4096 + 2 * (3 * 32 * 64 * 2) + 1024  # 214,016 B
+SMEM_L384_K128 = 2 * 3 * 192 * 128 + 4 * 64 * 128 + 2 * (3 * 64 * 64 * 2) + 1024                 # 230,400 B
+SMEM_L384_TN   = 2 * 3 * 192 * 128 + 2 * 64 * 128 + 2 * 2 * 4096 + 2 * (3 * 64 * 64 * 2) + 1024  # 230,400 B
+SMEM_L768_K128 = 6 * 192 * 128 + 3 * 192 * 128 + 1024                                             # 222,208 B (NT & NN)
+SMEM_L768_TN   = 6 * 128 * 128 + 2 * 192 * 128 + 2 * 192 * 128 + 2 * 128 * 128 + 1024             # 230,400 B
 
 _TC8_FLAGS = (
     "-std=c++17",
@@ -92,11 +92,11 @@ def contract_tc8_bidir(
             smem = SMEM_L384_K128
         elif layout == "nn":
             tm_a = Lmod.tensor_map(a.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
-            tm_b = Lmod.tensor_map(b.view(torch.uint8), [64, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="64B", l2="128B")
+            tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             smem = SMEM_L384_K128
         else:
             tm_a = Lmod.tensor_map(a.view(torch.uint8), [64, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="64B", l2="128B")
-            tm_b = Lmod.tensor_map(b.view(torch.uint8), [64, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="64B", l2="128B")
+            tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             smem = SMEM_L384_TN
         tm_c = Lmod.tensor_map(out, [64, 64, 1], dims=[L, L, c], strides_bytes=[L * 2, L * L * 2], swizzle="128B", l2="128B")
         items = c
@@ -105,24 +105,25 @@ def contract_tc8_bidir(
     else:
         if layout == "nt":
             tm_a = Lmod.tensor_map(a.view(torch.uint8), [128, 192, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
-            tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 128, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
+            tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 192, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             smem = SMEM_L768_K128
+            items = 4 * c
         elif layout == "nn":
             tm_a = Lmod.tensor_map(a.view(torch.uint8), [128, 192, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             smem = SMEM_L768_K128
+            items = 6 * c
         else:
-            tm_a = Lmod.tensor_map(a.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
-            tm_b = Lmod.tensor_map(b.view(torch.uint8), [64, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="64B", l2="128B")
+            tm_a = Lmod.tensor_map(a.view(torch.uint8), [64, 128, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="64B", l2="128B")
+            tm_b = Lmod.tensor_map(b.view(torch.uint8), [128, 64, 1], dims=[L, L, c], strides_bytes=[L, L * L], swizzle="128B", l2="128B")
             smem = SMEM_L768_TN
-        c_box_m = 32 if layout == "tn" else 64
-        tm_c = Lmod.tensor_map(out, [64, c_box_m, 1], dims=[L, L, c], strides_bytes=[L * 2, L * L * 2], swizzle="128B", l2="128B")
-        items = (4 * c) if layout == "tn" else (6 * c)
+            items = 6 * c
+        tm_c = Lmod.tensor_map(out, [64, 64, 1], dims=[L, L, c], strides_bytes=[L * 2, L * L * 2], swizzle="128B", l2="128B")
         sms = num_sms(a.device.index)
         grid_x = min(items, sms)
-        threads = 384 if layout == "tn" else 512
+        threads = 512
 
-    param = Lmod.Struct([tm_a, tm_b, tm_c, scale_a, scale_b, int(items)])
+    param = Lmod.Struct([tm_a, tm_b, tm_c, out, scale_a, scale_b, int(items)])
     with T.native_context(a.device):
         k.launch((grid_x, 1, 1), (threads, 1, 1), [param], smem, pdl=False)
     return out

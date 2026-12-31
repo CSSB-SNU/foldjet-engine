@@ -653,19 +653,17 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
         tm_leaves_bf16 = [x, *tm_w_bf16, *tm_orig[6:10]]
         empty_f32 = x.new_empty((0,), dtype=torch.float32)
 
-        # Fused Backward Boundary: Transition unified dxn_only -> fused (Transition LN_bwd + TriMul B1) -> contracts -> B7
+        # Fused Backward Boundary: Transition unified dxn_only -> fused (Transition LN_bwd + TriMul B1[BF16/FP8]) -> contracts -> B7
         if (
-            fp8_key is None
-            and TRAIN_TRIMUL_TRANS_BWD_FUSE
+            TRAIN_TRIMUL_TRANS_BWD_FUSE
             and fused_sm90a.UNIFIED_BWD
             and HT.BIDIR_B1_V2
             and HT.BIDIR_B7_V2
-            and n >= 768
+            and ((fp8_key is not None and n in (384, 768)) or (fp8_key is None and n >= 768))
             and n % 64 == 0
             and any(ctx.needs_input_grad[14:19])
             and wa.shape == (512, 128)
         ):
-            from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_bwd as TRB1
             from foldjet_engine.kernels.transition.cuda import unified_bwd_sm90a as UBWD
             from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
             from foldjet_engine.kernels.trimul_inproj.cuda import h100_b7_v2 as B7V2
@@ -678,22 +676,58 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
             with T.native_context(x.device), T.preserved_d128_context(tm_native):
                 d = HT._data(tm_leaves_bf16, pair_mask, unit_scale, packed=w1, for_backward=True)
                 d["master_weights"] = tm_master
-                dy_tm, dgam, dbeta, dg, dwg, dt, dgo, dbo, dwp = TRB1.Plan(
-                    dict(d, x=xn_tm),
-                    dxn_buf,
-                    y,
-                    dy_flat,
-                    rstd_tr,
-                    c1_tr,
-                    tgw_f,
-                    tri,
-                    ro_tm,
-                    defines={"MASTER_FP32": int(tm_master)},
-                )()
-                dxn_buf.zero_()
-                dl, dr = HT._contract_grads(ab, dt, n, 0, site_ptr=d["wp"].data_ptr())
-                b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
-                dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
+                if fp8_key is not None:
+                    from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_fp8_bwd as TRB1F8
+                    from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+                    from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+                    st = _get_zt_fp8_state(fp8_key, x.device)
+                    dy_tm, dgam, dbeta, dg, dwg, dt8, dgo, dbo, dwp = TRB1F8.Plan(
+                        dict(d, x=xn_tm),
+                        dxn_buf,
+                        y,
+                        dy_flat,
+                        rstd_tr,
+                        c1_tr,
+                        tgw_f,
+                        tri,
+                        ro_tm,
+                        st.inv_scale[4:6],
+                        st.amax[4:6],
+                        defines={"MASTER_FP32": int(tm_master)},
+                    )()
+                    dxn_buf.zero_()
+                    dl = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+                    dr = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+                    s_lo, s_li, s_ro, s_ri = st.scale[0, 0:1], st.scale[1, 0:1], st.scale[2, 0:1], st.scale[3, 0:1]
+                    s_dto, s_dti = st.scale[4, 0:1], st.scale[5, 0:1]
+                    fa = st.fast_accum
+                    TC8.contract_tc8_bidir(ab[384:], dt8[128:], dl[128:], s_ri, s_dti, "nt", fast_accum=fa)
+                    TC8.contract_tc8_bidir(ab[128:256], dt8[128:], dr[128:], s_li, s_dti, "nn", fast_accum=fa)
+                    TC8.contract_tc8_bidir(dt8[:128], ab[256:384], dl[:128], s_dto, s_ro, "nn", fast_accum=fa)
+                    TC8.contract_tc8_bidir(dt8[:128], ab[:128], dr[:128], s_dto, s_lo, "tn", fast_accum=fa)
+                    b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
+                    dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
+                    F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, st.sat, headroom=st.headroom, length=n)
+                else:
+                    from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_bwd as TRB1
+
+                    dy_tm, dgam, dbeta, dg, dwg, dt, dgo, dbo, dwp = TRB1.Plan(
+                        dict(d, x=xn_tm),
+                        dxn_buf,
+                        y,
+                        dy_flat,
+                        rstd_tr,
+                        c1_tr,
+                        tgw_f,
+                        tri,
+                        ro_tm,
+                        defines={"MASTER_FP32": int(tm_master)},
+                    )()
+                    dxn_buf.zero_()
+                    dl, dr = HT._contract_grads(ab, dt, n, 0, site_ptr=d["wp"].data_ptr())
+                    b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
+                    dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
                 grads = [
                     dx.reshape_as(x),
                     *(w.t() for w in b7.dw.unbind()),

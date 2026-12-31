@@ -145,6 +145,7 @@ TC8B_DEVI void transpose64x64_swz64(uint32_t in_u, uint32_t out_u, int tid128) {
 }
 
 // Branchless 0-bank-conflict diagonal 64x64 uint8 transpose: 64B-swizzled -> 128B-swizzled [64, 128] half.
+template <int UNROLL = 2>
 TC8B_DEVI void transpose64x64_to_swz128(uint32_t in_u, uint32_t out_u, int k_half, int tid128) {
   const int warp = tid128 >> 5;
   const int lane = tid128 & 31;
@@ -157,7 +158,7 @@ TC8B_DEVI void transpose64x64_to_swz128(uint32_t in_u, uint32_t out_u, int k_hal
   const int o2 = 2 + half;
   const int o3 = 3 ^ half;
 
-#pragma unroll
+#pragma unroll UNROLL
   for (int rep = 0; rep < 2; ++rep) {
     const int diag = (warp * 4) + (rep * 2) + half;
     const int j = (i + diag) & 15;
@@ -323,10 +324,49 @@ struct Tc8BidirParams {
   CUtensorMap ma;
   CUtensorMap mb;
   CUtensorMap mc;
+  __nv_bfloat16* out;
   const float* scale_a;
   const float* scale_b;
   int items;
 };
+
+// Direct STG.128 BF16 epilogue for m64n192k32 / m64n128k32 (0 bytes SMEM, 64B coalesced row stores!)
+template <int NGG, int NACC>
+TC8B_DEVI void epilogue_stg128(
+    const float (&acc)[NACC],
+    float alpha,
+    __nv_bfloat16* cBase,
+    int r0,
+    int r1,
+    int ldC,
+    int tig) {
+#pragma unroll
+  for (int gg = 0; gg < NGG; ++gg) {
+    const int b = gg * 16;
+    const int cOff = gg * 32 + tig * 8;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0;
+      const int o = side ? 2 : 0;
+      const uint32_t w0 = packBF16(acc[b + o + 0] * alpha,  acc[b + o + 1] * alpha);
+      const uint32_t w1 = packBF16(acc[b + o + 4] * alpha,  acc[b + o + 5] * alpha);
+      const uint32_t w2 = packBF16(acc[b + o + 8] * alpha,  acc[b + o + 9] * alpha);
+      const uint32_t w3 = packBF16(acc[b + o + 12] * alpha, acc[b + o + 13] * alpha);
+      const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
+      const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
+      const uint32_t p0 = (tig & 1) ? s01 : w0;
+      const uint32_t p1 = (tig & 1) ? w1 : s01;
+      const uint32_t q0 = (tig & 1) ? s23 : w2;
+      const uint32_t q1 = (tig & 1) ? w3 : s23;
+      const uint32_t u0 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p0 : q0, 2);
+      const uint32_t u1 = __shfl_xor_sync(0xffffffffu, (tig & 2) ? p1 : q1, 2);
+      const uint4 out4 = (tig & 2) ? make_uint4(u0, u1, q0, q1) : make_uint4(p0, p1, u0, u1);
+      asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(cBase + static_cast<size_t>(row) * ldC + cOff),
+                      "r"(out4.x), "r"(out4.y), "r"(out4.z), "r"(out4.w) : "memory");
+    }
+  }
+}
 
 // ======================================================================================
 // Kernel 1A: L = 384 NT & NN (K_tile = 128, 128B swizzle, 3 K-tiles, 384 threads)
@@ -362,40 +402,49 @@ __device__ void tc8_l384_k128_impl(const Tc8BidirParams& p) {
       barInit(aFull + s, 1);
       barInit(aEmpty + s, 2);
     }
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-      barInit(bFull + k, 1);
-    }
+    barInit(bFull + 0, 1);
+    barInit(bFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
 
   if constexpr (TRANS_B) {
+    // Double-buffered 24 KB sC[0..1] B prologue with 128B-swizzled [128, 64, 1] TMA loads (3 loads/strip)!
     const uint32_t sC_u = su(sC);
     const uint32_t sB_u = su(sB);
+    if (tid == 0) {
+      barExpect(bFull + 0, 3u * 8192u);
+      tma3Load(sC_u + 0u,     &p.mb, bFull + 0, 0,   0, c);
+      tma3Load(sC_u + 8192u,  &p.mb, bFull + 0, 128, 0, c);
+      tma3Load(sC_u + 16384u, &p.mb, bFull + 0, 256, 0, c);
+    }
 #pragma unroll
-    for (int kt = 0; kt < 3; ++kt) {
-      if (tid == 0) {
-        barExpect(bFull + kt, 12u * 4096u);
-#pragma unroll
-        for (int idx = 0; idx < 12; ++idx) {
-          const int kh = idx / 6;
-          const int nt = idx - kh * 6;
-          tma3Load(sC_u + static_cast<uint32_t>(idx * 4096), &p.mb, bFull + kt, nt * 64, kt * 128 + kh * 64, c);
-        }
+    for (int st = 0; st < 6; ++st) {
+      const int cur = st & 1;
+      const uint32_t ph = (st >> 1) & 1;
+      barWait(bFull + cur, ph);
+      if (st + 1 < 6 && tid == 0) {
+        const int nxt = (st + 1) & 1;
+        const uint32_t dst_c = sC_u + static_cast<uint32_t>(nxt * 24576);
+        barExpect(bFull + nxt, 3u * 8192u);
+        tma3Load(dst_c + 0u,     &p.mb, bFull + nxt, 0,   (st + 1) * 64, c);
+        tma3Load(dst_c + 8192u,  &p.mb, bFull + nxt, 128, (st + 1) * 64, c);
+        tma3Load(dst_c + 16384u, &p.mb, bFull + nxt, 256, (st + 1) * 64, c);
       }
-      barWait(bFull + kt, 0);
-#pragma unroll
-      for (int rep = 0; rep < 4; ++rep) {
-        const int idx = wg * 4 + rep;
-        const int kh  = idx / 6;
-        const int nt  = idx - kh * 6;
-        const int h   = (nt >= 3) ? 1 : 0;
-        const int ns  = nt - h * 3;
-        const uint32_t in_u  = sC_u + static_cast<uint32_t>(idx * 4096);
-        const uint32_t out_u = sB_u + static_cast<uint32_t>((h * 3 + kt) * 24576 + ns * 8192);
-        transpose64x64_to_swz128(in_u, out_u, kh, tid128);
-      }
+      const int kt = st >> 1;
+      const int kh = st & 1;
+      const uint32_t src_c = sC_u + static_cast<uint32_t>(cur * 24576);
+      // 3 WGs each transpose 1 [64, 128] tile = 2 64x64 halves -> sB
+      const int nt0 = wg * 2;
+      const int nt1 = wg * 2 + 1;
+      const int h0  = (nt0 >= 3) ? 1 : 0;
+      const int ns0 = nt0 - h0 * 3;
+      const int h1  = (nt1 >= 3) ? 1 : 0;
+      const int ns1 = nt1 - h1 * 3;
+      transpose64x64_swz128_to_swz128(src_c + static_cast<uint32_t>(wg * 8192), 0,
+                                      sB_u + static_cast<uint32_t>((h0 * 3 + kt) * 24576 + ns0 * 8192), kh, tid128);
+      transpose64x64_swz128_to_swz128(src_c + static_cast<uint32_t>(wg * 8192), 1,
+                                      sB_u + static_cast<uint32_t>((h1 * 3 + kt) * 24576 + ns1 * 8192), kh, tid128);
       __syncthreads();
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -513,13 +562,13 @@ __device__ void tc8_l384_k128_impl(const Tc8BidirParams& p) {
 }
 
 // ======================================================================================
-// Kernel 1B: L = 384 TN (K_tile = 64, 64B swizzle, all-384-thread B prologue + branchless A transpose)
+// Kernel 1B: L = 384 TN (K_tile = 128, 128B swizzle, double-buffered 128B-box B prologue + K=128 A transpose)
 // ======================================================================================
-constexpr int L384TN_B   = 2 * 6 * 192 * 64;          // 147,456 B
-constexpr int L384TN_A   = 4 * 4096;                  // 16,384 B
-constexpr int L384TN_RAW = 2 * 4096;                  // 8,192 B
-constexpr int L384TN_C   = 2 * (3 * 64 * 64 * 2);     // 49,152 B
-constexpr int L384TN_SMEM = L384TN_B + L384TN_A + L384TN_RAW + L384TN_C + 1024;
+constexpr int L384TN_B   = 2 * 3 * 192 * 128;         // 147,456 B (144 KB, 128B swizzle)
+constexpr int L384TN_A   = 2 * 64 * 128;              // 16,384 B (2 stages of 8 KB)
+constexpr int L384TN_RAW = 2 * 2 * 4096;              // 16,384 B (2 stages of 8 KB = 2x 64x64)
+constexpr int L384TN_C   = 2 * (3 * 64 * 64 * 2);     // 49,152 B (48 KB = 2x 24 KB for B prologue)
+constexpr int L384TN_SMEM = L384TN_B + L384TN_A + L384TN_RAW + L384TN_C + 1024;  // 230,400 B
 static_assert(L384TN_SMEM <= 232448, "L384TN SMEM exceeds 227 KB");
 
 __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
@@ -531,10 +580,10 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
   uint8_t* sRaw = sA + L384TN_A;
   uint8_t* sC   = sRaw + L384TN_RAW;
   uint64_t* bars    = reinterpret_cast<uint64_t*>(sC + L384TN_C);
-  uint64_t* aFull   = bars;        // [4]
-  uint64_t* aEmpty  = bars + 4;    // [4]
-  uint64_t* bBar    = bars + 8;    // [3]
-  uint64_t* rawFull = bars + 11;   // [2]
+  uint64_t* aFull   = bars;        // [2]
+  uint64_t* aEmpty  = bars + 2;    // [2]
+  uint64_t* bBar    = bars + 4;    // [2]
+  uint64_t* rawFull = bars + 6;    // [2]
 
   const int tid    = threadIdx.x;
   const int wg     = tid >> 7;
@@ -544,44 +593,65 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
   if (tid == 0) {
     pfTmaps(&p.ma, &p.mb, &p.mc);
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < 2; ++s) {
       barInit(aFull + s, 1);
       barInit(aEmpty + s, 2);
+      barInit(bBar + s, 1);
+      barInit(rawFull + s, 1);
     }
-#pragma unroll
-    for (int k = 0; k < 3; ++k) barInit(bBar + k, 1);
-    barInit(rawFull + 0, 1);
-    barInit(rawFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
 
+  // Double-buffered 24 KB sC[0..1] B prologue with 128B-swizzled [128, 64, 1] TMA loads + preload A[0, 0] & A[0, 1]!
   {
-    const uint32_t sC_u = su(sC);
-    const uint32_t sB_u = su(sB);
+    const uint32_t sC_u   = su(sC);
+    const uint32_t sB_u   = su(sB);
+    const uint32_t sRaw_u = su(sRaw);
+    if (tid == 0) {
+      barExpect(bBar + 0, 3u * 8192u);
+      tma3Load(sC_u + 0u,     &p.mb, bBar + 0, 0,   0, c);
+      tma3Load(sC_u + 8192u,  &p.mb, bBar + 0, 128, 0, c);
+      tma3Load(sC_u + 16384u, &p.mb, bBar + 0, 256, 0, c);
+    }
 #pragma unroll
-    for (int chk = 0; chk < 3; ++chk) {
+    for (int st = 0; st < 6; ++st) {
+      const int cur = st & 1;
+      const uint32_t ph = (st >> 1) & 1;
+      barWait(bBar + cur, ph);
       if (tid == 0) {
-        barExpect(bBar + chk, 12u * 4096u);
-#pragma unroll
-        for (int idx = 0; idx < 12; ++idx) {
-          const int kt = chk * 2 + (idx / 6);
-          const int nt = idx % 6;
-          tma3Load(sC_u + static_cast<uint32_t>(idx * 4096), &p.mb, bBar + chk, nt * 64, kt * 64, c);
+        if (st + 1 < 6) {
+          const int nxt = (st + 1) & 1;
+          const uint32_t dst_c = sC_u + static_cast<uint32_t>(nxt * 24576);
+          barExpect(bBar + nxt, 3u * 8192u);
+          tma3Load(dst_c + 0u,     &p.mb, bBar + nxt, 0,   (st + 1) * 64, c);
+          tma3Load(dst_c + 8192u,  &p.mb, bBar + nxt, 128, (st + 1) * 64, c);
+          tma3Load(dst_c + 16384u, &p.mb, bBar + nxt, 256, (st + 1) * 64, c);
+        }
+        // Preload A[rb=0, kt=0] during st==4 and A[rb=0, kt=1] during st==5!
+        if (st == 4) {
+          barExpect(rawFull + 0, 8192u);
+          tma3Load(sRaw_u + 0u,    &p.ma, rawFull + 0, 0, 0,  c);
+          tma3Load(sRaw_u + 4096u, &p.ma, rawFull + 0, 0, 64, c);
+        } else if (st == 5) {
+          barExpect(rawFull + 1, 8192u);
+          tma3Load(sRaw_u + 8192u,  &p.ma, rawFull + 1, 0, 128, c);
+          tma3Load(sRaw_u + 12288u, &p.ma, rawFull + 1, 0, 192, c);
         }
       }
-      barWait(bBar + chk, 0);
-#pragma unroll
-      for (int rep = 0; rep < 4; ++rep) {
-        const int idx = wg * 4 + rep;
-        const int kt  = chk * 2 + (idx / 6);
-        const int nt  = idx % 6;
-        const int h   = (nt >= 3) ? 1 : 0;
-        const int ns  = nt - h * 3;
-        const uint32_t in_u  = sC_u + static_cast<uint32_t>(idx * 4096);
-        const uint32_t out_u = sB_u + static_cast<uint32_t>(((h * 6 + kt) * 3 + ns) * 4096);
-        transpose64x64_swz64(in_u, out_u, tid128);
-      }
+      const int kt = st >> 1;
+      const int kh = st & 1;
+      const uint32_t src_c = sC_u + static_cast<uint32_t>(cur * 24576);
+      const int nt0 = wg * 2;
+      const int nt1 = wg * 2 + 1;
+      const int h0  = (nt0 >= 3) ? 1 : 0;
+      const int ns0 = nt0 - h0 * 3;
+      const int h1  = (nt1 >= 3) ? 1 : 0;
+      const int ns1 = nt1 - h1 * 3;
+      transpose64x64_swz128_to_swz128(src_c + static_cast<uint32_t>(wg * 8192), 0,
+                                      sB_u + static_cast<uint32_t>((h0 * 3 + kt) * 24576 + ns0 * 8192), kh, tid128);
+      transpose64x64_swz128_to_swz128(src_c + static_cast<uint32_t>(wg * 8192), 1,
+                                      sB_u + static_cast<uint32_t>((h1 * 3 + kt) * 24576 + ns1 * 8192), kh, tid128);
       __syncthreads();
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -589,35 +659,33 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
   }
 
   if (wg == 2) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 48;\n" ::: "memory");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 80;\n" ::: "memory");
     const bool lead = (tid128 == 0);
     const uint32_t sA_u   = su(sA);
     const uint32_t sRaw_u = su(sRaw);
 
-    if (lead) {
-      barExpect(rawFull + 0, 4096u);
-      tma3Load(sRaw_u, &p.ma, rawFull + 0, 0, 0, c);
-    }
-    for (int seq = 0; seq < 36; ++seq) {
-      const int slot = seq & 3;
-      const int rcur = seq & 1;
-      const uint32_t rph = (seq >> 1) & 1;
-      if (seq + 1 < 36) {
-        const int nxt = seq + 1;
-        const int nrb = nxt / 6;
-        const int nkt = nxt - nrb * 6;
-        const int rnxt = nxt & 1;
-        if (lead) {
-          barExpect(rawFull + rnxt, 4096u);
-          tma3Load(sRaw_u + static_cast<uint32_t>(rnxt * 4096), &p.ma, rawFull + rnxt, nrb * 64, nkt * 64, c);
-        }
-      }
-      barWait(rawFull + rcur, rph);
-      if (seq >= 4) barWait(aEmpty + slot, ((seq - 4) >> 2) & 1);
-      transpose64x64_swz64(sRaw_u + static_cast<uint32_t>(rcur * 4096), sA_u + static_cast<uint32_t>(slot * 4096), tid128);
+    for (int seq = 0; seq < 18; ++seq) {
+      const int slot = seq & 1;
+      const uint32_t ph = (seq >> 1) & 1;
+      barWait(rawFull + slot, ph);
+      if (seq >= 2) barWait(aEmpty + slot, ((seq - 2) >> 1) & 1);
+      const uint32_t src = sRaw_u + static_cast<uint32_t>(slot * 8192);
+      const uint32_t dst = sA_u   + static_cast<uint32_t>(slot * 8192);
+      transpose64x64_to_swz128(src + 0u,    dst, 0, tid128);
+      transpose64x64_to_swz128(src + 4096u, dst, 1, tid128);
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       asm volatile("barrier.cta.sync 3, 128;\n" ::: "memory");
-      if (lead) barArrive(aFull + slot);
+      if (lead) {
+        barArrive(aFull + slot);
+        if (seq + 2 < 18) {
+          const int nxt = seq + 2;
+          const int nrb = nxt / 3;
+          const int nkt = nxt - nrb * 3;
+          barExpect(rawFull + slot, 8192u);
+          tma3Load(src + 0u,    &p.ma, rawFull + slot, nrb * 64, nkt * 128 + 0,  c);
+          tma3Load(src + 4096u, &p.ma, rawFull + slot, nrb * 64, nkt * 128 + 64, c);
+        }
+      }
     }
     return;
   }
@@ -630,7 +698,7 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
   const bool wgLead = (wiw == 0 && lane == 0);
   const float alpha = (*p.scale_a) * (*p.scale_b);
   const uint32_t sA_u = su(sA);
-  const uint32_t sB_h = su(sB) + static_cast<uint32_t>(wg * 6 * 12288);
+  const uint32_t sB_h = su(sB) + static_cast<uint32_t>(wg * 3 * 24576);
   const uint32_t myC_u = su(sC + wg * (3 * 8192));
   const int rr  = 16 * wiw + g;
   const int sw0 = rr & 7;
@@ -640,27 +708,29 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
   for (int rb = 0; rb < 6; ++rb) {
     float acc[96];
 #pragma unroll
-    for (int kt = 0; kt < 6; ++kt, ++seq) {
-      const int slot = seq & 3;
-      const uint32_t ph = (seq >> 2) & 1;
+    for (int kt = 0; kt < 3; ++kt, ++seq) {
+      const int slot = seq & 1;
+      const uint32_t ph = (seq >> 1) & 1;
       barWait(aFull + slot, ph);
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
-      const uint32_t a0 = sA_u + static_cast<uint32_t>(slot * 4096);
-      const uint32_t b0 = sB_h + static_cast<uint32_t>(kt * 12288);
+      const uint32_t a0 = sA_u + static_cast<uint32_t>(slot * 8192);
+      const uint32_t b0 = sB_h + static_cast<uint32_t>(kt * 24576);
       if (kt == 0) {
-        mma192<0>(acc, desc64(a0), desc64(b0));
+        mma192<0>(acc, desc128(a0), desc128(b0));
       } else {
-        mma192<1>(acc, desc64(a0), desc64(b0));
+        mma192<1>(acc, desc128(a0), desc128(b0));
       }
-      mma192<1>(acc, desc64(a0 + 32), desc64(b0 + 32));
+      mma192<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
+      mma192<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
+      mma192<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       if (kt >= 1) {
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-        if (wgLead) barArrive(aEmpty + ((seq - 1) & 3));
+        if (wgLead) barArrive(aEmpty + ((seq - 1) & 1));
       }
     }
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-    if (wgLead) barArrive(aEmpty + ((seq - 1) & 3));
+    if (wgLead) barArrive(aEmpty + ((seq - 1) & 1));
 
     if (rb > 0) {
       if (wgLead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -700,28 +770,28 @@ __device__ void tc8_l384_tn_impl(const Tc8BidirParams& p) {
 }
 
 // ======================================================================================
-// Kernel 2A: L = 768 NT & NN (BM=192, BN=128, K_tile=128, 128B swizzle, 512 threads)
-//   - NN uses [128, 64, 1] 128B-swizzled TMA loads for B (6 loads per 48 KB chunk = 128B coalesced!)
+// Kernel 2A: L = 768 NT & NN V6 (BM=192, BN=192, K_tile=128, 128B swizzle, 512 thr, Zero-sC STG.128!)
+//   - 4 N-strips/channel (512 items) -> 33% LESS A L2 traffic than 6-strip BN=128!
+//   - 3 consumer WGs x m64n192k32 x 4 per K=128 step (1,152 cycles/kt TC work!)
+//   - Zero sC SMEM -> direct 128-bit coalesced BF16 STG.128 epilogue (0 item-boundary stall!)
+//   - NN: dedicated 24 KB sBRaw holds full 128x192 B tile, balanced 2 tiles/WG transpose!
 // ======================================================================================
-constexpr int L768K128_B = 6 * 128 * 128;             // 98,304 B
-constexpr int L768K128_A = 3 * 192 * 128;             // 73,728 B
-constexpr int L768K128_C = 3 * (2 * 64 * 64 * 2);     // 49,152 B
-constexpr int L768K128_SMEM = L768K128_B + L768K128_A + L768K128_C + 1024;
-static_assert(L768K128_SMEM <= 232448, "L768K128 SMEM exceeds 227 KB");
+constexpr int L768NT_B    = 6 * 192 * 128;            // 147,456 B (144 KB)
+constexpr int L768NT_A    = 3 * 192 * 128;            // 73,728 B  (72 KB, 3 stages)
+constexpr int L768NT_SMEM = L768NT_B + L768NT_A + 1024;  // 222,208 B
+static_assert(L768NT_SMEM <= 232448, "L768NT SMEM exceeds 227 KB");
+
+constexpr int L768NN_B    = 6 * 128 * 128;            // 98,304 B  (96 KB)
+constexpr int L768NN_A    = 3 * 192 * 128;            // 73,728 B  (72 KB, 3 stages)
+constexpr int L768NN_BRAW = 3 * 128 * 128;            // 49,152 B  (48 KB, 3 stages of 16 KB raw B!)
+constexpr int L768NN_SMEM = L768NN_B + L768NN_A + L768NN_BRAW + 1024;  // 222,208 B
+static_assert(L768NN_SMEM <= 232448, "L768NN SMEM exceeds 227 KB");
 
 template <bool TRANS_B>
 __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - (su(smem_raw) & 1023u)) & 1023u);
-  uint8_t* sB   = smem;
-  uint8_t* sA   = sB + L768K128_B;
-  uint8_t* sC   = sA + L768K128_A;
-  uint64_t* bars   = reinterpret_cast<uint64_t*>(sC + L768K128_C);
-  uint64_t* aFull  = bars;        // [3]
-  uint64_t* aEmpty = bars + 3;    // [3]
-  uint64_t* bBar   = bars + 6;    // [2]
-
   const int tid    = threadIdx.x;
   const int wg     = tid >> 7;
   const int tid128 = tid & 127;
@@ -729,20 +799,24 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
   const int gridN  = static_cast<int>(gridDim.x);
   const int nItems = (p.items - bid + gridN - 1) / gridN;
 
-  if (tid == 0) {
-    pfTmaps(&p.ma, &p.mb, &p.mc);
-#pragma unroll
-    for (int s = 0; s < 3; ++s) {
-      barInit(aFull + s, 1);
-      barInit(aEmpty + s, 3);
-    }
-    barInit(bBar + 0, TRANS_B ? 3u : 1u);
-    barInit(bBar + 1, 1);
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-  }
-  __syncthreads();
-
   if constexpr (!TRANS_B) {
+    uint8_t* sB = smem;
+    uint8_t* sA = sB + L768NT_B;
+    uint64_t* bars   = reinterpret_cast<uint64_t*>(sA + L768NT_A);
+    uint64_t* aFull  = bars;        // [3]
+    uint64_t* aEmpty = bars + 3;    // [3]
+
+    if (tid == 0) {
+      pfTmaps(&p.ma, &p.mb);
+#pragma unroll
+      for (int s = 0; s < 3; ++s) {
+        barInit(aFull + s, 1);
+        barInit(aEmpty + s, 3);
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    __syncthreads();
+
     if (wg == 3) {
       asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
       if (tid128 == 0) {
@@ -753,16 +827,16 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
         int filled = 0;
         for (int it = 0; it < nItems; ++it) {
           const int item = bid + it * gridN;
-          const int c    = item / 6;
-          const int n0   = (item - c * 6) * 128;
+          const int c    = item >> 2;
+          const int n0   = (item & 3) * 192;
           for (int rb = 0; rb < 4; ++rb) {
 #pragma unroll 1
             for (int kt = 0; kt < 6; ++kt) {
               if (filled) barWait(aEmpty + slot, eph);
-              barExpect(aFull + slot, 24576u + (rb == 0 ? 16384u : 0u));
+              barExpect(aFull + slot, 24576u + (rb == 0 ? 24576u : 0u));
               tma3Load(sA_u + static_cast<uint32_t>(slot * 24576), &p.ma, aFull + slot, kt * 128, rb * 192, c);
               if (rb == 0) {
-                tma3Load(sB_u + static_cast<uint32_t>(kt * 16384), &p.mb, aFull + slot, kt * 128, n0, c);
+                tma3Load(sB_u + static_cast<uint32_t>(kt * 24576), &p.mb, aFull + slot, kt * 128, n0, c);
               }
               if (++slot == 3) { slot = 0; if (filled) eph ^= 1u; filled = 1; }
             }
@@ -776,40 +850,37 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
     const int wiw  = (tid >> 5) & 3;
     const int lane = tid & 31;
     const int g    = lane >> 2;
-    const int q    = lane & 3;
+    const int tig  = lane & 3;
     const bool wgLead = (wiw == 0 && lane == 0);
     const float alpha = (*p.scale_a) * (*p.scale_b);
     const uint32_t sA_wg = su(sA) + static_cast<uint32_t>(wg * 8192);
     const uint32_t sB_u  = su(sB);
-    const uint32_t myC_u = su(sC + wg * 16384);
-    const int rr  = 16 * wiw + g;
-    const int sw0 = rr & 7;
-    const int sw8 = (rr + 8) & 7;
 
-    bool stored = false;
     int slot = 0;
     uint32_t ph = 0;
     for (int it = 0; it < nItems; ++it) {
       const int item = bid + it * gridN;
-      const int c    = item / 6;
-      const int n0   = (item - c * 6) * 128;
+      const int c    = item >> 2;
+      const int n0   = (item & 3) * 192;
+      __nv_bfloat16* cBase = p.out + static_cast<size_t>(c) * (768 * 768) + n0;
+
       for (int rb = 0; rb < 4; ++rb) {
-        float acc[64];
+        float acc[96];
         int prev_slot = 0;
 #pragma unroll
         for (int kt = 0; kt < 6; ++kt) {
           barWait(aFull + slot, ph);
           asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
           const uint32_t a0 = sA_wg + static_cast<uint32_t>(slot * 24576);
-          const uint32_t b0 = sB_u + static_cast<uint32_t>(kt * 16384);
+          const uint32_t b0 = sB_u + static_cast<uint32_t>(kt * 24576);
           if (kt == 0) {
-            mma128<0>(acc, desc128(a0), desc128(b0));
+            mma192<0>(acc, desc128(a0), desc128(b0));
           } else {
-            mma128<1>(acc, desc128(a0), desc128(b0));
+            mma192<1>(acc, desc128(a0), desc128(b0));
           }
-          mma128<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
-          mma128<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
-          mma128<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
+          mma192<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
+          mma192<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
+          mma192<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
           asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
           if (kt >= 1) {
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
@@ -821,45 +892,35 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
         asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
         if (wgLead) barArrive(aEmpty + prev_slot);
 
-        if (stored) {
-          if (wgLead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        }
-        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-
-#pragma unroll
-        for (int t = 0; t < 2; ++t) {
-          const uint32_t tile_base = myC_u + static_cast<uint32_t>(t * 8192);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const int idx = t * 8 + j;
-            const uint32_t v0 = packBF16(alpha * acc[4 * idx + 0], alpha * acc[4 * idx + 1]);
-            const uint32_t v1 = packBF16(alpha * acc[4 * idx + 2], alpha * acc[4 * idx + 3]);
-            const uint32_t off0 = tile_base + static_cast<uint32_t>(rr * 128 + ((j ^ sw0) << 4) + 4 * q);
-            const uint32_t off1 = tile_base + static_cast<uint32_t>((rr + 8) * 128 + ((j ^ sw8) << 4) + 4 * q);
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off0), "r"(v0) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off1), "r"(v1) : "memory");
-          }
-        }
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-
-        if (wgLead) {
-          const int m0 = rb * 192 + wg * 64;
-          tma3Store(myC_u + 0u,    &p.mc, n0 + 0,  m0, c);
-          tma3Store(myC_u + 8192u, &p.mc, n0 + 64, m0, c);
-          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        }
-        stored = true;
+        const int r0 = rb * 192 + wg * 64 + wiw * 16 + g;
+        epilogue_stg128<6>(acc, alpha, cBase, r0, r0 + 8, 768, tig);
       }
     }
-    if (wgLead) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
     return;
   }
 
-  // NN (TRANS_B == true): Continuous zero-stall pipeline!
-  // During rb == 0, wg=3 loads both A[0, kt] (24 KB -> sA[slot]) and B[n0..n0+128, kt] (16 KB -> sC[slot])
-  // onto aFull[slot]. Consumer WGs (384 threads) transpose sC[slot] -> sB[kt] (~25 cycles!) and immediately
-  // run mma128! Zero 96 KB stall!
+  // NN (TRANS_B == true) V8: BM=192, BN=128, K=128, 3 stages sA, Hybrid TMA sC (rb=0..2) + STG.128 (rb=3)!
+  // sC is released at rb==3, kt==0 (5 K-tiles early!) so producer preloads next item's rb==0 B with ZERO stall!
+  uint8_t* sB = smem;
+  uint8_t* sA = sB + L768NN_B;
+  uint8_t* sC = sA + L768NN_A;
+  uint64_t* bars   = reinterpret_cast<uint64_t*>(sC + L768NN_BRAW);
+  uint64_t* aFull  = bars;        // [3]
+  uint64_t* aEmpty = bars + 3;    // [3]
+  uint64_t* bBar   = bars + 6;    // [1]
+
+  if (tid == 0) {
+    pfTmaps(&p.ma, &p.mb, &p.mc);
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+      barInit(aFull + s, 1);
+      barInit(aEmpty + s, 3);
+    }
+    barInit(bBar, 3);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid128 == 0) {
@@ -872,7 +933,7 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
         const int item = bid + it * gridN;
         const int c    = item / 6;
         const int n0   = (item - c * 6) * 128;
-        if (it > 0) barWait(bBar + 0, (it - 1) & 1);  // wait for prev item's rb==3 TMA store read of sC
+        if (it > 0) barWait(bBar, (it - 1) & 1);
         for (int rb = 0; rb < 4; ++rb) {
 #pragma unroll 1
           for (int kt = 0; kt < 6; ++kt) {
@@ -896,7 +957,7 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
   const int wiw  = (tid >> 5) & 3;
   const int lane = tid & 31;
   const int g    = lane >> 2;
-  const int q    = lane & 3;
+  const int tig  = lane & 3;
   const bool wgLead = (wiw == 0 && lane == 0);
   const float alpha = (*p.scale_a) * (*p.scale_b);
   const uint32_t sA_wg = su(sA) + static_cast<uint32_t>(wg * 8192);
@@ -913,6 +974,7 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
     const int item = bid + it * gridN;
     const int c    = item / 6;
     const int n0   = (item - c * 6) * 128;
+    __nv_bfloat16* cBase = p.out + static_cast<size_t>(c) * (768 * 768) + n0;
 
     for (int rb = 0; rb < 4; ++rb) {
       float acc[64];
@@ -921,7 +983,6 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
       for (int kt = 0; kt < 6; ++kt) {
         barWait(aFull + slot, ph);
         if (rb == 0) {
-          // 3 consumer WGs transpose 4 64x64 halves of B[kt] from sC[slot] -> sB[kt] (~25 cycles!)
           const uint32_t bc_src = sC_u + static_cast<uint32_t>(slot * 16384);
           const uint32_t b_dst  = sB_u + static_cast<uint32_t>(kt * 16384);
           if (wg == 0) {
@@ -947,6 +1008,11 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
         mma128<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
         mma128<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        if (rb == 3 && kt == 0 && wgLead) {
+          // Release sC for next item's rb==0 B loads 5 K-tiles early!
+          asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+          barArrive(bBar);
+        }
         if (kt >= 1) {
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
           if (wgLead) barArrive(aEmpty + prev_slot);
@@ -957,37 +1023,36 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
       if (wgLead) barArrive(aEmpty + prev_slot);
 
-      if (rb > 0) {
-        if (wgLead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-      }
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-
-#pragma unroll
-      for (int t = 0; t < 2; ++t) {
-        const uint32_t tile_base = myC_u + static_cast<uint32_t>(t * 8192);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int idx = t * 8 + j;
-          const uint32_t v0 = packBF16(alpha * acc[4 * idx + 0], alpha * acc[4 * idx + 1]);
-          const uint32_t v1 = packBF16(alpha * acc[4 * idx + 2], alpha * acc[4 * idx + 3]);
-          const uint32_t off0 = tile_base + static_cast<uint32_t>(rr * 128 + ((j ^ sw0) << 4) + 4 * q);
-          const uint32_t off1 = tile_base + static_cast<uint32_t>((rr + 8) * 128 + ((j ^ sw8) << 4) + 4 * q);
-          asm volatile("st.shared.b32 [%0], %1;" :: "r"(off0), "r"(v0) : "memory");
-          asm volatile("st.shared.b32 [%0], %1;" :: "r"(off1), "r"(v1) : "memory");
+      if (rb < 3) {
+        if (rb > 0) {
+          if (wgLead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         }
-      }
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-
-      if (wgLead) {
-        const int m0 = rb * 192 + wg * 64;
-        tma3Store(myC_u + 0u,    &p.mc, n0 + 0,  m0, c);
-        tma3Store(myC_u + 8192u, &p.mc, n0 + 64, m0, c);
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        if (rb == 3) {
-          asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-          barArrive(bBar + 0);  // sC is now free for next item's rb == 0 B loads!
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const uint32_t tile_base = myC_u + static_cast<uint32_t>(t * 8192);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int idx = t * 8 + j;
+            const uint32_t v0 = packBF16(alpha * acc[4 * idx + 0], alpha * acc[4 * idx + 1]);
+            const uint32_t v1 = packBF16(alpha * acc[4 * idx + 2], alpha * acc[4 * idx + 3]);
+            const uint32_t off0 = tile_base + static_cast<uint32_t>(rr * 128 + ((j ^ sw0) << 4) + 4 * tig);
+            const uint32_t off1 = tile_base + static_cast<uint32_t>((rr + 8) * 128 + ((j ^ sw8) << 4) + 4 * tig);
+            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off0), "r"(v0) : "memory");
+            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off1), "r"(v1) : "memory");
+          }
         }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+        if (wgLead) {
+          const int m0 = rb * 192 + wg * 64;
+          tma3Store(myC_u + 0u,    &p.mc, n0 + 0,  m0, c);
+          tma3Store(myC_u + 8192u, &p.mc, n0 + 64, m0, c);
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+      } else {
+        const int r0 = rb * 192 + wg * 64 + wiw * 16 + g;
+        epilogue_stg128<4>(acc, alpha, cBase, r0, r0 + 8, 768, tig);
       }
     }
   }
@@ -998,33 +1063,31 @@ __device__ void tc8_l768_k128_impl(const Tc8BidirParams& p) {
 }
 
 // ======================================================================================
-// Kernel 2B: L = 768 TN (4 strips/ch: BM=128, BN=192, K_tile=64, 384 thr, Pipelined B + 128B-box A!)
-//   - 512 items = 128 channels x 4 N-strips -> 33% LESS A transpose than 6-strip!
-//   - ma uses [128, 64, 1] 128B-swizzled TMA loads (1 load per k64 step, full 128B coalescing!)
-//   - During rb == 0, B[kt] (12 KB) is pipelined into 2-stage sC (24 KB) alongside A[0, kt] (8 KB)
-//     onto rawFull[slot]: ZERO 144 KB synchronous stall!
-//   - wg=0,1 transpose their own 4 KB tile of A into sA[wg, 0..1] OVERLAPPED with m64n192k32!
+// Kernel 2B: L = 768 TN V9 (BM=192, BN=128, K_tile=128, 128B swizzle, 512 thr, 0-spill Zero-sC!)
+//   - 3 consumer WGs x m64n128k32 x 4 per K=128 step (0B stack / 0B spill, 0 C7519!)
+//   - FULL K=128 2-stage sRaw (48 KB) + 2-stage sBRaw (32 KB) + 2-stage sA (48 KB) + sB (96 KB)!
+//   - tm_a = [64, 128, 1] (3 loads/kt), tm_b = [128, 64, 1] (2 loads/kt) -> 0 serialization!
+//   - Overlaps rb+1's kt=0 transpose with rb's kt=5 WGMMA!
+//   - Direct st.global.cs.v4.u32 BF16 epilogue -> ZERO 2-pass stall, ZERO L2 pollution!
 // ======================================================================================
-constexpr int L768TN_B   = 12 * 192 * 64;             // 147,456 B (144 KB)
-constexpr int L768TN_RAW = 3 * 128 * 64;              // 24,576 B (24 KB, 3 stages of 8 KB)
-constexpr int L768TN_A   = 2 * 2 * 4096;              // 16,384 B (16 KB, 2 WGs x 2 stages x 4 KB)
-constexpr int L768TN_C   = 2 * (3 * 32 * 64 * 2);     // 24,576 B (24 KB, 2 stages of 12 KB B raw OR 2 WGs x 32x192 BF16)
-constexpr int L768TN_SMEM = L768TN_B + L768TN_RAW + L768TN_A + L768TN_C + 1024;  // 214,016 B
+constexpr int L768TN_B    = 6 * 128 * 128;            // 98,304 B (96 KB, 128B swizzle)
+constexpr int L768TN_A    = 2 * 192 * 128;            // 49,152 B (48 KB, 2 stages x 3 WGs x 8 KB)
+constexpr int L768TN_RAW  = 2 * 192 * 128;            // 49,152 B (48 KB, 2 stages x 3 WGs x 8 KB raw A)
+constexpr int L768TN_BRAW = 2 * 128 * 128;            // 32,768 B (32 KB, 2 stages x 16 KB raw B)
+constexpr int L768TN_SMEM = L768TN_B + L768TN_A + L768TN_RAW + L768TN_BRAW + 1024;  // 230,400 B
 static_assert(L768TN_SMEM <= 232448, "L768TN SMEM exceeds 227 KB");
 
 __device__ void tc8_l768_tn_impl(const Tc8BidirParams& p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  uint8_t* smem = smem_raw + ((1024u - (su(smem_raw) & 1023u)) & 1023u);
-  uint8_t* sB   = smem;
-  uint8_t* sRaw = sB + L768TN_B;
-  uint8_t* sA   = sRaw + L768TN_RAW;
-  uint8_t* sC   = sA + L768TN_A;
-  uint64_t* bars     = reinterpret_cast<uint64_t*>(sC + L768TN_C);
-  uint64_t* rawFull  = bars;        // [3]
-  uint64_t* rawEmpty = bars + 3;    // [3]
-  uint64_t* bEmpty   = bars + 6;    // [2]
-  uint64_t* cFree    = bars + 8;    // [1]
+  uint8_t* smem  = smem_raw + ((1024u - (su(smem_raw) & 1023u)) & 1023u);
+  uint8_t* sB    = smem;
+  uint8_t* sA    = sB + L768TN_B;
+  uint8_t* sRaw  = sA + L768TN_A;
+  uint8_t* sBRaw = sRaw + L768TN_RAW;
+  uint64_t* bars     = reinterpret_cast<uint64_t*>(sBRaw + L768TN_BRAW);
+  uint64_t* rawFull  = bars;        // [2]
+  uint64_t* rawEmpty = bars + 2;    // [2]
 
   const int tid    = threadIdx.x;
   const int wg     = tid >> 7;
@@ -1034,55 +1097,42 @@ __device__ void tc8_l768_tn_impl(const Tc8BidirParams& p) {
   const int nItems = (p.items - bid + gridN - 1) / gridN;
 
   if (tid == 0) {
-    pfTmaps(&p.ma, &p.mb, &p.mc);
+    pfTmaps(&p.ma, &p.mb);
 #pragma unroll
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 2; ++s) {
       barInit(rawFull + s, 1);
-      barInit(rawEmpty + s, 2);
+      barInit(rawEmpty + s, 3);
     }
-    barInit(bEmpty + 0, 2);
-    barInit(bEmpty + 1, 2);
-    barInit(cFree, 2);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
 
-  if (wg == 2) {
+  if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if (tid128 == 0) {
-      const uint32_t sRaw_u = su(sRaw);
-      const uint32_t sC_u   = su(sC);
-      int slot = 0;
-      uint32_t eph = 0;
-      int filled = 0;
-      uint32_t b_eph0 = 0u, b_eph1 = 0u;
-
+      const uint32_t sRaw_u  = su(sRaw);
+      const uint32_t sBRaw_u = su(sBRaw);
+      int seq = 0;
       for (int it = 0; it < nItems; ++it) {
         const int item = bid + it * gridN;
-        const int c    = item >> 2;
-        const int n0   = (item & 3) * 192;
-        if (it > 0) barWait(cFree, (it - 1) & 1);
-        for (int rb = 0; rb < 6; ++rb) {
+        const int c    = item / 6;
+        const int n0   = (item - c * 6) * 128;
+        for (int rb = 0; rb < 4; ++rb) {
+          const int m_base = rb * 192;
 #pragma unroll 1
-          for (int kt = 0; kt < 12; ++kt) {
-            if (filled) barWait(rawEmpty + slot, eph);
+          for (int kt = 0; kt < 6; ++kt, ++seq) {
+            const int rslot = seq & 1;
+            if (seq >= 2) barWait(rawEmpty + rslot, ((seq - 2) >> 1) & 1);
+            const uint32_t dst_raw = sRaw_u + static_cast<uint32_t>(rslot * 24576);
+            barExpect(rawFull + rslot, 24576u + (rb == 0 ? 16384u : 0u));
+            tma3Load(dst_raw + 0u,     &p.ma, rawFull + rslot, m_base + 0,   kt * 128, c);
+            tma3Load(dst_raw + 8192u,  &p.ma, rawFull + rslot, m_base + 64,  kt * 128, c);
+            tma3Load(dst_raw + 16384u, &p.ma, rawFull + rslot, m_base + 128, kt * 128, c);
             if (rb == 0) {
-              const int bslot = kt & 1;
-              if (kt >= 2) {
-                if (bslot == 0) { barWait(bEmpty + 0, b_eph0); b_eph0 ^= 1u; }
-                else            { barWait(bEmpty + 1, b_eph1); b_eph1 ^= 1u; }
-              }
-              barExpect(rawFull + slot, 8192u + 12288u);
-              tma3Load(sRaw_u + static_cast<uint32_t>(slot * 8192), &p.ma, rawFull + slot, 0, kt * 64, c);
-              const uint32_t bc_dst = sC_u + static_cast<uint32_t>(bslot * 12288);
-              tma3Load(bc_dst + 0u,    &p.mb, rawFull + slot, n0 + 0,   kt * 64, c);
-              tma3Load(bc_dst + 4096u, &p.mb, rawFull + slot, n0 + 64,  kt * 64, c);
-              tma3Load(bc_dst + 8192u, &p.mb, rawFull + slot, n0 + 128, kt * 64, c);
-            } else {
-              barExpect(rawFull + slot, 8192u);
-              tma3Load(sRaw_u + static_cast<uint32_t>(slot * 8192), &p.ma, rawFull + slot, rb * 128, kt * 64, c);
+              const uint32_t dst_b = sBRaw_u + static_cast<uint32_t>(rslot * 16384);
+              tma3Load(dst_b + 0u,    &p.mb, rawFull + rslot, n0, (kt * 2 + 0) * 64, c);
+              tma3Load(dst_b + 8192u, &p.mb, rawFull + rslot, n0, (kt * 2 + 1) * 64, c);
             }
-            if (++slot == 3) { slot = 0; if (filled) eph ^= 1u; filled = 1; }
           }
         }
       }
@@ -1090,173 +1140,87 @@ __device__ void tc8_l768_tn_impl(const Tc8BidirParams& p) {
     return;
   }
 
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 208;\n" ::: "memory");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 152;\n" ::: "memory");
   const int wiw  = (tid >> 5) & 3;
   const int lane = tid & 31;
   const int g    = lane >> 2;
-  const int q    = lane & 3;
+  const int tig  = lane & 3;
   const bool wgLead = (wiw == 0 && lane == 0);
   const float alpha = (*p.scale_a) * (*p.scale_b);
-  const uint32_t sRaw_u = su(sRaw);
-  const uint32_t sA_wg0 = su(sA) + static_cast<uint32_t>(wg * 8192);
-  const uint32_t sB_u   = su(sB);
-  const uint32_t sC_u   = su(sC);
-  const uint32_t myC_u  = sC_u + static_cast<uint32_t>(wg * (3 * 4096));
-  const int r_loc = 16 * (wiw & 1) + g;
-  const int sw0   = r_loc & 7;
-  const int sw8   = (r_loc + 8) & 7;
+  const uint32_t sRaw_wg = su(sRaw) + static_cast<uint32_t>(wg * 8192);
+  const uint32_t sA_wg   = su(sA) + static_cast<uint32_t>(wg * 8192);
+  const uint32_t sB_u    = su(sB);
+  const uint32_t sBRaw_u = su(sBRaw);
 
-  int slot = 0;
-  uint32_t ph = 0;
+  int seq = 0;
+
+  auto prep_kt = [&](int it, int rb, int kt, bool wait_prev_mma) {
+    const int rslot = seq & 1;
+    const uint32_t rph = (seq >> 1) & 1;
+    barWait(rawFull + rslot, rph);
+    if (wait_prev_mma) {
+      asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+    }
+    const uint32_t src_a = sRaw_wg + static_cast<uint32_t>(rslot * 24576);
+    const uint32_t dst_a = sA_wg   + static_cast<uint32_t>((kt & 1) * 24576);
+    if (rb == 0) {
+      if (it > 0 && kt == 0) {
+        asm volatile("barrier.cta.sync 4, 384;\n" ::: "memory");
+      }
+      const uint32_t bc_src = sBRaw_u + static_cast<uint32_t>(rslot * 16384);
+      const uint32_t b_dst  = sB_u + static_cast<uint32_t>(kt * 16384);
+      if (wg == 0) {
+        transpose64x64_swz128_to_swz128(bc_src + 0u,    0, b_dst + 0u,    0, tid128);
+        transpose64x64_swz128_to_swz128(bc_src + 0u,    1, b_dst + 8192u, 0, tid128);
+      } else if (wg == 1) {
+        transpose64x64_swz128_to_swz128(bc_src + 8192u, 0, b_dst + 0u,    1, tid128);
+      } else {
+        transpose64x64_swz128_to_swz128(bc_src + 8192u, 1, b_dst + 8192u, 1, tid128);
+      }
+    }
+    transpose64x64_to_swz128(src_a + 0u,    dst_a, 0, tid128);
+    transpose64x64_to_swz128(src_a + 4096u, dst_a, 1, tid128);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    if (rb == 0) {
+      asm volatile("barrier.cta.sync 4, 384;\n" ::: "memory");
+    } else {
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
+    }
+    if (wgLead) barArrive(rawEmpty + rslot);
+    ++seq;
+  };
 
   for (int it = 0; it < nItems; ++it) {
     const int item = bid + it * gridN;
-    const int c    = item >> 2;
-    const int n0   = (item & 3) * 192;
+    const int c    = item / 6;
+    const int n0   = (item - c * 6) * 128;
+    __nv_bfloat16* cBase = p.out + static_cast<size_t>(c) * (768 * 768) + n0;
 
-    for (int rb = 0; rb < 6; ++rb) {
-      float acc[96];
-
-      // Prologue: wait & transpose kt == 0 (and B[0] if rb == 0)
-      {
-        barWait(rawFull + slot, ph);
-        if (rb == 0) {
-          const uint32_t bc_src = sC_u;
-          const uint32_t b_dst  = sB_u;
-          if (wg == 0) {
-            transpose64x64_swz64<2>(bc_src + 0u,    b_dst + 0u,    tid128);
-            transpose64x64_swz64<2>(bc_src + 4096u, b_dst + 4096u, tid128);
-          } else {
-            transpose64x64_swz64<2>(bc_src + 8192u, b_dst + 8192u, tid128);
-          }
-          transpose64x64_swz128_to_swz64(sRaw_u + static_cast<uint32_t>(slot * 8192), wg, sA_wg0, tid128);
-          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-          asm volatile("barrier.cta.sync 4, 256;\n" ::: "memory");
-          if (wgLead) {
-            barArrive(rawEmpty + slot);
-            barArrive(bEmpty + 0);
-          }
-        } else {
-          transpose64x64_swz128_to_swz64(sRaw_u + static_cast<uint32_t>(slot * 8192), wg, sA_wg0, tid128);
-          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-          if (wgLead) barArrive(rawEmpty + slot);
-        }
-        if (++slot == 3) { slot = 0; ph ^= 1u; }
-      }
-
-#pragma unroll 1
-      for (int kt = 0; kt < 12; ++kt) {
-        const uint32_t a0 = sA_wg0 + static_cast<uint32_t>((kt & 1) * 4096);
-        const uint32_t b0 = sB_u + static_cast<uint32_t>(kt * 12288);
+    for (int rb = 0; rb < 4; ++rb) {
+      float acc[64];
+      prep_kt(it, rb, 0, false);
+#pragma unroll
+      for (int kt = 0; kt < 6; ++kt) {
+        const uint32_t a0 = sA_wg + static_cast<uint32_t>((kt & 1) * 24576);
+        const uint32_t b0 = sB_u + static_cast<uint32_t>(kt * 16384);
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
         if (kt == 0) {
-          mma192<0>(acc, desc64(a0), desc64(b0));
+          mma128<0>(acc, desc128(a0), desc128(b0));
         } else {
-          mma192<1>(acc, desc64(a0), desc64(b0));
+          mma128<1>(acc, desc128(a0), desc128(b0));
         }
-        mma192<1>(acc, desc64(a0 + 32), desc64(b0 + 32));
+        mma128<1>(acc, desc128(a0 + 32), desc128(b0 + 32));
+        mma128<1>(acc, desc128(a0 + 64), desc128(b0 + 64));
+        mma128<1>(acc, desc128(a0 + 96), desc128(b0 + 96));
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-
-        if (kt + 1 < 12) {
-          const int nkt = kt + 1;
-          barWait(rawFull + slot, ph);
-          if (kt >= 1) {
-            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-          }
-          const uint32_t dst_a = sA_wg0 + static_cast<uint32_t>((nkt & 1) * 4096);
-          if (rb == 0) {
-            const int bslot = nkt & 1;
-            const uint32_t bc_src = sC_u + static_cast<uint32_t>(bslot * 12288);
-            const uint32_t b_dst  = sB_u + static_cast<uint32_t>(nkt * 12288);
-            if (wg == 0) {
-              transpose64x64_swz64<2>(bc_src + 0u,    b_dst + 0u,    tid128);
-              transpose64x64_swz64<2>(bc_src + 4096u, b_dst + 4096u, tid128);
-            } else {
-              transpose64x64_swz64<2>(bc_src + 8192u, b_dst + 8192u, tid128);
-            }
-            transpose64x64_swz128_to_swz64(sRaw_u + static_cast<uint32_t>(slot * 8192), wg, dst_a, tid128);
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-            asm volatile("barrier.cta.sync 4, 256;\n" ::: "memory");
-            if (wgLead) {
-              barArrive(rawEmpty + slot);
-              if (nkt < 10) barArrive(bEmpty + bslot);
-            }
-          } else {
-            transpose64x64_swz128_to_swz64(sRaw_u + static_cast<uint32_t>(slot * 8192), wg, dst_a, tid128);
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-            asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-            if (wgLead) barArrive(rawEmpty + slot);
-          }
-          if (++slot == 3) { slot = 0; ph ^= 1u; }
+        if (kt + 1 < 6) {
+          prep_kt(it, rb, kt + 1, kt >= 1);
         }
       }
       asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
-
-      // 2-pass 32-row BF16 TMA store
-      const int m0 = rb * 128 + wg * 64;
-      if (rb > 0) {
-        if (wgLead) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-      }
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      if (wiw < 2) {
-#pragma unroll
-        for (int t = 0; t < 3; ++t) {
-          const uint32_t tile_base = myC_u + static_cast<uint32_t>(t * 4096);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const int idx = t * 8 + j;
-            const uint32_t v0 = packBF16(alpha * acc[4 * idx + 0], alpha * acc[4 * idx + 1]);
-            const uint32_t v1 = packBF16(alpha * acc[4 * idx + 2], alpha * acc[4 * idx + 3]);
-            const uint32_t off0 = tile_base + static_cast<uint32_t>(r_loc * 128 + ((j ^ sw0) << 4) + 4 * q);
-            const uint32_t off1 = tile_base + static_cast<uint32_t>((r_loc + 8) * 128 + ((j ^ sw8) << 4) + 4 * q);
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off0), "r"(v0) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off1), "r"(v1) : "memory");
-          }
-        }
-      }
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      if (wgLead) {
-        tma3Store(myC_u + 0u,    &p.mc, n0 + 0,   m0 + 0, c);
-        tma3Store(myC_u + 4096u, &p.mc, n0 + 64,  m0 + 0, c);
-        tma3Store(myC_u + 8192u, &p.mc, n0 + 128, m0 + 0, c);
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-      }
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      if (wiw >= 2) {
-#pragma unroll
-        for (int t = 0; t < 3; ++t) {
-          const uint32_t tile_base = myC_u + static_cast<uint32_t>(t * 4096);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const int idx = t * 8 + j;
-            const uint32_t v0 = packBF16(alpha * acc[4 * idx + 0], alpha * acc[4 * idx + 1]);
-            const uint32_t v1 = packBF16(alpha * acc[4 * idx + 2], alpha * acc[4 * idx + 3]);
-            const uint32_t off0 = tile_base + static_cast<uint32_t>(r_loc * 128 + ((j ^ sw0) << 4) + 4 * q);
-            const uint32_t off1 = tile_base + static_cast<uint32_t>((r_loc + 8) * 128 + ((j ^ sw8) << 4) + 4 * q);
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off0), "r"(v0) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;" :: "r"(off1), "r"(v1) : "memory");
-          }
-        }
-      }
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      if (wgLead) {
-        tma3Store(myC_u + 0u,    &p.mc, n0 + 0,   m0 + 32, c);
-        tma3Store(myC_u + 4096u, &p.mc, n0 + 64,  m0 + 32, c);
-        tma3Store(myC_u + 8192u, &p.mc, n0 + 128, m0 + 32, c);
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        if (rb == 5) {
-          asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-          barArrive(cFree);
-        }
-      }
+      const int r0 = rb * 192 + wg * 64 + wiw * 16 + g;
+      epilogue_stg128<4>(acc, alpha, cBase, r0, r0 + 8, 768, tig);
     }
-  }
-  if (wgLead) {
-    asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
   }
 #endif
 }
@@ -1271,6 +1235,6 @@ __global__ void __launch_bounds__(384, 1) tc8_l384_tn(const __grid_constant__ Tc
 
 __global__ void __launch_bounds__(512, 1) tc8_l768_nt(const __grid_constant__ Tc8BidirParams p) { tc8_l768_k128_impl<false>(p); }
 __global__ void __launch_bounds__(512, 1) tc8_l768_nn(const __grid_constant__ Tc8BidirParams p) { tc8_l768_k128_impl<true>(p); }
-__global__ void __launch_bounds__(384, 1) tc8_l768_tn(const __grid_constant__ Tc8BidirParams p) { tc8_l768_tn_impl(p); }
+__global__ void __launch_bounds__(512, 1) tc8_l768_tn(const __grid_constant__ Tc8BidirParams p) { tc8_l768_tn_impl(p); }
 
 }  // extern "C"
