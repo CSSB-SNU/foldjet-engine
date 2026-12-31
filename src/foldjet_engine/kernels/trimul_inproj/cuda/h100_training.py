@@ -8,10 +8,19 @@ saved tensors; there is no global activation or weight cache.
 
 import torch
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
+from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_bidir import LT_BIDIR
 from torch.autograd.function import once_differentiable
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 from foldjet_engine.kernels.trimul_inproj.cuda import h100_wide_training as WIDE
+
+_BIDIR_FP8_CACHE: dict = {}
+
+
+def _cache_bidir_fp8(ab: torch.Tensor, entry) -> None:
+    if len(_BIDIR_FP8_CACHE) >= 32:
+        _BIDIR_FP8_CACHE.pop(next(iter(_BIDIR_FP8_CACHE)))
+    _BIDIR_FP8_CACHE[(ab.data_ptr(), tuple(ab.shape))] = entry
 
 
 def _backward_transposes(leaves):
@@ -65,39 +74,105 @@ def _fold(t, n):
     return t.view(-1, n, n)
 
 
-def _contract(ab, n, direction=0):
+def _contract(ab, n, direction=0, site_ptr: int = 0):
     """Planes [512, B n, n] -> tri [256, B n, n]: outgoing (left right^T) on the first 128 channels, incoming (left^T right) on the
     rest, every sample in the same two cuBLAS calls. direction 1 / 2 (a single-direction module with hidden 256 = 2 D: per token
     the bidirectional shapes, see ``bidirectional_trimul``): planes [left | right] (256 each), all 256 channels outgoing / incoming
     in one call."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
     tri = ab.new_empty((256, ab.shape[1], n))
     f = lambda t: _fold(t, n)
+    if _S.TRIMUL_FP8 and n >= 1280 and n % 64 == 0:
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+        site = (site_ptr, direction, n, ab.shape[1])
+        if direction in (1, 2):
+            l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(f(ab[:256]), (*site, "l"))
+            r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(f(ab[256:]), (*site, "r"))
+            _cache_bidir_fp8(ab, (site, (l8, l8t, sl, r8, r8t, sr)))
+            if direction == 1:
+                _FP8.contract_e4m3_scaled(l8, r8, f(tri), sl, sr)
+            else:
+                _FP8.contract_e4m3_scaled(l8t, r8t, f(tri), sl, sr)
+        else:
+            lo8, lo8t, slo = _FP8.quant_dual_e4m3_delayed(f(ab[:128]), (*site, "lo"))
+            ro8, ro8t, sro = _FP8.quant_dual_e4m3_delayed(f(ab[256:384]), (*site, "ro"))
+            li8, li8t, sli = _FP8.quant_dual_e4m3_delayed(f(ab[128:256]), (*site, "li"))
+            ri8, ri8t, sri = _FP8.quant_dual_e4m3_delayed(f(ab[384:]), (*site, "ri"))
+            _cache_bidir_fp8(ab, (site, (lo8, lo8t, slo, ro8, ro8t, sro, li8, li8t, sli, ri8, ri8t, sri)))
+            _FP8.contract_e4m3_scaled(lo8, ro8, f(tri[:128]), slo, sro)
+            _FP8.contract_e4m3_scaled(li8t, ri8t, f(tri[128:]), sli, sri)
+        return tri
     if direction == 1:
-        _H100_BMM.bmm(f(ab[:256]), f(ab[256:]).transpose(-1, -2), out=f(tri))
+        _H100_BMM.contract(f(ab[:256]), f(ab[256:]).transpose(-1, -2), f(tri), table=LT_BIDIR)
     elif direction == 2:
-        _H100_BMM.bmm(f(ab[:256]).transpose(-1, -2), f(ab[256:]), out=f(tri))
+        _H100_BMM.contract(f(ab[:256]).transpose(-1, -2), f(ab[256:]), f(tri), table=LT_BIDIR)
     else:
-        _H100_BMM.bmm(f(ab[:128]), f(ab[256:384]).transpose(-1, -2), out=f(tri[:128]))
-        _H100_BMM.bmm(f(ab[128:256]).transpose(-1, -2), f(ab[384:]), out=f(tri[128:]))
+        _H100_BMM.contract(f(ab[:128]), f(ab[256:384]).transpose(-1, -2), f(tri[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[128:256]).transpose(-1, -2), f(ab[384:]), f(tri[128:]), table=LT_BIDIR)
     return tri
 
 
-def _contract_grads(ab, dt, n, direction=0):
+def _contract_grads(ab, dt, n, direction=0, site_ptr: int = 0):
     """dl / dr (the gradients of the left / right planes) from dt, pairing the planes as ``_contract``."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
     dl = torch.empty_like(dt)
     dr = torch.empty_like(dt)
     f = lambda t: _fold(t, n)  # batched samples: every sample in the same cuBLAS calls
+    if _S.TRIMUL_FP8 and n >= 1280 and n % 64 == 0:
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+        cached = _BIDIR_FP8_CACHE.get((ab.data_ptr(), tuple(ab.shape)))
+        site = (site_ptr, direction, n, ab.shape[1])
+        if direction in (1, 2):
+            if cached is not None and cached[0] == site:
+                l8, l8t, sl, r8, r8t, sr = cached[1]
+            else:
+                l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(f(ab[:256]), (*site, "l"))
+                r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(f(ab[256:]), (*site, "r"))
+            dt8, dt8t, sdt = _FP8.quant_dual_e4m3_delayed(f(dt), (*site, "dt"))
+            if direction == 1:
+                _FP8.contract_e4m3_scaled(dt8, r8t, f(dl), sdt, sr)
+                _FP8.contract_e4m3_scaled(dt8t, l8t, f(dr), sdt, sl)
+            else:
+                _FP8.contract_e4m3_scaled(r8, dt8, f(dl), sr, sdt)
+                _FP8.contract_e4m3_scaled(l8, dt8t, f(dr), sl, sdt)
+            for tag in ("l", "r", "dt"):
+                st = _FP8.get_delayed_scale_state((*site, tag))
+                if st is not None:
+                    _FP8.update_delayed_scale(st)
+        else:
+            if cached is not None and cached[0] == site:
+                lo8, lo8t, slo, ro8, ro8t, sro, li8, li8t, sli, ri8, ri8t, sri = cached[1]
+            else:
+                lo8, lo8t, slo = _FP8.quant_dual_e4m3_delayed(f(ab[:128]), (*site, "lo"))
+                ro8, ro8t, sro = _FP8.quant_dual_e4m3_delayed(f(ab[256:384]), (*site, "ro"))
+                li8, li8t, sli = _FP8.quant_dual_e4m3_delayed(f(ab[128:256]), (*site, "li"))
+                ri8, ri8t, sri = _FP8.quant_dual_e4m3_delayed(f(ab[384:]), (*site, "ri"))
+            dto8, dto8t, sdto = _FP8.quant_dual_e4m3_delayed(f(dt[:128]), (*site, "dto"))
+            dti8, dti8t, sdti = _FP8.quant_dual_e4m3_delayed(f(dt[128:]), (*site, "dti"))
+            _FP8.contract_e4m3_scaled(dto8, ro8t, f(dl[:128]), sdto, sro)
+            _FP8.contract_e4m3_scaled(dto8t, lo8t, f(dr[:128]), sdto, slo)
+            _FP8.contract_e4m3_scaled(ri8, dti8, f(dl[128:]), sri, sdti)
+            _FP8.contract_e4m3_scaled(li8, dti8t, f(dr[128:]), sli, sdti)
+            for tag in ("lo", "ro", "li", "ri", "dto", "dti"):
+                st = _FP8.get_delayed_scale_state((*site, tag))
+                if st is not None:
+                    _FP8.update_delayed_scale(st)
+        return dl, dr
     if direction == 1:
-        _H100_BMM.bmm(f(dt), f(ab[256:]), out=f(dl))
-        _H100_BMM.bmm(f(dt).transpose(-1, -2), f(ab[:256]), out=f(dr))
+        _H100_BMM.contract(f(dt), f(ab[256:]), f(dl), table=LT_BIDIR)
+        _H100_BMM.contract(f(dt).transpose(-1, -2), f(ab[:256]), f(dr), table=LT_BIDIR)
     elif direction == 2:
-        _H100_BMM.bmm(f(ab[256:]), f(dt).transpose(-1, -2), out=f(dl))
-        _H100_BMM.bmm(f(ab[:256]), f(dt), out=f(dr))
+        _H100_BMM.contract(f(ab[256:]), f(dt).transpose(-1, -2), f(dl), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[:256]), f(dt), f(dr), table=LT_BIDIR)
     else:
-        _H100_BMM.bmm(f(dt[:128]), f(ab[256:384]), out=f(dl[:128]))
-        _H100_BMM.bmm(f(dt[:128]).transpose(-1, -2), f(ab[:128]), out=f(dr[:128]))
-        _H100_BMM.bmm(f(ab[384:]), f(dt[128:]).transpose(-1, -2), out=f(dl[128:]))
-        _H100_BMM.bmm(f(ab[128:256]), f(dt[128:]), out=f(dr[128:]))
+        _H100_BMM.contract(f(dt[:128]), f(ab[256:384]), f(dl[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(dt[:128]).transpose(-1, -2), f(ab[:128]), f(dr[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[384:]), f(dt[128:]).transpose(-1, -2), f(dl[128:]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[128:256]), f(dt[128:]), f(dr[128:]), table=LT_BIDIR)
     return dl, dr
 
 
@@ -180,7 +255,7 @@ def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, di
         d = _data(leaves, mask, ds)
         # Same K1 body/schedule as the selected training reference.
         ab = _front(d)
-        tri = _contract(ab, n, direction)
+        tri = _contract(ab, n, direction, site_ptr=d["wp"].data_ptr())
         y, s = O.output(d, tri, ln=3, stats=2, method=-1)
         return [y, ab, tri, s["xn"].reshape_as(x), s["ro"], d["w1"], x.new_empty((0,), dtype=torch.float32)]
 
@@ -202,7 +277,7 @@ def forward_nograd(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Ten
 
         d = _data(leaves, mask, ds)
         ab = _front(d)
-        tri = _contract(ab, n, direction)
+        tri = _contract(ab, n, direction, site_ptr=d["wp"].data_ptr())
         return O.output(d, tri, ln=0, stats=0, method=-1)[0]
 
 
@@ -252,7 +327,7 @@ def backward(
         cfg["defines"] = dict(cfg.get("defines") or {}, MASTER_FP32=int(fp32_dw))
         b1 = B1.Plan(dict(d, x=xn), dy, tri, stats, **cfg)
         dg, dwg, dt, dgo, dbo, dwp = b1()
-        dl, dr = _contract_grads(ab, dt, n, direction)
+        dl, dr = _contract_grads(ab, dt, n, direction, site_ptr=d["wp"].data_ptr())
         b7 = B7.Plan(d, dy, dl, dr, dg, xn=xn)
         dx, dwl, dwlg, dwr, dwrg, dgi, dbi = b7()
         from ._h100_pack import dense_native

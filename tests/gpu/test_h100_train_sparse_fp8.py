@@ -179,3 +179,59 @@ def test_pairformer_boundary_c_train_fusion_bit_exact():
         pb.TRAIN_FUSE = old_tf
         hs.SPARSE_TOPK = old_sp
         tm_s.TRIMUL_FP8 = old_fp8
+
+
+def test_miniworld_bidir_trimul_lt_and_fp8_training():
+    from foldjet_engine.modules.triangle import BidirectionalTriangleMultiplication
+
+    torch.manual_seed(23)
+    L = 512
+    cfg = PairformerConfig(d_pair=128, p_drop=0.0, bidirectional_trimul=True, use_triangle_attention=False)
+    blk = PairformerBlock(cfg, backend="cuda").to("cuda", torch.bfloat16)
+    z0 = torch.randn(1, L, L, 128, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones(1, L, device="cuda", dtype=torch.bool)
+    dz = torch.randn_like(z0)
+
+    old_fp8 = tm_s.TRIMUL_FP8
+    try:
+        tm_s.TRIMUL_FP8 = False
+        z = z0.clone().requires_grad_(True)
+        blk.zero_grad()
+        out = blk(z, mask)
+        out.backward(dz)
+        assert out.isfinite().all() and z.grad.isfinite().all()
+        for p in blk.parameters():
+            if p.requires_grad:
+                assert p.grad is not None and p.grad.isfinite().all()
+
+        # Verify bidir FP8 path directly at L=1280 (above gate)
+        L_fp8 = 1280
+        mod = BidirectionalTriangleMultiplication(d_pair=128, d_hidden=128, p_drop=0.0, backend="cuda").to(
+            "cuda", torch.bfloat16
+        )
+        with torch.no_grad():
+            for p in mod.parameters():
+                if p.ndim >= 2:
+                    p.normal_(0.0, 0.05)
+        z_big = torch.randn(1, L_fp8, L_fp8, 128, device="cuda", dtype=torch.bfloat16)
+        m_big = torch.ones(1, L_fp8, device="cuda", dtype=torch.bool)
+        dz_big = torch.randn_like(z_big)
+
+        tm_s.TRIMUL_FP8 = False
+        zr = z_big.clone().requires_grad_(True)
+        mod.zero_grad()
+        or_ = mod(zr, m_big)
+        or_.backward(dz_big)
+        dzr = zr.grad.clone()
+
+        tm_s.TRIMUL_FP8 = True
+        for _ in range(2):
+            zf = z_big.clone().requires_grad_(True)
+            mod.zero_grad()
+            of = mod(zf, m_big)
+            of.backward(dz_big)
+        assert of.isfinite().all() and zf.grad.isfinite().all()
+        assert _rel_err(of, or_) < 4e-2
+        assert _rel_err(zf.grad, dzr) < 4e-2
+    finally:
+        tm_s.TRIMUL_FP8 = old_fp8
