@@ -38,7 +38,15 @@ def _persistent_counts(device) -> torch.Tensor:
 
 
 @T.device_cache
-def build(count=132, length=384, batched=False, master=False, dtri_store_c=64, defines=()):
+def build(
+    count=132,
+    length=384,
+    batched=False,
+    master=False,
+    dtri_store_c=64,
+    emit_dxngate=False,
+    defines=(),
+):
     inc = T._upstream() / "csrc"
     src = _DIR / "transition_ln_b1_bwd_sm90.cu"
     defs = dict(
@@ -49,6 +57,7 @@ def build(count=132, length=384, batched=False, master=False, dtri_store_c=64, d
         B1B_DTRI_STORE_C=int(dtri_store_c),
         B1B_AFFINE_UNROLL=4 if int(length) <= 384 else 8,
         B1B_GATE_DEMOTE_X=1,
+        B1B_EMIT_DXNGATE=int(emit_dxngate),
     )
     defs.update(dict(defines))
     flags = [
@@ -79,7 +88,8 @@ class Plan(T.CooperativePlan):
     """Fused Transition LN_bwd + TriMul B1 backward plan.
 
     Outputs tuple (9 tensors):
-        (dy_tm, dgamma_tr, dbeta_tr, dg, dwg, dt, dgo, dbo, dwp)
+        emit_dxngate=False: (dy_tm, dgamma_tr, dbeta_tr, dg, dwg, dt, dgo, dbo, dwp)
+        emit_dxngate=True:  (dy_tm, dgamma_tr, dbeta_tr, dxn_buf_b7, dwg, dt, dgo, dbo, dwp)
     """
 
     def __init__(
@@ -96,6 +106,8 @@ class Plan(T.CooperativePlan):
         count=132,
         part=2,
         defines=None,
+        emit_dxngate=False,
+        dxn_buf_b7=None,
     ):
         if (
             d["n"] % 64
@@ -109,6 +121,7 @@ class Plan(T.CooperativePlan):
         defs = dict(defines or {})
         master = bool(defs.pop("MASTER_FP32", d.get("master_weights", False)))
         dtri_store_c = int(defs.pop("B1B_DTRI_STORE_C", 128))
+        emit_dxngate = bool(defs.pop("B1B_EMIT_DXNGATE", emit_dxngate))
         if dtri_store_c not in (16, 32, 64, 128, 256):
             raise ValueError("invalid B1B_DTRI_STORE_C")
         allowed_defs = {k: v for k, v in defs.items() if k.startswith(("B1B_", "TRB1_"))}
@@ -117,6 +130,7 @@ class Plan(T.CooperativePlan):
         self.d = d
         self.threads = 256
         self.dtri_store_c = dtri_store_c
+        self.emit_dxngate = emit_dxngate
         batched = d["x"].numel() > d["n"] ** 2 * 128
         self.k, self.reduce, self.smem, self.cubin_path = build(
             count=count,
@@ -124,17 +138,24 @@ class Plan(T.CooperativePlan):
             batched=batched,
             master=master,
             dtri_store_c=dtri_store_c,
+            emit_dxngate=emit_dxngate,
             defines=tuple(sorted(allowed_defs.items())),
         )
         x = d["x"]
         m = x.numel() // 128
         bf = lambda shape: torch.empty(shape, device=x.device, dtype=x.dtype)
         dw_dtype = torch.float32 if master else x.dtype
+        if emit_dxngate:
+            self.dg_scratch = bf((m, 128))
+            slot3 = dxn_buf_b7 if dxn_buf_b7 is not None else bf((m, 128))
+        else:
+            self.dg_scratch = None
+            slot3 = bf((m, 128))
         self.outputs = (
             bf((m, 128)),                                                 # dy_tm
             torch.empty(128, device=x.device, dtype=torch.float32),       # dgamma_tr
             torch.empty(128, device=x.device, dtype=torch.float32),       # dbeta_tr
-            bf((m, 128)),                                                 # dg
+            slot3,                                                        # dg or dxn_buf_b7
             torch.empty((128, 128), device=x.device, dtype=dw_dtype),     # dwg
             bf((256, m // d["n"], d["n"])),                               # dt
             torch.empty(256, device=x.device, dtype=torch.float32),       # dgo
@@ -159,7 +180,8 @@ class Plan(T.CooperativePlan):
             t, box, dims=dims, strides_bytes=strides, swizzle="128B", l2="128B"
         )
         row = lambda t: tm(t, [64, 64], [128, m], [256])
-        dy_tm, dgamma_tr, dbeta_tr, dg, dwg, dt, dgo, dbo, dwp = self.outputs
+        dy_tm, dgamma_tr, dbeta_tr, slot3, dwg, dt, dgo, dbo, dwp = self.outputs
+        dg_tensor = self.dg_scratch if self.emit_dxngate else slot3
         maps = [
             row(d["x"]),
             tm(xhat, [64, 256], [m, 256], [m * 2]),
@@ -167,11 +189,14 @@ class Plan(T.CooperativePlan):
             tm(self.wpt, [64, 64], [128, 256], [256]),
             tm(self.wgt, [64, 64], [128, 128], [256]),
             tm(dt, [64, self.dtri_store_c], [m, 256], [m * 2]),
-            row(dg),
+            row(dg_tensor),
             row(dy_tm),
         ]
+        if self.emit_dxngate:
+            maps.append(row(slot3))
+        struct_key = "transition_ln_b1_bwd_sm90_dxng:1" if self.emit_dxngate else "transition_ln_b1_bwd_sm90:4"
         self.p = L.Struct.fixed(
-            "transition_ln_b1_bwd_sm90:4",
+            struct_key,
             [
                 *maps,
                 d["ds"],
@@ -201,9 +226,37 @@ class Plan(T.CooperativePlan):
         self.inputs = (dxn_buf, y, dy_in, rstd_tr, c1_tr, gamma_tr, self.wpt, self.wgt, xhat, rstd)
 
 
-def run(d, dxn_buf, y, dy_in, rstd_tr, c1_tr, gamma_tr, xhat, rstd, count=132, part=2, defines=None):
+def run(
+    d,
+    dxn_buf,
+    y,
+    dy_in,
+    rstd_tr,
+    c1_tr,
+    gamma_tr,
+    xhat,
+    rstd,
+    count=132,
+    part=2,
+    defines=None,
+    emit_dxngate=False,
+    dxn_buf_b7=None,
+):
     return Plan(
-        d, dxn_buf, y, dy_in, rstd_tr, c1_tr, gamma_tr, xhat, rstd, count=count, part=part, defines=defines
+        d,
+        dxn_buf,
+        y,
+        dy_in,
+        rstd_tr,
+        c1_tr,
+        gamma_tr,
+        xhat,
+        rstd,
+        count=count,
+        part=part,
+        defines=defines,
+        emit_dxngate=emit_dxngate,
+        dxn_buf_b7=dxn_buf_b7,
     )()
 
 

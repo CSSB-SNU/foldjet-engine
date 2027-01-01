@@ -37,6 +37,9 @@ using bf = __nv_bfloat16;
 #ifndef TRB1_PREFETCH_L2
 #define TRB1_PREFETCH_L2 1
 #endif
+#ifndef B1B_EMIT_DXNGATE
+#define B1B_EMIT_DXNGATE 0
+#endif
 
 #if MASTER_FP32
 using MasterDW = float;
@@ -74,6 +77,9 @@ constexpr int PART_ALL = PART_W + PART_LN; // 49920
 
 struct Params {
     CUtensorMap x, tri, statsmap, wp, wg, dt8, dgmap, dytm_map;
+#if B1B_EMIT_DXNGATE
+    CUtensorMap dxngmap;
+#endif
     const bf* ds;
     const float *go, *bo, *rstd;
     // Transition LN backward inputs
@@ -144,6 +150,12 @@ TMN_DEVI void tma_load_2d_h(void* dst, const CUtensorMap* map, uint64_t* bar, in
 TMN_DEVI void stmap_2d(const CUtensorMap* map, const void* src, int c, int r) {
     asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0,{%2,%3}],[%1];"
                  :: "l"(map), "r"(smem_u32(src)), "r"(c), "r"(r) : "memory");
+}
+
+TMN_DEVI void stmap_2d_el(const CUtensorMap* map, const void* src, int c, int r) {
+    constexpr uint64_t policy = 0x14F0000000000000ull; // evict_last: keep dg hot in L2 for Phase B LIFO
+    asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group.L2::cache_hint [%0,{%2,%3}],[%1],%4;"
+                 :: "l"(map), "r"(smem_u32(src)), "r"(c), "r"(r), "l"(policy) : "memory");
 }
 
 TMN_DEVI void stmap_2d_evict(const CUtensorMap* map, const void* src, int c, int r) {
@@ -426,7 +438,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void transition_ln_b1_fp8_bwd_sm
     uint64_t* const bar = reinterpret_cast<uint64_t*>(sm + S_BAR);
 
     if (threadIdx.x == 0) {
+#if B1B_EMIT_DXNGATE
+        pfTmaps(&p.x, &p.tri, &p.statsmap, &p.wp, &p.wg, &p.dt8, &p.dgmap, &p.dytm_map, &p.dxngmap);
+#else
         pfTmaps(&p.x, &p.tri, &p.statsmap, &p.wp, &p.wg, &p.dt8, &p.dgmap, &p.dytm_map);
+#endif
         mbar_init(bar + BRAW + 0, 1);
         mbar_init(bar + BRAW + 1, 1);
         mbar_init(bar + BW, 1);
@@ -617,18 +633,39 @@ extern "C" __global__ __launch_bounds__(256, 1) void transition_ln_b1_fp8_bwd_sm
         pair_sync();
 
         if (threadIdx.x == 0) {
+#if B1B_EMIT_DXNGATE
+            stmap_2d_el(&p.dgmap, raw,        0,  row);
+            stmap_2d_el(&p.dgmap, raw + 8192, 64, row);
+#else
             stmap_2d(&p.dgmap, raw,        0,  row);
             stmap_2d(&p.dgmap, raw + 8192, 64, row);
+#endif
             tma_store_commit();
         }
 
-        // 5. Paired dwp0 + dwp1 WGMMA
+        // 5. Paired dwp0 + dwp1 WGMMA (and pipelined dxn_gate = dg @ W_g when B1B_EMIT_DXNGATE=1)
         {
             const uint32_t dp_u   = smem_u32(opp + 32768);
             const uint32_t norm_u = smem_u32(opp + wi * 16384);
+#if B1B_EMIT_DXNGATE
+            const uint32_t dg_u   = smem_u32(raw);
+            const uint32_t wg_u   = smem_u32(sm + S_WG + wi * 16384);
+            float dxng[32];
+            fence_regs(dxng);
+#endif
             fence_regs(dwp0);
             fence_regs(dwp1);
             wgmma_fence();
+#if B1B_EMIT_DXNGATE
+            static_for<8>([&](auto ki) {
+                constexpr int k = decltype(ki)::value;
+                mma_dgrad(dxng,
+                          smem_desc(dg_u + (k / 4) * 8192 + (k % 4) * 32, 16, 1024, 1),
+                          smem_desc(wg_u + (k / 4) * 8192 + (k % 4) * 32, 16, 1024, 1),
+                          k > 0);
+            });
+            wgmma_commit();
+#endif
             static_for<4>([&](auto ki) {
                 constexpr int k = decltype(ki)::value;
                 const uint64_t bd = smem_desc(norm_u + k * 2048, 8192, 1024, 1);
@@ -636,6 +673,22 @@ extern "C" __global__ __launch_bounds__(256, 1) void transition_ln_b1_fp8_bwd_sm
                 mma_ss128(dwp1, smem_desc(dp_u + 8192 + k * 2048, 16, 1024, 1), bd, it > 0 || k > 0);
             });
             wgmma_commit();
+#if B1B_EMIT_DXNGATE
+            // Wait ONLY for group 0 (dxn_gate) while dwp0/dwp1 runs on Tensor Cores!
+            wgmma_wait<1>();
+            fence_regs(dxng);
+            // Wait for dy_tm TMA store (older of 2 pending groups) to finish reading S_DY!
+            if (threadIdx.x == 0) tma_store_wait_read<1>();
+            pair_sync();
+            store_recomputed<false>(dxng, sm + S_DY + wi * 8192);
+            fence_proxy_async();
+            pair_sync();
+            if (threadIdx.x == 0) {
+                stmap_2d_evict(&p.dxngmap, sm + S_DY,        0,  row);
+                stmap_2d_evict(&p.dxngmap, sm + S_DY + 8192, 64, row);
+                tma_store_commit();
+            }
+#endif
             wgmma_wait<0>();
             fence_regs(dwp0);
             fence_regs(dwp1);

@@ -676,13 +676,18 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
             with T.native_context(x.device), T.preserved_d128_context(tm_native):
                 d = HT._data(tm_leaves_bf16, pair_mask, unit_scale, packed=w1, for_backward=True)
                 d["master_weights"] = tm_master
+                use_b7_v4 = bool(
+                    HT.BIDIR_B1B7_V4
+                    and x.shape[0] == 1
+                    and all(w.shape == (256, 128) and w.dtype == torch.bfloat16 and w.is_contiguous() for w in tm_w_bf16[:4])
+                )
                 if fp8_key is not None:
                     from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_fp8_bwd as TRB1F8
                     from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
                     from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
 
                     st = _get_zt_fp8_state(fp8_key, x.device)
-                    dy_tm, dgam, dbeta, dg, dwg, dt8, dgo, dbo, dwp = TRB1F8.Plan(
+                    dy_tm, dgam, dbeta, dg_or_dxn, dwg, dt8, dgo, dbo, dwp = TRB1F8.Plan(
                         dict(d, x=xn_tm),
                         dxn_buf,
                         y,
@@ -694,6 +699,7 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
                         ro_tm,
                         st.inv_scale[4:6],
                         st.amax[4:6],
+                        emit_dxngate=use_b7_v4,
                         defines={"MASTER_FP32": int(tm_master)},
                     )()
                     dxn_buf.zero_()
@@ -706,13 +712,18 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
                     TC8.contract_tc8_bidir(ab[128:256], dt8[128:], dr[128:], s_li, s_dti, "nn", fast_accum=fa)
                     TC8.contract_tc8_bidir(dt8[:128], ab[256:384], dl[:128], s_dto, s_ro, "nn", fast_accum=fa)
                     TC8.contract_tc8_bidir(dt8[:128], ab[:128], dr[:128], s_dto, s_lo, "tn", fast_accum=fa)
-                    b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
+                    if use_b7_v4:
+                        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b1_b7_v4 as V4
+
+                        b7 = V4.B7V4Plan(d, dy_tm.reshape_as(x), dl, dr, dg_or_dxn, xn=xn_tm)
+                    else:
+                        b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg_or_dxn, xn=xn_tm)
                     dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
                     F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, st.sat, headroom=st.headroom, length=n)
                 else:
                     from foldjet_engine.kernels.pair_block.cuda import transition_ln_b1_bwd as TRB1
 
-                    dy_tm, dgam, dbeta, dg, dwg, dt, dgo, dbo, dwp = TRB1.Plan(
+                    dy_tm, dgam, dbeta, dg_or_dxn, dwg, dt, dgo, dbo, dwp = TRB1.Plan(
                         dict(d, x=xn_tm),
                         dxn_buf,
                         y,
@@ -722,11 +733,17 @@ class _TriMulTransitionTrainFn(torch.autograd.Function):
                         tgw_f,
                         tri,
                         ro_tm,
+                        emit_dxngate=use_b7_v4,
                         defines={"MASTER_FP32": int(tm_master)},
                     )()
                     dxn_buf.zero_()
                     dl, dr = HT._contract_grads(ab, dt, n, 0, site_ptr=d["wp"].data_ptr())
-                    b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg, xn=xn_tm)
+                    if use_b7_v4:
+                        from foldjet_engine.kernels.trimul_inproj.cuda import h100_b1_b7_v4 as V4
+
+                        b7 = V4.B7V4Plan(d, dy_tm.reshape_as(x), dl, dr, dg_or_dxn, xn=xn_tm)
+                    else:
+                        b7 = B7V2.Plan(d, dy_tm.reshape_as(x), dl, dr, dg_or_dxn, xn=xn_tm)
                     dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
                 grads = [
                     dx.reshape_as(x),
@@ -851,45 +868,145 @@ def infer_trimul_transition_refusal(tri_multi, trans, pair: torch.Tensor, mask: 
     return None
 
 
-def forward_trimul_transition_infer(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """Inference ``trans(tri_multi(pair, mask))`` via ``k1self_bidir`` + ``LT_BIDIR`` + ``trimul_k3_trans_infer``."""
-    from foldjet_engine.kernels.pair_block.cuda import trimul_k3_trans_k1_infer as K3TI
+_INFER_WEIGHT_CACHE: dict[tuple, tuple] = {}
+_INFER_WEIGHT_CACHE_MAX = 64
+_INFER_ZT_FP8_STATES: dict[tuple, list] = {}
+_INFER_ZT_FP8_STATES_MAX = 64
+
+
+def _infer_trimul_trans_weights(tri_multi, trans):
+    """Cache prepared BF16/FP32 inference weights keyed by (id, _version, data_ptr) with bounded LRU."""
+    tm_raw = (
+        tri_multi.to_left.weight,
+        tri_multi.to_left_gate.weight,
+        tri_multi.to_right.weight,
+        tri_multi.to_right_gate.weight,
+        tri_multi.to_gate.weight,
+        tri_multi.to_out.weight,
+        tri_multi.ln_pair.weight,
+        tri_multi.ln_pair.bias,
+        tri_multi.ln_out.weight,
+        tri_multi.ln_out.bias,
+    )
+    tr_raw = (
+        trans.expand_a.weight,
+        trans.expand_b.weight,
+        trans.squeeze.weight,
+        trans.ln_in.weight,
+        trans.ln_in.bias,
+    )
+    key = tuple((id(p), p._version, p.data_ptr()) for p in (*tm_raw, *tr_raw))
+    cached = _INFER_WEIGHT_CACHE.pop(key, None)
+    if cached is not None:
+        _INFER_WEIGHT_CACHE[key] = cached
+        return cached
+
     from foldjet_engine.kernels.transition.cuda import fused_sm90a
-    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
-    from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_front_v2 as K1V2
-    from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_bidir import LT_BIDIR
+
+    wl, wlg, wr, wrg, wg, wp = (
+        w.to(torch.bfloat16).contiguous() if w.dtype != torch.bfloat16 or not w.is_contiguous() else w
+        for w in tm_raw[:6]
+    )
+    gi = tm_raw[6].float().contiguous()
+    bi = tm_raw[7].float().contiguous()
+    go = tm_raw[8].float().contiguous()
+    bo = tm_raw[9].float().contiguous()
+
+    wa, wb, _ws, wst = fused_sm90a._cuda_prepare(tr_raw[0], tr_raw[1], tr_raw[2])
+    wa = wa.contiguous()
+    wb = wb.contiguous()
+    wst = wst.contiguous()
+    tgw_f = tr_raw[3].float().contiguous()
+    tgb_f = tr_raw[4].float().contiguous()
+
+    entry = ((wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), (wa, wb, wst, tgw_f, tgb_f))
+    if not torch.cuda.is_current_stream_capturing():
+        if len(_INFER_WEIGHT_CACHE) >= _INFER_WEIGHT_CACHE_MAX:
+            _INFER_WEIGHT_CACHE.pop(next(iter(_INFER_WEIGHT_CACHE)))
+        _INFER_WEIGHT_CACHE[key] = entry
+    return entry
+
+
+def _get_infer_zt_fp8_state(key, device):
+    entry = _INFER_ZT_FP8_STATES.pop(key, None)
+    if entry is not None:
+        _INFER_ZT_FP8_STATES[key] = entry
+        return entry
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+
+    if len(_INFER_ZT_FP8_STATES) >= _INFER_ZT_FP8_STATES_MAX:
+        _INFER_ZT_FP8_STATES.pop(next(iter(_INFER_ZT_FP8_STATES)))
+    entry = [F8.BidirFP8State.create(device, headroom=1.25, fast_accum=True), False]
+    _INFER_ZT_FP8_STATES[key] = entry
+    return entry
+
+
+def forward_trimul_transition_infer(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Inference ``trans(tri_multi(pair, mask))`` via BF16 ``k1self_bidir`` + ``LT_BIDIR`` or Zero-Transpose FP8 + ``trimul_k3_trans_infer``."""
+    from foldjet_engine.kernels.pair_block.cuda import trimul_k3_trans_k1_infer as K3TI
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
 
     x = pair.contiguous()
     B, n, _, _C = x.shape
     rows = B * n
     pair_mask = None if mask is None else (mask.reshape(-1).contiguous() if mask.dtype == torch.bool else (mask.reshape(-1) != 0).contiguous())
 
-    wl, wlg, wr, wrg, wg, wp = [
-        w.to(torch.bfloat16).contiguous() if w.dtype != torch.bfloat16 or not w.is_contiguous() else w
-        for w in (
-            tri_multi.to_left.weight,
-            tri_multi.to_left_gate.weight,
-            tri_multi.to_right.weight,
-            tri_multi.to_right_gate.weight,
-            tri_multi.to_gate.weight,
-            tri_multi.to_out.weight,
+    (wl, wlg, wr, wrg, wg, wp, gi, bi, go, bo), (wa, wb, wst, tgw_f, tgb_f) = _infer_trimul_trans_weights(tri_multi, trans)
+
+    if _S.TRIMUL_FP8 and B == 1 and n in (384, 768):
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+        fp8_key = (id(tri_multi.to_out.weight), tri_multi.to_out.weight.data_ptr(), n, x.device.index)
+        st_entry = _get_infer_zt_fp8_state(fp8_key, x.device)
+        st, calibrated = st_entry
+        ab = None
+        if not calibrated:
+            ab = F8.front_bidir_fp8(
+                x,
+                pair_mask,
+                gi,
+                bi,
+                wq=(wl, wlg, wr, wrg),
+                inv_scale=st.inv_scale[:4],
+                amax=st.amax[:4],
+                save_xn=False,
+                eps=tri_multi.ln_pair.eps,
+            )
+            F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, None, headroom=st.headroom, length=n)
+            if not torch.cuda.is_current_stream_capturing():
+                st_entry[1] = True
+        ab = F8.front_bidir_fp8(
+            x,
+            pair_mask,
+            gi,
+            bi,
+            wq=(wl, wlg, wr, wrg),
+            inv_scale=st.inv_scale[:4],
+            amax=st.amax[:4],
+            ab8=ab,
+            save_xn=False,
+            eps=tri_multi.ln_pair.eps,
         )
-    ]
-    gi = tri_multi.ln_pair.weight.float().contiguous()
-    bi = tri_multi.ln_pair.bias.float().contiguous()
-    go = tri_multi.ln_out.weight.float().contiguous()
-    bo = tri_multi.ln_out.bias.float().contiguous()
+        tri = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+        s_lo, s_li, s_ro, s_ri = st.scale[0, 0:1], st.scale[1, 0:1], st.scale[2, 0:1], st.scale[3, 0:1]
+        TC8.contract_tc8_bidir(ab[:128], ab[256:384], tri[:128], s_lo, s_ro, "nt", fast_accum=st.fast_accum)
+        TC8.contract_tc8_bidir(ab[128:256], ab[384:], tri[128:], s_li, s_ri, "tn", fast_accum=st.fast_accum)
+        out = K3TI.trimul_k3_trans_infer(
+            x, tri, wg, wp, gi, bi, go, bo, wa, wb, wst, tgw_f, tgb_f, tri_multi.ln_pair.eps, trans.ln_in.eps
+        )
+        F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, st.sat, headroom=st.headroom, length=n)
+        return out
+
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_front_v2 as K1V2
+    from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_bidir import LT_BIDIR
 
     ab = K1V2.front_bidir(x, pair_mask, gi, bi, wq=(wl, wlg, wr, wrg), save_xn=False)
     tri = ab.new_empty((256, rows, n))
     _H100_BMM.contract(ab[:128].view(-1, n, n), ab[256:384].view(-1, n, n).transpose(-1, -2), tri[:128].view(-1, n, n), table=LT_BIDIR)
     _H100_BMM.contract(ab[128:256].view(-1, n, n).transpose(-1, -2), ab[384:].view(-1, n, n), tri[128:].view(-1, n, n), table=LT_BIDIR)
 
-    wa, wb, _ws, wst = fused_sm90a._cuda_prepare(trans.expand_a.weight, trans.expand_b.weight, trans.squeeze.weight)
-    tgw_f = trans.ln_in.weight.float().contiguous()
-    tgb_f = trans.ln_in.bias.float().contiguous()
     return K3TI.trimul_k3_trans_infer(
-        x, tri, wg, wp, gi, bi, go, bo,
-        wa.contiguous(), wb.contiguous(), wst.contiguous(),
-        tgw_f, tgb_f, tri_multi.ln_pair.eps, trans.ln_in.eps,
+        x, tri, wg, wp, gi, bi, go, bo, wa, wb, wst, tgw_f, tgb_f, tri_multi.ln_pair.eps, trans.ln_in.eps
     )

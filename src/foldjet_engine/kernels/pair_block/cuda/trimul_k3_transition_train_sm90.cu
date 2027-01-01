@@ -106,28 +106,28 @@ __device__ __forceinline__ void stg_cs(float* p, float v) {
   asm volatile("st.global.cs.f32 [%0], %1;\n" :: "l"(p), "f"(v) : "memory");
 }
 
-__device__ __forceinline__ float4 ln_frag_256(uint32_t (&af)[16][4], const float* __restrict__ gm_p,
-                                              const float* __restrict__ bt_p, int t4, float eps) {
+__device__ __forceinline__ float4 ln_frag_256_fast(uint32_t (&af)[16][4], const float* __restrict__ gm_p,
+                                                   const float* __restrict__ bt_p, int t4, float eps) {
   constexpr float invC = 1.f / 256.f;
-  float s0 = 0.f, s1 = 0.f;
+  float s0a = 0.f, s0b = 0.f, s1a = 0.f, s1b = 0.f;
+  float v0a = 0.f, v0b = 0.f, v1a = 0.f, v1b = 0.f;
 #pragma unroll
   for (int kb = 0; kb < 16; ++kb) {
-    s0 += (bflo(af[kb][0]) + bfhi(af[kb][0])) + (bflo(af[kb][2]) + bfhi(af[kb][2]));
-    s1 += (bflo(af[kb][1]) + bfhi(af[kb][1])) + (bflo(af[kb][3]) + bfhi(af[kb][3]));
+    const float a0 = bflo(af[kb][0]), a1 = bfhi(af[kb][0]);
+    const float a2 = bflo(af[kb][2]), a3 = bfhi(af[kb][2]);
+    const float b0 = bflo(af[kb][1]), b1 = bfhi(af[kb][1]);
+    const float b2 = bflo(af[kb][3]), b3 = bfhi(af[kb][3]);
+    s0a += a0 + a1; s0b += a2 + a3;
+    s1a += b0 + b1; s1b += b2 + b3;
+    v0a = fmaf(a0, a0, v0a); v0b = fmaf(a1, a1, v0b);
+    v0a = fmaf(a2, a2, v0a); v0b = fmaf(a3, a3, v0b);
+    v1a = fmaf(b0, b0, v1a); v1b = fmaf(b1, b1, v1b);
+    v1a = fmaf(b2, b2, v1a); v1b = fmaf(b3, b3, v1b);
   }
-  const float mu0 = quad_sum(s0) * invC;
-  const float mu1 = quad_sum(s1) * invC;
-  float v0 = 0.f, v1 = 0.f;
-#pragma unroll
-  for (int kb = 0; kb < 16; ++kb) {
-    float d;
-    d = bflo(af[kb][0]) - mu0; v0 += d * d; d = bfhi(af[kb][0]) - mu0; v0 += d * d;
-    d = bflo(af[kb][2]) - mu0; v0 += d * d; d = bfhi(af[kb][2]) - mu0; v0 += d * d;
-    d = bflo(af[kb][1]) - mu1; v1 += d * d; d = bfhi(af[kb][1]) - mu1; v1 += d * d;
-    d = bflo(af[kb][3]) - mu1; v1 += d * d; d = bfhi(af[kb][3]) - mu1; v1 += d * d;
-  }
-  const float r0 = rsqrtf(quad_sum(v0) * invC + eps);
-  const float r1 = rsqrtf(quad_sum(v1) * invC + eps);
+  const float mu0 = quad_sum(s0a + s0b) * invC;
+  const float mu1 = quad_sum(s1a + s1b) * invC;
+  const float r0 = rsqrtf(fmaxf(fmaf(-mu0, mu0, quad_sum(v0a + v0b) * invC), 0.f) + eps);
+  const float r1 = rsqrtf(fmaxf(fmaf(-mu1, mu1, quad_sum(v1a + v1b) * invC), 0.f) + eps);
   const float c0 = -mu0 * r0, c1 = -mu1 * r1;
 #pragma unroll
   for (int kb = 0; kb < 16; ++kb) {
@@ -144,27 +144,27 @@ __device__ __forceinline__ float4 ln_frag_256(uint32_t (&af)[16][4], const float
   return make_float4(mu0, r0, mu1, r1);
 }
 
-__device__ __forceinline__ float4 ln_frag_128_smem(uint32_t (&af)[8][4], uint32_t sg, uint32_t sb, int t4, float eps) {
+__device__ __forceinline__ float4 ln_frag_128_smem_fast(uint32_t (&af)[8][4], uint32_t sg, uint32_t sb, int t4, float eps) {
   constexpr float invC = 1.f / 128.f;
-  float s0 = 0.f, s1 = 0.f;
+  float s0a = 0.f, s0b = 0.f, s1a = 0.f, s1b = 0.f;
+  float v0a = 0.f, v0b = 0.f, v1a = 0.f, v1b = 0.f;
 #pragma unroll
   for (int kb = 0; kb < 8; ++kb) {
-    s0 += (bflo(af[kb][0]) + bfhi(af[kb][0])) + (bflo(af[kb][2]) + bfhi(af[kb][2]));
-    s1 += (bflo(af[kb][1]) + bfhi(af[kb][1])) + (bflo(af[kb][3]) + bfhi(af[kb][3]));
+    const float a0 = bflo(af[kb][0]), a1 = bfhi(af[kb][0]);
+    const float a2 = bflo(af[kb][2]), a3 = bfhi(af[kb][2]);
+    const float b0 = bflo(af[kb][1]), b1 = bfhi(af[kb][1]);
+    const float b2 = bflo(af[kb][3]), b3 = bfhi(af[kb][3]);
+    s0a += a0 + a1; s0b += a2 + a3;
+    s1a += b0 + b1; s1b += b2 + b3;
+    v0a = fmaf(a0, a0, v0a); v0b = fmaf(a1, a1, v0b);
+    v0a = fmaf(a2, a2, v0a); v0b = fmaf(a3, a3, v0b);
+    v1a = fmaf(b0, b0, v1a); v1b = fmaf(b1, b1, v1b);
+    v1a = fmaf(b2, b2, v1a); v1b = fmaf(b3, b3, v1b);
   }
-  const float mu0 = quad_sum(s0) * invC;
-  const float mu1 = quad_sum(s1) * invC;
-  float v0 = 0.f, v1 = 0.f;
-#pragma unroll
-  for (int kb = 0; kb < 8; ++kb) {
-    float d;
-    d = bflo(af[kb][0]) - mu0; v0 += d * d; d = bfhi(af[kb][0]) - mu0; v0 += d * d;
-    d = bflo(af[kb][2]) - mu0; v0 += d * d; d = bfhi(af[kb][2]) - mu0; v0 += d * d;
-    d = bflo(af[kb][1]) - mu1; v1 += d * d; d = bfhi(af[kb][1]) - mu1; v1 += d * d;
-    d = bflo(af[kb][3]) - mu1; v1 += d * d; d = bfhi(af[kb][3]) - mu1; v1 += d * d;
-  }
-  const float r0 = rsqrtf(quad_sum(v0) * invC + eps);
-  const float r1 = rsqrtf(quad_sum(v1) * invC + eps);
+  const float mu0 = quad_sum(s0a + s0b) * invC;
+  const float mu1 = quad_sum(s1a + s1b) * invC;
+  const float r0 = rsqrtf(fmaxf(fmaf(-mu0, mu0, quad_sum(v0a + v0b) * invC), 0.f) + eps);
+  const float r1 = rsqrtf(fmaxf(fmaf(-mu1, mu1, quad_sum(v1a + v1b) * invC), 0.f) + eps);
   const float c0 = -mu0 * r0, c1 = -mu1 * r1;
 #pragma unroll
   for (int kb = 0; kb < 8; ++kb) {
@@ -364,7 +364,7 @@ __global__ void __launch_bounds__(tmtr_kda::NTHR, 1) trimul_k3_transition_train_
         const uint32_t addr = uTri + (uint32_t)krow * 128u + (((uint32_t)(tokc * 2)) ^ (((uint32_t)krow & 7u) << 4));
         ldsm_x4_t(addr, fx[ks]);
       }
-      const float4 st_out = tmtr_kda::ln_frag_256(fx, go, bo, t4, eps_tm);
+      const float4 st_out = tmtr_kda::ln_frag_256_fast(fx, go, bo, t4, eps_tm);
       if (t4 == 0 && valid) {
         const int rA = t * 64 + 16 * w4 + (lane >> 2);
         const int rB = rA + 8;
@@ -397,7 +397,7 @@ __global__ void __launch_bounds__(tmtr_kda::NTHR, 1) trimul_k3_transition_train_
       wait(su + B_P_FULL + 8 * cw, it_ph);
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) ldsm_x4(at(uX, kb), fz[kb]);
-      (void)tmtr_kda::ln_frag_128_smem(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
+      (void)tmtr_kda::ln_frag_128_smem_fast(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
 
       // Complete Wo0 (fx[0..7] now dead) and immediately issue Wg while Wo1 is STILL running!
       wg_wait<1>();
@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(tmtr_kda::NTHR, 1) trimul_k3_transition_train_
     // STAGE 2: Pair Transition — KDA Async Pipeline (ZERO bar.sync 5/6!)
     // =========================================================================
     {
-      const float4 st_tr = tmtr_kda::ln_frag_128_smem(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
+      const float4 st_tr = tmtr_kda::ln_frag_128_smem_fast(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
       if (t4 == 0 && valid) {
         const int rA = t * 64 + 16 * w4 + (lane >> 2);
         const int rB = rA + 8;
@@ -592,6 +592,7 @@ __global__ void __launch_bounds__(tmtr_kda::NTHR, 1) trimul_k3_transition_train_
       arrive(su + B_P_EMPTY + 8 * cw);
     }
   }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
   if (wtid == 0) bulk_wait<0>();
 }
 
