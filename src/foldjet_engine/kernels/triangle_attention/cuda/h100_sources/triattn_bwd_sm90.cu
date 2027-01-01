@@ -16,7 +16,7 @@ constexpr int D = 32;
 inline bool bwd_pdl_on(long S = 128) {
   const char* v = std::getenv("FJE_TRIATTN_BWD_PDL");
   if (v) return !(v[0] == '0' && v[1] == '\0');
-  return S <= 128;
+  return S <= 768;
 }
 }  // namespace
 
@@ -85,6 +85,14 @@ __device__ __forceinline__ void reduce_add_2d_h(const void* map, uint32_t src, i
 __device__ __forceinline__ void store_2d_h(const void* map, uint32_t src, int c0, int c1, uint64_t pol) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3}], [%1], %4;\n"
                :: "l"(map), "r"(src), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void reduce_add_3d_h(const void* map, uint32_t src, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void store_3d_h(const void* map, uint32_t src, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
 }
 #define LDQ(m, d, bar, c0, c1) do { if (l2h & 1) load_2d_h(m, d, bar, c0, c1, pf_); else load_2d(m, d, bar, c0, c1); } while (0)
 #define RDQ(m, s, c0, c1) do { if (l2h & 2) reduce_add_2d_h(m, s, c0, c1, pl_); else reduce_add_2d(m, s, c0, c1); } while (0)
@@ -1217,14 +1225,14 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_sm90(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// dQ and dbias for S > 512 (L = 768, 1024, ...): fine-grained per-row K/V barriers (8 KiB each instead of 72 KiB coarse stage) and
-// per-row Q/dO refill (released on j == KS - 1), power-of-2 ring (NB = 2, 2x4 KV slots = same 225 KiB SMEM as q8, 0 spills).
+// dQ and dbias for S > 512 (L = 768, 1024, ...): per-WG 4-slot KV ring + double-buffered sDB[2] + early qe release
+// (overlaps next group's Q/dO TMA loads with M(RW-1) and DQ global stores) + L2::evict_last on dbias reduces (0 spills).
 namespace q8r {
-constexpr int BQ = 64, BK = 64, NB = 2, RW = 4, QR = 2 * RW, NS = 2;
+constexpr int BQ = 64, BK = 64, NB = 2, RW = 4, QR = 2 * RW, RN = 4, NDB = 2;
 constexpr int QT = BQ * D * 2, KT = BK * D * 2, BT = BQ * BK * 2, DBT = 64 * 64 * 4;
 constexpr int THREADS = 384, HEAD = 1024;
-constexpr uint32_t OQ = HEAD, OB = OQ + QR * 2 * QT, OKV = OB + NB * BT, ODB = OKV + NS * QR * 2 * KT;
-constexpr int SMEM = 1024 + (int)(ODB + DBT);
+constexpr uint32_t OQ = HEAD, OB = OQ + QR * 2 * QT, OKV = OB + NB * BT, ODB = OKV + 2 * RN * 2 * KT;
+constexpr int SMEM = 1024 + (int)(ODB + NDB * DBT);
 static_assert(SMEM <= 232448, "q8r smem");
 }  // namespace q8r
 
@@ -1243,24 +1251,25 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
   extern __shared__ __align__(1024) unsigned char raw[];
   const uint32_t base = (sa(raw) + 1023u) & ~1023u;
   auto sQ = [&](int w, int r) { return base + OQ + (w * RW + r) * 2 * QT; };
-  auto sK = [&](int st, int w, int r) { return base + OKV + ((st * 2 + w) * RW + r) * 2 * KT; };
-  const uint32_t sDB = base + ODB;
+  auto sK = [&](int w, int ks) { return base + OKV + (w * RN + ks) * 2 * KT; };
+  auto sDB = [&](int sl) { return base + ODB + sl * DBT; };
   auto bar = [&](int k) { return base + 8 * k; };
   const uint32_t qf = bar(0), qe = bar(1);
-  auto kf = [&](int st, int w, int r) { return bar(2 + (st * 2 + w) * RW + r); };
-  auto ke = [&](int st, int w, int r) { return bar(18 + (st * 2 + w) * RW + r); };
-  auto bf = [&](int st) { return bar(34 + st); };
-  auto be = [&](int st) { return bar(36 + st); };
-  const uint32_t dbx = bar(38), dbf = bar(39), dbe = bar(40);
+  auto kf = [&](int w, int ks) { return bar(2 + w * RN + ks); };
+  auto ke = [&](int w, int ks) { return bar(10 + w * RN + ks); };
+  auto bf = [&](int st) { return bar(18 + st); };
+  auto be = [&](int st) { return bar(20 + st); };
+  auto dbx = [&](int sl) { return bar(22 + sl); };
+  auto dbf = [&](int sl) { return bar(24 + sl); };
+  auto dbe = [&](int sl) { return bar(26 + sl); };
   const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     auto init = [&](uint32_t b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(b), "r"(c) : "memory"); };
     init(qf, 1); init(qe, 8);
     for (int w = 0; w < 2; ++w)
-      for (int r = 0; r < RW; ++r)
-        for (int s = 0; s < NS; ++s) { init(kf(s, w, r), 1); init(ke(s, w, r), 4); }
+      for (int s = 0; s < RN; ++s) { init(kf(w, s), 1); init(ke(w, s), 4); }
     for (int s = 0; s < NB; ++s) { init(bf(s), 1); init(be(s), 8); }
-    init(dbx, 4); init(dbf, 4); init(dbe, 1);
+    for (int s = 0; s < NDB; ++s) { init(dbx(s), 4); init(dbf(s), 4); init(dbe(s), 1); }
     bar_init_fence();
   }
   __syncthreads();
@@ -1279,7 +1288,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
     fjepdl::wait();
     if (tid == 0) {
       const uint64_t pf_ = l2_pol_first(); (void)pf_;
-      int lt = 0, st = 0, ph = 0;
+      int lt = 0, bs = 0, bph = 0, ks = 0, kph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
         int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
         for (int g = g0; g < g1; ++g, ++lt) {
@@ -1292,19 +1301,20 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
               LDQ(&dmap, sQ(w, r) + QT, qf, h * D, rw + qt * BQ);
             }
           for (int j = 0; j < KS; ++j) {
-            wait(be(st), ph ^ 1);
-            expect_tx(bf(st), BT);
-            LDQ(&bmap, base + OB + st * BT, bf(st), j * BK, (b * H + h) * S + qt * BQ);
+            wait(be(bs), bph ^ 1);
+            expect_tx(bf(bs), BT);
+            LDQ(&bmap, base + OB + bs * BT, bf(bs), j * BK, (b * H + h) * S + qt * BQ);
+            bs ^= 1; if (bs == 0) bph ^= 1;
             for (int r = 0; r < RW; ++r) {
               for (int w = 0; w < 2; ++w) {
                 const int rw = row0(b, g * QR + RW * w + r);
-                wait(ke(st, w, r), ph ^ 1);
-                expect_tx(kf(st, w, r), 2 * KT);
-                LDQ(&kmap, sK(st, w, r), kf(st, w, r), h * D, rw + j * BK);
-                LDQ(&vmap, sK(st, w, r) + KT, kf(st, w, r), h * D, rw + j * BK);
+                wait(ke(w, ks), kph ^ 1);
+                expect_tx(kf(w, ks), 2 * KT);
+                LDQ(&kmap, sK(w, ks), kf(w, ks), h * D, rw + j * BK);
+                LDQ(&vmap, sK(w, ks) + KT, kf(w, ks), h * D, rw + j * BK);
               }
+              if (++ks == RN) { ks = 0; kph ^= 1; }
             }
-            if (++st == NS) { st = 0; ph ^= 1; }
           }
         }
       }
@@ -1315,17 +1325,24 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
         int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
         for (int g = g0; g < g1; ++g) {
           for (int j = 0; j < KS; ++j, ++u) {
-            wait(dbf, u & 1);
+            const int sl = u & 1;
+            wait(dbf(sl), (u >> 1) & 1);
             for (int half = 0; half < 2; ++half) {
               const int c1 = (int)((long)p * slabrows + (b * H + h) * S + qt * BQ), c2 = (j * BK + half * 32) >> 3;
-              if ((P > 1 || fresh) && g == g0) store_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
-              else if (!(TB_ABL & 8)) reduce_add_3d(&dbmap, sDB + half * 64 * 128, 0, c1, c2);
+              const uint32_t src = sDB(sl) + half * 64 * 128;
+              if ((P > 1 || fresh) && g == g0) {
+                if (l2h & 2) store_3d_h(&dbmap, src, 0, c1, c2, pl_);
+                else store_3d(&dbmap, src, 0, c1, c2);
+              } else if (!(TB_ABL & 8)) {
+                if (l2h & 2) reduce_add_3d_h(&dbmap, src, 0, c1, c2, pl_);
+                else reduce_add_3d(&dbmap, src, 0, c1, c2);
+              }
             }
             bulk_commit();
             bulk_wait_read<0>();
-            arrive(dbe);
+            arrive(dbe(sl));
           }
-          bulk_wait<0>();
+          if (g == g0) bulk_wait<0>();
         }
       }
       bulk_wait<0>();
@@ -1341,11 +1358,12 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
   int dbu = 0, lim = 0;
   float dq[RW][16], lse[RW][2], dlt[RW][2], s_[32], dp[32], db[32];
   uint32_t da[16];
-  int st = 0, ph = 0, mst = 0;
+  int bs = 0, bph = 0, y = 0;
   auto G = [&](int r) {
-    if (r == 0) wait(bf(st), ph);
-    wait(kf(st, w, r), ph);
-    const uint32_t bt = base + OB + st * BT + lrow * 128;
+    const int yy = y + r, ks = yy & (RN - 1);
+    if (r == 0) wait(bf(bs), bph);
+    wait(kf(w, ks), (yy / RN) & 1);
+    const uint32_t bt = base + OB + bs * BT + lrow * 128;
 #pragma unroll
     for (int i2 = 0; i2 < 4; ++i2) {
       uint32_t r4[4];
@@ -1354,7 +1372,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
       s_[8 * i2 + 0] = a0.x; s_[8 * i2 + 1] = a0.y; s_[8 * i2 + 2] = a1.x; s_[8 * i2 + 3] = a1.y;
       s_[8 * i2 + 4] = a2.x; s_[8 * i2 + 5] = a2.y; s_[8 * i2 + 6] = a3.x; s_[8 * i2 + 7] = a3.y;
     }
-    const uint32_t aq = sQ(w, r), ak = sK(st, w, r);
+    const uint32_t aq = sQ(w, r), ak = sK(w, ks);
     wg_fence();
     mma_ss_n64<0, 0>(s_, desc_k64(aq), desc_k64(ak), 1u);
     mma_ss_n64<0, 0>(s_, desc_k64(aq + 32), desc_k64(ak + 32), 1u);
@@ -1362,8 +1380,8 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
     mma_ss_n64<0, 0>(dp, desc_k64(aq + QT + 32), desc_k64(ak + KT + 32), 1u);
     wg_commit();
   };
-  auto M = [&](int r) {
-    const uint32_t ak = sK(mst, w, r);
+  auto M = [&](int r, int ym) {
+    const uint32_t ak = sK(w, ym & (RN - 1));
     wg_fence();
 #pragma unroll
     for (int kk = 0; kk < BK / 16; ++kk) {
@@ -1388,21 +1406,23 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
     for (int i = 0; i < 16; ++i) da[i] = PACKP(dp[2 * i], dp[2 * i + 1]);
   };
   auto flush = [&]() {
-    if (w == 1) wait(dbe, (dbu & 1) ^ 1);
-    else wait(dbx, dbu & 1);
+    const int sl = dbu & 1;
+    if (w == 1) wait(dbe(sl), ((dbu >> 1) & 1) ^ 1);
+    else wait(dbx(sl), (dbu >> 1) & 1);
+    const uint32_t sdb = sDB(sl);
 #pragma unroll
     for (int i = 0; i < 8; ++i)
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
         const int row = 16 * wi + g8 + 8 * hf;
-        const uint32_t addr = sDB + (i >> 2) * 64 * 128 + (i & 3) * 64 * 32 + row * 32 + 8 * t4;
+        const uint32_t addr = sdb + (i >> 2) * 64 * 128 + (i & 3) * 64 * 32 + row * 32 + 8 * t4;
         float x = 0.f, y = 0.f;
         asm volatile("{ .reg .pred p; setp.eq.s32 p, %3, 0; @p ld.shared.v2.f32 {%0, %1}, [%2]; }\n" : "+f"(x), "+f"(y) : "r"(addr), "r"(w) : "memory");
         asm volatile("st.shared.v2.f32 [%0], {%1, %2};\n" :: "r"(addr), "f"(x + db[4 * i + 2 * hf]), "f"(y + db[4 * i + 2 * hf + 1]) : "memory");
       }
     if (w == 0) fence_proxy_async();
     __syncwarp();
-    if (lane == 0) arrive(w == 1 ? dbx : dbf);
+    if (lane == 0) arrive(w == 1 ? dbx(sl) : dbf(sl));
     ++dbu;
 #pragma unroll
     for (int i = 0; i < 32; ++i) db[i] = 0.f;
@@ -1432,40 +1452,44 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_sm90(
 #pragma unroll
         for (int r = 1; r < RW; ++r) {
           G(r);
-          M(r - 1);
+          M(r - 1, y + r - 1);
           wg_wait<1>();
           fence_regs(s_); fence_regs(dp);
+          if (j == KS - 1 && r == RW - 1) {
+            // All G(r) for this group have finished reading sQ: release qe early so producer prefetches next group's Q/dO!
+            __syncwarp();
+            if (lane == 0) arrive(qe);
+          }
           X(r);
           wg_wait<0>();
           fence_regs(dq[r - 1]);
           __syncwarp();
-          if (lane == 0) arrive(ke(mst, w, r - 1));
+          if (lane == 0) arrive(ke(w, (y + r - 1) & (RN - 1)));
           pack();
         }
-        if (lane == 0) arrive(be(st));
+        if (lane == 0) arrive(be(bs));
         flush();
-        if (++st == NS) { st = 0; ph ^= 1; }
+        bs ^= 1; if (bs == 0) bph ^= 1;
+        y += RW;
         if (j + 1 < KS) {
           G(0);
-          M(RW - 1);
+          M(RW - 1, y - 1);
           wg_wait<1>();
           fence_regs(s_); fence_regs(dp);
           X(0);
           wg_wait<0>();
           fence_regs(dq[RW - 1]);
           __syncwarp();
-          if (lane == 0) arrive(ke(mst, w, RW - 1));
-          if (++mst == NS) mst = 0;
+          if (lane == 0) arrive(ke(w, (y - 1) & (RN - 1)));
           pack();
         }
       }
-      M(RW - 1);
+      M(RW - 1, y - 1);
       wg_wait<0>();
 #pragma unroll
       for (int r = 0; r < RW; ++r) fence_regs(dq[r]);
       __syncwarp();
-      if (lane == 0) { arrive(ke(mst, w, RW - 1)); arrive(qe); }
-      if (++mst == NS) mst = 0;
+      if (lane == 0) arrive(ke(w, (y - 1) & (RN - 1)));
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int n = g * QR + RW * w + r;
@@ -1554,12 +1578,49 @@ static void slab_sum(const torch::Tensor& slab, torch::Tensor& dbias, long P, in
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__ void __launch_bounds__(256) triattn_slab_sum_flip_kernel(const float* __restrict__ slab, float* __restrict__ dst,
+                                                                    int P, int BH, int S, int l4, int fresh) {
+  fjepdl::wait();
+  __shared__ float tile[32][33];
+  const int bh = blockIdx.z;
+  const int r0 = blockIdx.y * 32, c0 = blockIdx.x * 32;
+  const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+  const long slab_stride = (long)BH * S * S;
+  const long base_off = ((long)bh * S + r0) * S + c0;
+#pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const long off = base_off + (ty + j) * S + tx;
+    float s = l4 ? __ldcs(&slab[off]) : slab[off];
+    for (int p = 1; p < P; ++p) {
+      s += l4 ? __ldcs(&slab[p * slab_stride + off]) : slab[p * slab_stride + off];
+    }
+    tile[ty + j][tx] = s;
+  }
+  __syncthreads();
+  float* dp = dst + ((long)bh * S + c0) * S + r0;
+#pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const float v = tile[tx][ty + j];
+    if (fresh) dp[(ty + j) * S + tx] = v;
+    else dp[(ty + j) * S + tx] += v;
+  }
+  fjepdl::trigger();
+}
+
+static void slab_sum_flip(const torch::Tensor& slab, torch::Tensor& dbias, long P, long B, long H, long S, int l4, bool fresh) {
+  C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(), triattn_slab_sum_flip_kernel,
+                                dim3((int)(S / 32), (int)(S / 32), (int)(B * H)), dim3(256), 0,
+                                at::cuda::getCurrentCUDAStream(),
+                                slab.data_ptr<float>(), dbias.data_ptr<float>(), (int)P, (int)(B * H), (int)S, l4, fresh ? 1 : 0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // L2 eviction hints of the query side (TB_L2H bits): the caller's value if >= 0, else the compile-time TB_L2H, else by the slab footprint
 // (the slabs' reduce-adds stay in L2 only while the P slabs are <= 27 MB: measured L = 256 .. 384, B 1 - 2)
 static long pick_l2h(long want, long P, long B, long H, long S) {
   if (want >= 0) return want;
   if (TB_L2H >= 0) return TB_L2H;
-  return (double)P * B * H * S * S * 4.0 <= 27e6 ? 3 : 0;
+  return (double)P * B * H * S * S * 4.0 <= 48e6 ? 3 : 0;
 }
 
 // delta = rowsum(dout o out) fp32 [B, N, H, S]; dout / out [B, N, S, H, 32] bf16 (projection layout)
@@ -1606,7 +1667,7 @@ std::vector<torch::Tensor> triattn_bwd_kv(torch::Tensor q, torch::Tensor k, torc
 // dQ and dbias of the core: q, k, v, dout [B, N, S, H, 32] bf16; sbias bf16 [B, H, S, S]; lse, delta fp32 [B, N, H, S];
 // dbias: a zeroed fp32 [B, H, S, S] the partials are added into -> dq [B, N, S, H, 32] bf16
 torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor sbias, torch::Tensor dout, torch::Tensor lse,
-                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs, bool fresh, int64_t l2h) {
+                            torch::Tensor delta, double scale, torch::Tensor dbias, c10::optional<torch::Tensor> dq_dst, int64_t slabs, bool fresh, int64_t l2h, bool flip) {
   check_proj(q, q, "q"); check_proj(k, q, "k"); check_proj(v, q, "v"); check_proj(dout, q, "dout");
   const long B = q.size(0), N = q.size(1), S = q.size(2), H = q.size(3);
   TORCH_CHECK(S % qk::BQ == 0, "S % 128 == 0");
@@ -1632,7 +1693,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     }
     CUtensorMap qmw = proj_map(q, qw::BQ, "q"), dmw = proj_map(dout, qw::BQ, "dout"), kmw = proj_map(k, qw::BK, "k"), vmw = proj_map(v, qw::BK, "v");
     CUtensorMap bmw = make_map<2>(sbias.data_ptr(), {(uint64_t)S, (uint64_t)(B * H * S)}, {(uint64_t)S}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "sbias");
-    torch::Tensor slabw = Pw > 1 ? torch::empty({Pw, B, H, S, S}, dbias.options()) : dbias;   // every element is stored once: not zeroed
+    torch::Tensor slabw = (Pw > 1 || flip) ? torch::empty({Pw, B, H, S, S}, dbias.options()) : dbias;   // every element is stored once: not zeroed
     CUtensorMap dbw = make_map<3>(slabw.data_ptr(), {8, (uint64_t)(Pw * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                   CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
     const long ntw = tiles * Pw;
@@ -1646,7 +1707,8 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     if (rn == 5) launch(triattn_bwd_qw_sm90<5>); else launch(triattn_bwd_qw_sm90<3>);
-    if (Pw > 1) { if (fresh) slab_sum(slabw, dbias, Pw, 0); else sum_slabs(slabw, dbias, Pw, sms0); }
+    if (flip) slab_sum_flip(slabw, dbias, Pw, B, H, S, 0, fresh);
+    else if (Pw > 1) { if (fresh) slab_sum(slabw, dbias, Pw, 0); else sum_slabs(slabw, dbias, Pw, sms0); }
     return dq;
   }
   if (TB_Q8 >= 2 || (TB_Q8 == 1 && S >= 512)) {
@@ -1669,7 +1731,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       }
     }
     l2h = pick_l2h(l2h, P8, B, H, S);
-    torch::Tensor slab8 = P8 > 1 ? torch::empty({P8, B, H, S, S}, dbias.options()) : dbias;   // a task's first group stores: not zeroed
+    torch::Tensor slab8 = (P8 > 1 || flip) ? torch::empty({P8, B, H, S, S}, dbias.options()) : dbias;   // a task's first group stores: not zeroed
     CUtensorMap dbm8 = make_map<3>(slab8.data_ptr(), {8, (uint64_t)(P8 * B * H * S), (uint64_t)(S / 8)}, {(uint64_t)S, 8}, {8, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE, "dbias",
                                    CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
     const char* q8r_env = std::getenv("FJE_TRIATTN_BWD_Q8R");
@@ -1680,7 +1742,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       if (!attr8r) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8r_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8r::SMEM)); attr8r = true; }
       C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8r_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8r::THREADS), q8r::SMEM,
                                     at::cuda::getCurrentCUDAStream(),
-                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, (fresh || flip) ? 1 : 0, (int)l2h, (long)(B * H * S),
                                     (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
                                     lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
     } else {
@@ -1688,12 +1750,13 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
       if (!attr8) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8::SMEM)); attr8 = true; }
       C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8_sm90, dim3((int)std::min<long>(nt8, sms)), dim3(q8::THREADS), q8::SMEM,
                                     at::cuda::getCurrentCUDAStream(),
-                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, fresh ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                    (int)N, (int)H, (int)S, (int)nt8, (int)P8, (fresh || flip) ? 1 : 0, (int)l2h, (long)(B * H * S),
                                     (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
                                     lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (P8 > 1) { if (fresh) slab_sum(slab8, dbias, P8, (l2h >> 2) & 1); else sum_slabs(slab8, dbias, P8, (int)sms); }
+    if (flip) slab_sum_flip(slab8, dbias, P8, B, H, S, (l2h >> 2) & 1, fresh);
+    else if (P8 > 1) { if (fresh) slab_sum(slab8, dbias, P8, (l2h >> 2) & 1); else sum_slabs(slab8, dbias, P8, (int)sms); }
     return dq;
   }
   CUtensorMap qm = proj_map(q, qk::BQ, "q"), dm = proj_map(dout, qk::BQ, "dout"), km = proj_map(k, qk::BK, "k"), vm = proj_map(v, qk::BK, "v");
@@ -1703,7 +1766,7 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   // were measured slower: 8 tasks per CTA 1.0-1.5x); `slabs` > 0 sets the count
   const long P = slabs > 0 ? std::min<long>(slabs, NG) : std::max<long>(1, std::min<long>(NG, num_sms(q.device().index()) / tiles));
   l2h = pick_l2h(l2h, P, B, H, S);
-  torch::Tensor slab_buf = P > 1 ? (fresh ? torch::empty({P, B, H, S, S}, dbias.options()) : torch::zeros({P, B, H, S, S}, dbias.options())) : dbias;
+  torch::Tensor slab_buf = (P > 1 || flip) ? ((fresh || flip) ? torch::empty({P, B, H, S, S}, dbias.options()) : torch::zeros({P, B, H, S, S}, dbias.options())) : dbias;
   CUtensorMap dbm = make_map<2>(slab_buf.data_ptr(), {(uint64_t)S, (uint64_t)(P * B * H * S)}, {(uint64_t)S}, {32, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "dbias",
                                 CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 4);
   static bool attr = false;
@@ -1711,10 +1774,11 @@ torch::Tensor triattn_bwd_q(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   const long ntasks = tiles * P;
   const int grid = (int)std::min<long>(ntasks, num_sms(q.device().index()));
   C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q_sm90, dim3(grid), dim3(qk::THREADS), qk::SMEM, at::cuda::getCurrentCUDAStream(),
-      (int)N, (int)H, (int)S, (int)ntasks, (int)P, fresh ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
+      (int)N, (int)H, (int)S, (int)ntasks, (int)P, (fresh || flip) ? 1 : 0, (int)l2h, (long)(B * H * S), (float)(scale * 1.4426950408889634), (float)scale, qm, dm, km, vm, bm, dbm,
       lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (P > 1) { if (fresh) slab_sum(slab_buf, dbias, P, (l2h >> 2) & 1); else dbias.add_(slab_buf.sum(0)); }   // fixed-order sum of the slabs (dbias arrives zeroed unless fresh)
+  if (flip) slab_sum_flip(slab_buf, dbias, P, B, H, S, (l2h >> 2) & 1, fresh);
+  else if (P > 1) { if (fresh) slab_sum(slab_buf, dbias, P, (l2h >> 2) & 1); else dbias.add_(slab_buf.sum(0)); }   // fixed-order sum of the slabs (dbias arrives zeroed unless fresh)
   return dq;
 }
 
@@ -1732,7 +1796,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
   m.def("triattn_bwd_q", &triattn_bwd_q, "sm90 triangle-attention backward, query side: dq [B, N, S, H, 32] bf16; dbias partials added into a fp32 [B, H, S, S]",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"), py::arg("dbias"),
-        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0, py::arg("fresh") = false, py::arg("l2h") = -1);
+        py::arg("dq_dst") = py::none(), py::arg("slabs") = 0, py::arg("fresh") = false, py::arg("l2h") = -1, py::arg("flip") = false);
   m.def("triattn_delta", &triattn_delta, "rowsum(dout o out) fp32 [B, N, H, S]");
   m.def("triattn_bwd_kv", &triattn_bwd_kv, "sm90 triangle-attention backward, key side: (dk, dv) [B, N, S, H, 32] bf16",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("sbias"), py::arg("dout"), py::arg("lse"), py::arg("delta"), py::arg("scale"),

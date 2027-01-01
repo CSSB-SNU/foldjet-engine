@@ -10,7 +10,7 @@ namespace {
 inline bool train_cf_pdl_on(long S = 128) {
   const char* v = std::getenv("FJE_TRIATTN_TRAIN_CF_PDL");
   if (v) return !(v[0] == '0' && v[1] == '\0');
-  return S <= 128;
+  return S <= 768;
 }
 
 template <int TQ>

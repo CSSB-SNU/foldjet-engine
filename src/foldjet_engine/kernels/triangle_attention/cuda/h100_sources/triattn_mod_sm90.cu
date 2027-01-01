@@ -15,7 +15,7 @@ namespace {
 inline bool mod_pdl_on(long L = 128) {
   const char* v = std::getenv("FJE_TRIATTN_MOD_PDL");
   if (v) return !(v[0] == '0' && v[1] == '\0');
-  return L <= 128;
+  return L <= 768;
 }
 }  // namespace
 
@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
     void* __restrict__ BIAS,                              // [B][4][L][L] bf16, or fp16 (h16)
     unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF,   // VTW: V^T planes, 1 / scale
                                                                                              // per head, overflow flag
-    const float* __restrict__ QKINV = nullptr) {
+    const float* __restrict__ QKINV = nullptr, int flip = 0) {
   using namespace fr;
   extern __shared__ __align__(1024) unsigned char raw[];
   unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
@@ -300,12 +300,12 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
           const long r = row + 8 * hf, bi = r / L;
           const int j = (int)(r - bi * L);
           const long b = bi / L, i = bi - b * L;
-          const bool keep = MASK == nullptr || MASK[b * L + j];
+          const bool keep = MASK == nullptr || MASK[b * L + (flip ? i : j)];
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             const int h = 2 * t4 + e;
             const float val = keep ? acc[2 * hf + e] * inv_scale : -INFINITY;
-            const long at = ((b * NH + h) * L + i) * L + j;
+            const long at = flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j);
             if (h16) reinterpret_cast<__half*>(BIAS)[at] = __float2half_rn(val > -INFINITY ? fmaxf(fminf(val, 6.0e4f), -6.0e4f) : val);   // finite values clamped to fp16's range
             else reinterpret_cast<__nv_bfloat16*>(BIAS)[at] = __float2bfloat16_rn(val);
           }
@@ -776,7 +776,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace hb
 
 __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map,            // dq / dk / dv / dg [R][128] bf16, box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map,
@@ -847,7 +847,7 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
     for (int hf = 0; hf < 2; ++hf) {
       const long r = row + 8 * hf, bi = r / L, j = r - bi * L, b = bi / L, i = bi - b * L;
 #pragma unroll
-      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
+      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j)];
     }
     // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps
     float gy[64];
@@ -971,7 +971,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace wg
 
 __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map, const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map, const __grid_constant__ CUtensorMap d3map,
     const __grid_constant__ CUtensorMap xmap,             // [R][128] bf16, box (64, 128), 128B swizzle
@@ -1030,7 +1030,9 @@ __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
   for (int t = split; t < ntiles; t += splits) {
     if (pair == 0) {                                      // db of the tile's 128 rows, 4 heads -> bf16 db^T (and cdb in fp32)
       const long row0 = (long)t * BM, bi = row0 / L, j0 = row0 - bi * L, b = bi / L, i = bi - b * L;
-      const float2 v = *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
+      const float2 v = flip
+          ? make_float2(DB[((b * NH + dh) * L + j0 + dr) * L + i], DB[((b * NH + dh) * L + j0 + dr + 1) * L + i])
+          : *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
       cdb += v.x + v.y;
       const int half = dr >> 6, c = (dr & 63) >> 3;
       // hi in row dh, the bf16 residual in row dh + 4: B_h = hi + lo columns, near-fp32 (a bf16-rounded db would amplify the
@@ -1586,7 +1588,7 @@ __device__ __forceinline__ void hw_lag(int* SYNC, int idx, int unit) {
 #endif
 }
 __device__ __forceinline__ void hw_head(
-    int L, int ntiles, float eps, int tr, int idx, int role, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
+    int L, int ntiles, float eps, int tr, int flip, int idx, int role, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
     const CUtensorMap& d2map, const CUtensorMap& d3map, const CUtensorMap& xmap, const CUtensorMap& wmap, const CUtensorMap& dymap,
     const CUtensorMap& pmap, const float* __restrict__ DB, const float* __restrict__ WB, const float* __restrict__ LNW, int* SYNC,
     unsigned char* raw) {
@@ -1667,7 +1669,7 @@ __device__ __forceinline__ void hw_head(
     for (int hf = 0; hf < 2; ++hf) {
       const long r = row + 8 * hf, bi = r / L, j = r - bi * L, b = bi / L, i = bi - b * L;
 #pragma unroll
-      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
+      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j)];
     }
     // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps
     float gy[64];
@@ -1781,7 +1783,7 @@ __device__ __forceinline__ void hw_head(
 }
 
 __device__ __forceinline__ void hw_wgrad(
-    int L, int ntiles, float eps, int tr, int idx, int pair, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
+    int L, int ntiles, float eps, int tr, int flip, int idx, int pair, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
     const CUtensorMap& d2map, const CUtensorMap& d3map, const CUtensorMap& xmap, const float* __restrict__ DB, float* __restrict__ MT,
     int* SYNC, unsigned char* raw) {
   using namespace wg;
@@ -1842,7 +1844,9 @@ __device__ __forceinline__ void hw_wgrad(
   for (int k = 0, t = 2 * idx; t < ntiles; ++k, t = 2 * (idx + (k >> 1) * G) + (k & 1)) {
     if (pair == 0) {                                      // db of the tile's 128 rows, 4 heads -> bf16 db^T (and cdb in fp32)
       const long row0 = (long)t * BM, bi = row0 / L, j0 = row0 - bi * L, b = bi / L, i = bi - b * L;
-      const float2 v = *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
+      const float2 v = flip
+          ? make_float2(DB[((b * NH + dh) * L + j0 + dr) * L + i], DB[((b * NH + dh) * L + j0 + dr + 1) * L + i])
+          : *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
       cdb += v.x + v.y;
       const int half = dr >> 6, c = (dr & 63) >> 3;
       // hi in row dh, the bf16 residual in row dh + 4: B_h = hi + lo columns, near-fp32 (a bf16-rounded db would amplify the
@@ -1948,7 +1952,7 @@ __device__ __forceinline__ void hw_wgrad(
 constexpr int HW_SMEM = hb::SMEM > wg::SMEM ? hb::SMEM : wg::SMEM;
 static_assert(hb::THREADS == wg::THREADS, "threads");
 __global__ void __launch_bounds__(hb::THREADS, 1) tri_hw_bwd_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map,            // dq / dk / dv / dg [R][128] bf16, box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map,
@@ -1963,8 +1967,8 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_hw_bwd_sm90(
     int* __restrict__ SYNC) {                             // [G] zeroed unit counters (HW_LAG)
   extern __shared__ __align__(1024) unsigned char raw[];
   const int role = blockIdx.x & 3, idx = blockIdx.x >> 2, G = gridDim.x >> 2;
-  if (role < 2) hw_head(L, ntiles, eps, tr, idx, role, G, d0map, d1map, d2map, d3map, xmap, wmap, dymap, pmap, DB, WB, LNW, SYNC, raw);
-  else hw_wgrad(L, ntiles, eps, tr, idx, role - 2, G, d0map, d1map, d2map, d3map, xmap, DB, MT, SYNC, raw);
+  if (role < 2) hw_head(L, ntiles, eps, tr, flip, idx, role, G, d0map, d1map, d2map, d3map, xmap, wmap, dymap, pmap, DB, WB, LNW, SYNC, raw);
+  else hw_wgrad(L, ntiles, eps, tr, flip, idx, role - 2, G, d0map, d1map, d2map, d3map, xmap, DB, MT, SYNC, raw);
 }
 
 namespace {
@@ -1979,7 +1983,7 @@ namespace {
 std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
                                           torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate,
                                           c10::optional<torch::Tensor> vinv, c10::optional<torch::Tensor> ovf, int vtp = 2,
-                                          c10::optional<torch::Tensor> qkinv = c10::nullopt) {
+                                          c10::optional<torch::Tensor> qkinv = c10::nullopt, bool flip = false) {
   const bool vtw = vinv.has_value();
   const bool qk8 = qkinv.has_value();   // EXPERIMENTAL: q / k as e4m3 (qkinv fp32 [8] = 1 / sq | sq per head)
   TORCH_CHECK(!qk8 || (vtw && qkinv->is_cuda() && qkinv->scalar_type() == torch::kFloat32 && qkinv->is_contiguous() && qkinv->numel() == 2 * NH), "qkinv: fp32 [8] with the V^T planes");
@@ -2030,14 +2034,14 @@ std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, to
   C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), kern, dim3(std::min(ntiles, num_sms(x.device().index()))), dim3(fr::THREADS), fr::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, (float)eps, (float)(1.0 / scale), (int)trans, (int)h16, xm, wm, wbm, lw.data_ptr<float>(), lb.data_ptr<float>(), mp,
       qm, km, vm, gm, bias.data_ptr(), vtw ? reinterpret_cast<unsigned char*>(vt.data_ptr()) : nullptr, vtw ? vinv->data_ptr<float>() : nullptr,
-      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr));
+      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr, (int)flip));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q, k, v, g, bias, vt};
 }
 }  // namespace
 std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
-                                     torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate) {
-  auto r = tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, h16, gate, c10::nullopt, c10::nullopt);
+                                     torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate, bool flip = false) {
+  auto r = tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, h16, gate, c10::nullopt, c10::nullopt, 2, c10::nullopt, flip);
   r.resize(5);
   return r;
 }
@@ -2046,9 +2050,9 @@ std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::
 // gate in the tail (h16, three projections).
 std::vector<torch::Tensor> tri_front_vt(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
                                         torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, torch::Tensor vinv, torch::Tensor ovf, int64_t planes,
-                                        c10::optional<torch::Tensor> qkinv) {
+                                        c10::optional<torch::Tensor> qkinv, bool flip = false) {
   TORCH_CHECK(planes == 1 || planes == 2, "planes: 1 (hi) or 2 (hi, lo)");
-  return tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, true, false, vinv, ovf, (int)planes, qkinv);
+  return tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, true, false, vinv, ovf, (int)planes, qkinv, flip);
 }
 // out = x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo]); g, o, x [R, 128] bf16, wo [128, 128] bf16; drop [B, L, 128] bf16 or empty;
 // `out`: a contiguous bf16 [R, 128] to write into (a chunk's rows of a batch's output), else a new tensor; bo / gb: fp32 [128] or none
@@ -2140,7 +2144,7 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
 // dq, dk, dv, dg [R, 128] bf16; db fp32 [B, 4, L, L]; x [R, 128] (the LN input); w4 [512, 128] bf16; wb [4, 128], lnw [128] fp32;
 // dpair [R, 128] bf16 (gate_bwd's seed; dx is added in place)
 void tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
-                  torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, double eps, torch::Tensor dpair, int64_t B, int64_t L, bool trans) {
+                  torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, double eps, torch::Tensor dpair, int64_t B, int64_t L, bool trans, bool flip = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x, &dpair}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(db.scalar_type() == torch::kFloat32 && db.is_contiguous() && db.numel() == B * NH * L * L, "db fp32 [B, 4, L, L]");
@@ -2159,7 +2163,7 @@ void tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::T
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(tri_head_bwd_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, hb::SMEM)); attr = true; }
   const int ntiles = (int)(R / hb::BM);
   tri_head_bwd_sm90<<<std::min(ntiles, num_sms(x.device().index())), hb::THREADS, hb::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, wm, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>());
+      (int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, wm, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2200,7 +2204,7 @@ std::vector<torch::Tensor> wgrad_finish(torch::Tensor slots, int splits, torch::
 // fp32_out (master parameters) else bf16; dwo_part: gate_bwd's dWo partials [grid, 128 * 128]
 std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
                                      double eps, int64_t B, int64_t L, torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, torch::Tensor lnb,
-                                     torch::Tensor dwo_part, bool fp32_out, bool trans) {
+                                     torch::Tensor dwo_part, bool fp32_out, bool trans, bool flip = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(db.scalar_type() == torch::kFloat32 && db.is_contiguous() && db.numel() == B * NH * L * L, "db fp32 [B, 4, L, L]");
@@ -2218,7 +2222,7 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
   const int splits = std::max(1, std::min(ntiles, num_sms(x.device().index()) / 2));
   auto stream = at::cuda::getCurrentCUDAStream();
   auto slots = torch::empty({2L * splits * wg::SLOT}, fopt);
-  tri_wgrad_sm90<<<2 * splits, wg::THREADS, wg::SMEM, stream>>>((int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, db.data_ptr<float>(),
+  tri_wgrad_sm90<<<2 * splits, wg::THREADS, wg::SMEM, stream>>>((int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, db.data_ptr<float>(),
                                                                   slots.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return wgrad_finish(slots, splits, w4, wb, lnw, lnb, dwo_part, fp32_out);
@@ -2228,7 +2232,7 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
 // the residual's gradient (gate_bwd is called without its seed output)
 std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
                                       torch::Tensor dy, double eps, int64_t B, int64_t L, torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw,
-                                      torch::Tensor lnb, torch::Tensor dwo_part, bool fp32_out, bool trans) {
+                                      torch::Tensor lnb, torch::Tensor dwo_part, bool fp32_out, bool trans, bool flip = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x, &dy}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(L % hb::BM == 0, "L % 128");
@@ -2251,7 +2255,7 @@ std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch:
   auto slots = torch::empty({2L * G * wg::SLOT}, x.options().dtype(torch::kFloat32));
   auto sync = torch::zeros({G}, x.options().dtype(torch::kInt32));
   C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tri_hw_bwd_sm90, dim3(4 * G), dim3(hb::THREADS), HW_SMEM, at::cuda::getCurrentCUDAStream(),
-      (int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, wm, ym, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>(),
+      (int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, wm, ym, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>(),
       slots.data_ptr<float>(), sync.data_ptr<int>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto g = wgrad_finish(slots, G, w4, wbf, lw, lnb, dwo_part, fp32_out);
@@ -2476,10 +2480,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("fold"), py::arg("eps"), py::arg("wpk"), py::arg("wb8"), py::arg("mask"), py::arg("B"),
         py::arg("L"), py::arg("nh"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = true, py::arg("gb") = py::none(), py::arg("packed") = false, py::arg("vinv") = py::none(), py::arg("ovf") = py::none());
   m.def("tri_pack_wide", &tri_pack_wide, "sm90 TriangleAttention wide weight pack, LayerNorm folded: (wpk [4C, C], wb8 [8, C], wo16 [C, C] bf16, fold [2, 4C + 8] fp32)");
-  m.def("tri_hw_bwd", &tri_hw_bwd, "sm90 TriangleAttention head backward + parameter gradients in one launch: (dpair = dy + dx, then tri_wgrad's eight)");
-  m.def("tri_wgrad", &tri_wgrad, "sm90 TriangleAttention parameter gradients: (dWq, dWk, dWv, dWg [128,128], dgamma, dbeta [128], dWb [4,128], dWo [128,128])");
+  m.def("tri_hw_bwd", &tri_hw_bwd, "sm90 TriangleAttention head backward + parameter gradients in one launch: (dpair = dy + dx, then tri_wgrad's eight)",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("dy"), py::arg("eps"), py::arg("B"), py::arg("L"),
+        py::arg("w4"), py::arg("wb"), py::arg("lnw"), py::arg("lnb"), py::arg("dwo_part"), py::arg("fp32_out"), py::arg("trans") = false, py::arg("flip") = false);
+  m.def("tri_wgrad", &tri_wgrad, "sm90 TriangleAttention parameter gradients: (dWq, dWk, dWv, dWg [128,128], dgamma, dbeta [128], dWb [4,128], dWo [128,128])",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("eps"), py::arg("B"), py::arg("L"),
+        py::arg("w4"), py::arg("wb"), py::arg("lnw"), py::arg("lnb"), py::arg("dwo_part"), py::arg("fp32_out"), py::arg("trans") = false, py::arg("flip") = false);
   m.def("tri_pack", &tri_pack, "sm90 TriangleAttention weight pack: (w4 [512,128] bf16, wb16 [16,128] bf16, wo16 [128,128] bf16) in one launch");
-  m.def("tri_head_bwd", &tri_head_bwd, "sm90 TriangleAttention head backward: projection dgrad + LN backward, dx added into dpair");
+  m.def("tri_head_bwd", &tri_head_bwd, "sm90 TriangleAttention head backward: projection dgrad + LN backward, dx added into dpair",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("w4"), py::arg("wb"), py::arg("lnw"),
+        py::arg("eps"), py::arg("dpair"), py::arg("B"), py::arg("L"), py::arg("trans") = false, py::arg("flip") = false);
   m.def("tri_gate_bwd", &tri_gate_bwd, "sm90 TriangleAttention gate backward: (do, dg, delta, seed); dWo added into a fp32 accumulator");
   m.def("tri_tail", &tri_tail, "sm90 TriangleAttention tail: x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo])", py::arg("g"),
         py::arg("o"), py::arg("x"), py::arg("wo"), py::arg("drop"), py::arg("L"), py::arg("trans") = false, py::arg("out") = py::none(),
@@ -2487,8 +2497,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("lnb") = py::none(), py::arg("eps") = 1e-5, py::arg("update") = false);
   m.def("tri_front_vt", &tri_front_vt, "sm90 TriangleAttention front with V as e4m3 hi / lo V^T planes (static per-head scale)",
         py::arg("x"), py::arg("lnw"), py::arg("lnb"), py::arg("eps"), py::arg("w4"), py::arg("wb16"), py::arg("mask"), py::arg("B"), py::arg("L"), py::arg("scale"),
-        py::arg("trans"), py::arg("vinv"), py::arg("ovf"), py::arg("planes") = 2, py::arg("qkinv") = py::none());
+        py::arg("trans"), py::arg("vinv"), py::arg("ovf"), py::arg("planes") = 2, py::arg("qkinv") = py::none(), py::arg("flip") = false);
   m.def("tri_front", &tri_front, "sm90 TriangleAttention front: LN + q|k|v|g projections + head-major (masked) bias / scale",
         py::arg("x"), py::arg("lnw"), py::arg("lnb"), py::arg("eps"), py::arg("w4"), py::arg("wb16"), py::arg("mask"), py::arg("B"),
-        py::arg("L"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = false, py::arg("gate") = true);
+        py::arg("L"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = false, py::arg("gate") = true, py::arg("flip") = false);
 }
