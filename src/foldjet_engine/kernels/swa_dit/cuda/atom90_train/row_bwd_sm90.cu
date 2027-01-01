@@ -110,6 +110,7 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
       gemm_t<NA, 2, false>(d2, w + 8192, 16384, ua);
       gemm_t<NA, 2, false>(d, base + TR_WAB + wg * 16384, 8192, ua + 2 * XS);
       wg_commit();
+      if (bn < ntile) load(bn);
       wg_wait();
       fenceF(d1); fenceF(d2); fenceF(d);
 #pragma unroll
@@ -122,7 +123,6 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
         db[i] = pk(e.x * sl.x, e.y * sl.y);
       }
     }
-    if (bn < ntile) load(bn);
     allbar();  // act (x2 | dt) is dead; now each WG exclusively owns act + wg * XS!
 
     // Per-WG independent store of h, da, db (each WG writes its own 64 columns = 128B/row via wgbar(wg) — ZERO allbar()!)
@@ -151,6 +151,7 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
     }
     allbar();  // next tile writes over act
   }
+  pdl_trigger();
   put_cols(reinterpret_cast<float*>(act), cs, colpart + (size_t)blockIdx.x * 128, tid);
 }
 
@@ -347,13 +348,164 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
     }
     allbar();
   }
+  pdl_trigger();
   float* red = reinterpret_cast<float*>(act);
   float* out = colpart + (size_t)blockIdx.x * 256;
   put_cols(red, co, out, tid);
   put_cols(red, c2, out + 128, tid);
 }
 
+// ==================================================================================================== pre_bwd90t_v2_32g
+// 32-row shared-conditioning backward (0B spill, 2-row ILP):
+//   - Keeps m0..m3 in registers (0B spill, avoids SMEM traffic).
+//   - Overlaps (x, da2, x1, mod, mkv) HBM loads with WGMMA execution (between wg_commit() & wg_wait())!
+//   - Adds pdl_trigger() and uses colpart_sum_sm90 instead of PyTorch colpart.sum(0).
+constexpr int PREB_WB = 4 * 32768;
+
+DEVI void pre_bwd_body_32g(const CUtensorMap* mw, const T* __restrict__ dp, const T* __restrict__ x1,
+                           const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
+                           const T* __restrict__ da2, const float* __restrict__ bs, T* __restrict__ dmod,
+                           T* __restrict__ dmkv, T* __restrict__ dx, float* __restrict__ colpart,
+                           int M, int nmod, float eps, int natoms, int kvm) {
+  constexpr int NA = 32, XS = NA * 128, RP = 2;
+  constexpr bool SH = true;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  const uint32_t base = su(sm), ua = base + PREB_WB, full = ua + 8 * XS;
+  static_assert(PREB_WB + 8 * XS + 16 <= 232448, "pre_bwd90t_v2_32g tile");
+  uint8_t* act = sm + PREB_WB;
+  float* sf = reinterpret_cast<float*>(act + 2 * XS);
+  const int tid = threadIdx.x, lane = tid & 31, wall = tid >> 5, wg = tid >> 7, warp = wall & 3;
+  const int ntile = (M + NA - 1) / NA, b0 = Rows<NA, SH>::begin(blockIdx.x);
+  pdl_wait();
+  if (tid == 0) {
+    mb_init(full, 1);
+    mb_fence_init();
+    mb_expect(full, PREB_WB);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      tma3d(base + m * 32768, mw, full, 0, 0, m);
+      tma3d(base + m * 32768 + 16384, mw, full, 64, 0, m);
+    }
+  }
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 c1 = zero, ck = zero, cq = zero;
+  const float4 sb = reinterpret_cast<const float4*>(bs)[lane];
+  float4 m0, m1, m2, m3;
+  Rows<NA, SH> R;
+  for (int b = b0, bn; b < ntile; b = bn) {
+    bn = Rows<NA, SH>::next(b, gridDim.x);
+    R.set(b, wall, M, nmod, natoms);
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+      const uint2 v0 = rd4(dp, R.row(r), 512, 0, lane);
+      const uint2 v1 = rd4(dp, R.row(r), 512, 128, lane);
+      const uint2 v2 = rd4(dp, R.row(r), 512, 256, lane);
+      const uint2 v3 = rd4(dp, R.row(r), 512, 384, lane);
+      stx<NA>(act + 0 * XS, wall * RP + r, lane, v0);
+      stx<NA>(act + 2 * XS, wall * RP + r, lane, v1);
+      stx<NA>(act + 4 * XS, wall * RP + r, lane, v2);
+      stx<NA>(act + 6 * XS, wall * RP + r, lane, v3);
+      cq = cq + up4(v1);
+    }
+    uint2 rx[RP], r1[RP], ra[RP];
+    const uint2 s1_u = rd4(mod, R.mrow, 768, 0, lane);
+    const uint2 sk_u = (kvm != 2) ? rd4(mkv, R.mrow, 256, 0, lane) : make_uint2(0u, 0u);
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+      rx[r] = rd4(x, R.row(r), 128, 0, lane);
+      ra[r] = rd4(da2, R.row(r), 128, 0, lane);
+      if (kvm == 0) r1[r] = rd4(x1, R.row(r), 128, 0, lane);
+    }
+    proxy_fence();
+    allbar();
+    if (b == b0) mb_wait(full, 0);
+
+    float d[NA / 2];
+    initF(d, b);
+    wg_fence();
+    gemm_t<NA, 4, false>(d, base + (wg < 2 ? 65536 : 0) + (wg & 1) * 8192, 16384, ua + (wg < 2 ? 4 * XS : 0));
+    wg_commit();
+    wg_wait();
+    fenceF(d);
+    allbar();
+    if (kvm == 2) {
+      if (wg < 2) put_f32<NA, false>(sf, d, wg & 1, warp, lane);
+      allbar();
+      if (wg >= 2) put_f32<NA, true>(sf, d, wg & 1, warp, lane);
+    } else if (wg < 2) {
+      put_f<NA>(ua + (wg & 1) * XS, d, warp, lane);
+    } else {
+      put_f32<NA, false>(sf, d, wg & 1, warp, lane);
+    }
+    allbar();
+
+    float4 y[RP], l[RP], g[RP];
+    float rs[RP];
+#pragma unroll
+    for (int r = 0; r < RP; ++r) l[r] = zero;
+    if (kvm != 2) {
+#pragma unroll
+      for (int r = 0; r < RP; ++r) y[r] = up4(kvm == 1 ? rx[r] : r1[r]);
+      const float4 a_sk = up4(sk_u) + sb;
+      const float4 s_kv = make_float4(sigm(a_sk.x), sigm(a_sk.y), sigm(a_sk.z), sigm(a_sk.w));
+      rows_norm(y, eps, rs);
+#pragma unroll
+      for (int r = 0; r < RP; ++r) {
+        const float4 c = up4(ldx<NA>(act, wall * RP + r, lane));
+        g[r] = c;
+        l[r] = c * s_kv;
+      }
+      put_mod(dmkv, R, g, m0, 256, 128, lane);
+      const float4 ds_kv = dsig(s_kv);
+#pragma unroll
+      for (int r = 0; r < RP; ++r) g[r] = g[r] * y[r] * ds_kv;
+      put_mod(dmkv, R, g, m1, 256, 0, lane, &ck);
+      rows_ln_bwd(l, y, rs);
+    }
+    float4 c[RP];
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+      const float4 a = *reinterpret_cast<const float4*>(sf + (wall * RP + r) * FSTR + 4 * lane);
+      c[r] = rnd4(kvm == 0 ? a + l[r] : a);
+      y[r] = up4(rx[r]);
+    }
+    put_mod(dmod, R, c, m2, 768, 128, lane);
+    rows_norm(y, eps, rs);
+    const float4 s_q = up4(s1_u);
+    const float4 ds_q = dsig(s_q);
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+      g[r] = c[r] * y[r];
+      if (!IDENT) g[r] = g[r] * ds_q;
+      c[r] = c[r] * s_q;
+    }
+    put_mod(dmod, R, g, m3, 768, 0, lane, &c1);
+    rows_ln_bwd(c, y, rs);
+#pragma unroll
+    for (int r = 0; r < RP; ++r) {
+      float4 o = up4(ra[r]) + c[r];
+      if (kvm == 1) o = o + l[r];
+      wr4(dx, R.row(r), 128, 0, lane, o);
+    }
+    allbar();
+  }
+  pdl_trigger();
+  float* red = reinterpret_cast<float*>(act);
+  float* out = colpart + (size_t)blockIdx.x * 384;
+  put_cols(red, c1, out, tid);
+  put_cols(red, ck, out + 128, tid);
+  put_cols(red, cq, out + 256, tid);
+}
+
 }  // namespace
+
+extern "C" __global__ __launch_bounds__(512, 1) void pre_bwd90t_v2_32g(
+    const __grid_constant__ CUtensorMap mw, const T* __restrict__ dp, const T* __restrict__ x1,
+    const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv, const T* __restrict__ da2,
+    const float* __restrict__ bs, T* __restrict__ dmod, T* __restrict__ dmkv, T* __restrict__ dx,
+    float* __restrict__ colpart, int M, int nmod, float eps, int natoms, int kvm) {
+  pre_bwd_body_32g(&mw, dp, x1, x, mod, mkv, da2, bs, dmod, dmkv, dx, colpart, M, nmod, eps, natoms, kvm);
+}
 
 extern "C" __global__ __launch_bounds__(512, 1) void tr_bwd90t_v2_32(
     const __grid_constant__ CUtensorMap mab, const __grid_constant__ CUtensorMap md, const T* __restrict__ dy,

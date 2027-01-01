@@ -111,19 +111,19 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
       gemm_t<NA, 2, false>(u0, w, 16384, uX);
       gemm_t<NA, 2, false>(u1, w + 8192, 16384, uX);
       wg_commit();
+      // Overlap mod_s2/mod_b2 loads with Wo WGMMA execution!
+      uint2 vc[RW], vb[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) vc[r] = rm(384, r);
+#pragma unroll
+      for (int r = 0; r < RW; ++r) vb[r] = rm(512, r);
       wg_wait();
       fenceF(u0); fenceF(u1);
       if ((tid & 127) == 0) mb_arrive(empty + 8 * s);
       ++n;
       put_f<NA>(uA, u0, warp, lane);
       put_f<NA>(uA + XS, u1, warp, lane);
-    }
-    {  // a2 = a + so u;  x2 = LN(a2) s2 + bi2
-      uint2 vc[RW], vb[RW];
-#pragma unroll
-      for (int r = 0; r < RW; ++r) vc[r] = rm(384, r);
-#pragma unroll
-      for (int r = 0; r < RW; ++r) vb[r] = rm(512, r);
+      // a2 = a + so u;  x2 = LN(a2) s2 + bi2
       wgbar(wg);
       constexpr int G = RW <= 8 ? RW : RW % 5 == 0 ? 5 : 8;
 #pragma unroll
@@ -229,6 +229,7 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
       wgbar(wg);
     }
   }
+  pdl_trigger();
 }
 }  // namespace
 

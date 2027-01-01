@@ -447,16 +447,39 @@ def _fwd(
         mk = (_n0, None if mask is None else _ld._tkey(mask), None if uid is None else _ld._tkey(uid)) if hoist else None
         also = tuple(t for t in (mask, uid) if t is not None)
         bias2 = _ld._hoisted(_HOIST_BIAS, pair, (wkey, n, mk), pair_bias, also) if hoist else pair_bias()
+        use_r4_prefwd = (
+            (not tf32)
+            and (not sf32)
+            and (not kqln)
+            and (not ident)
+            and (m >= 8192)
+            and ("pre" not in f8)
+            and os.environ.get("FOLDJET_ATOM90_R4_PREFWD", "1") != "0"
+        )
         if save:
-            q, sg, k, v, x1, xkv, *rest = cast(
-                "tuple[torch.Tensor, ...]",
-                k90.pre_fwd(
-                    s2, mod, mkv, p, tf32, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=opts, kq=kq, kq_eps=kq_eps
-                ),
-            )
-            qkr = rest[0] if kqln else s2.new_empty(0, 2 * DS)
+            if use_r4_prefwd:
+                from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+                q, sg, k, v, x1, xkv = atom90_train.pre_fwd_bf16(
+                    s2, mod, mkv, p, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv
+                )
+                qkr = s2.new_empty(0, 2 * DS)
+            else:
+                q, sg, k, v, x1, xkv, *rest = cast(
+                    "tuple[torch.Tensor, ...]",
+                    k90.pre_fwd(
+                        s2, mod, mkv, p, tf32, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=opts, kq=kq, kq_eps=kq_eps
+                    ),
+                )
+                qkr = rest[0] if kqln else s2.new_empty(0, 2 * DS)
         elif "pre" in f8:
             q, sg, k, v = f8mod.pre_fwd8(s2, mod, mkv, p8, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=opts, kq=kq, kq_eps=kq_eps)
+        elif use_r4_prefwd:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            q, sg, k, v = atom90_train.pre_fwd_bf16(
+                s2, mod, mkv, p, save=False, eps=eps, nmod=nmod, parallel_kv=parallel_kv
+            )
         else:
             q, sg, k, v = cast(
                 "tuple[torch.Tensor, ...]",
@@ -669,6 +692,14 @@ def _bwd(
                 dab, dyp, s2 if pars else a2, mod, u, sg, o, pb, dmod, dp, n, tf32, eps=eps, nmod=nmod, shared=sh, options=opts
             )
         opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        use_fused_wgrad = (not tf32) and opt_on
+        wgrad_ovl_mode = (
+            os.environ.get("FOLDJET_ATOM90_R4_WGRAD_OVERLAP", "cond_s12")
+            if (use_fused_wgrad and shared and m >= 8192)
+            else "0"
+        )
+        precomputed_act = None
         has_tail = slide and ((t_info.numel() > 0) or (not opt_on))
         if (
             slide
@@ -724,9 +755,50 @@ def _bwd(
             dz = dzk
         if kqln:  # the flat q / k LayerNorm backward on dp's dq / dk (after the attention backward and the edge windows)
             cs_kq = k90.kqln_bwd(dp, qkr, kq, tf32, kq_eps)
-        dx, dmkv, cs_sc1, cs_bs, cs_bq = k90.pre_bwd(
-            dp, x1, s2, mod, mkv, da2, pb, p, dmod, tf32, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv, options=opts
+        use_r4_prebwd = (
+            (not tf32)
+            and (not ident)
+            and (sh is not None)
+            and (m >= 4096)
+            and os.environ.get("FOLDJET_ATOM90_R4_PREBWD", "1") != "0"
         )
+        if use_r4_prebwd:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            dx, dmkv, cs_sc1, cs_bs, cs_bq = atom90_train.pre_bwd_bf16(
+                dp, x1, s2, mod, mkv, da2, pb, p, dmod, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv
+            )
+        else:
+            dx, dmkv, cs_sc1, cs_bs, cs_bq = k90.pre_bwd(
+                dp, x1, s2, mod, mkv, da2, pb, p, dmod, tf32, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv, options=opts
+            )
+        if wgrad_ovl_mode != "0":
+            # Launch unified 11-tile wgrad_bf16_sm90 at 1 CTA/SM (s_act=12, 98 KB SMEM, 29K regs) on a side stream so it
+            # truly co-resides on all 132 SMs with cond_bwd_sh90_v2 (0 KB SMEM) and wgrad_cond_f32_sm90 (39 KB SMEM, 13% DRAM).
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            act_partials, s_act, act_subtiles = atom90_train.alloc_wgrad_act_partials(m, up, dev, dev_idx, target_waves=1)
+            ws = atom90_train.wgrad_side_stream(dev_idx)
+            main_stream = torch.cuda.current_stream(dev)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(main_stream)
+            ws.wait_event(ev_ready)
+            all_specs = [
+                (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0),
+                (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4),
+                (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8),
+                (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10),
+                (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18),
+            ]
+            if up:
+                all_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1, 22))
+            for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
+                _t.record_stream(ws)
+            with torch.cuda.stream(ws):
+                atom90_train.launch_wgrad_subset_bf16(act_partials, m, s_act, act_subtiles, all_specs, dev_idx)
+            ev_wgrad_done = torch.cuda.Event()
+            ev_wgrad_done.record(ws)
+            precomputed_act = (act_partials, s_act, act_subtiles, ev_wgrad_done)
         dcond_fused = None
         if shared:
             use_r2_cond = (
@@ -758,8 +830,6 @@ def _bwd(
             dc, nc = k90.cond_bwd(dmod, dmkv, c2, pb, tf32, options=opts)
             c2g = c2
         outs = [torch.empty(w.shape, device=dev, dtype=w.dtype) for w in weights]
-        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-        use_fused_wgrad = (not tf32) and os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
         if use_fused_wgrad:
             from foldjet_engine.kernels.swa_dit.cuda import atom90_train
 
@@ -792,6 +862,7 @@ def _bwd(
                 outs=outs,
                 out_dwu=out_dwu,
                 device_index=dev_idx,
+                precomputed_act=precomputed_act,
             )
             dwu = out_dwu
         else:

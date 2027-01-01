@@ -15,10 +15,12 @@ _ATTN_DQ_SMEM = 64 * 132 * 4 + 2 * ((64 * 2 + 160 * 2) * 32 * 2 + 2 * 64 * 4)  #
 _ATTN_DKV_SMEM = 4 * 16 * 132 * 4 + 2 * ((192 * 2 + 64 * 2) * 32 * 2 + 2 * 192 * 4)  # 102,400 bytes (2 CTAs/SM)
 _TR_BWD_SMEM = 4 * 32768 + 4 * 16384 + 4 * 32 * 128 + 16  # 213,008 bytes
 _POST_BWD_SMEM = 5 * 32768 + 8 * 32 * 128 + 16 + 3 * 8192 + 2 * 32 * 128  # 229,392 bytes
+_PRE_BWD_SMEM_32G = 4 * 32768 + 8 * 32 * 128 + 16  # 163,856 bytes
 _EDGE_FWD_SMEM = 32 * 132 * 4 + (32 + 128 + 128) * 32 * 2  # 35,328 bytes
 _EDGE_BWD_SMEM = 32 * 132 * 4 + 32 * 128 * 4 + (32 * 2 + 128 * 2) * 32 * 2 + 2 * 32 * 136 * 2  # 71,168 bytes
 _POST_FWD_SMEM_32 = 3 * (32768 + 16384) + 2 * 5 * 32 * 128 + 16 * 3  # 188,464 bytes
 _POST_FWD_SMEM_40 = 3 * (32768 + 16384) + 2 * 5 * 40 * 128 + 16 * 3  # 198,704 bytes
+_PRE_FWD_SMEM_64P = 4 * 32768 + 8 * 64 * 128 + 16  # 196,624 bytes
 _SM90_ATOM_DIR = _DIR.parent.parent.parent / "augmented_attention" / "cuda" / "sm90_atom"
 
 _WNAMES = (
@@ -171,7 +173,7 @@ def _cubin() -> str:
     from foldjet_engine.kernels import _nvcc
 
     flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
-    return str(_nvcc.cubin("atom90_train/wgrad_sm90_v2", flags, source=_DIR / "wgrad_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/wgrad_sm90_v5", flags, source=_DIR / "wgrad_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -205,7 +207,7 @@ def _row_bwd_cubin() -> str:
         f"-I{_DIR}",
         f"-I{_SM90_ATOM_DIR}",
     )
-    return str(_nvcc.cubin("atom90_train/row_bwd_sm90_v2", flags, source=_DIR / "row_bwd_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/row_bwd_sm90_v6", flags, source=_DIR / "row_bwd_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -214,6 +216,86 @@ def _edge_cubin() -> str:
 
     flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
     return str(_nvcc.cubin("atom90_train/edge_sm90_v2", flags, source=_DIR / "edge_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _pre_fwd_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = (
+        "-std=c++17",
+        "-O3",
+        "-arch=sm_90a",
+        "-cubin",
+        "-lineinfo",
+        "-DNWARP=4",
+        "-DMINB=1",
+        f"-I{_DIR}",
+        f"-I{_SM90_ATOM_DIR}",
+    )
+    return str(_nvcc.cubin("atom90_train/pre_fwd_sm90_v4", flags, source=_DIR / "pre_fwd_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _pre_fwd_kernel(device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_pre_fwd_cubin(), "pre90t_v2_64p", _PRE_FWD_SMEM_64P, pdl=True)
+
+
+def pre_fwd_bf16(
+    x: torch.Tensor,
+    mod: torch.Tensor,
+    mkv: torch.Tensor,
+    p: dict,
+    *,
+    save: bool,
+    eps: float,
+    nmod: int,
+    parallel_kv: int = 0,
+):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    M = x.shape[0]
+    dev = x.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    q = torch.empty(M, 128, device=dev, dtype=x.dtype)
+    sg = torch.empty(M, 128, device=dev, dtype=x.dtype)
+    k = torch.empty(M, 128, device=dev, dtype=x.dtype)
+    v = torch.empty(M, 128, device=dev, dtype=x.dtype)
+    x1 = torch.empty(M, 128, device=dev, dtype=x.dtype) if save else None
+    xkv = torch.empty(M, 128, device=dev, dtype=x.dtype) if (save and int(parallel_kv) != 2) else None
+    tm = p.get("_pre_t")
+    if tm is None:
+        tm = p["_pre_t"] = driver.TensorMap(p["pre"], [128, 128, 4], [256, 256 * 128], [64, 128, 1])
+    ntile = (M + 63) // 64
+    _pre_fwd_kernel(dev_idx)(
+        (min(ntile, sms), 1, 1),
+        (512, 1, 1),
+        tm,
+        x,
+        mod,
+        mkv,
+        p["bq"],
+        p["bs"],
+        q,
+        sg,
+        k,
+        v,
+        x1,
+        xkv,
+        int(M),
+        int(nmod or M),
+        float(eps),
+        int(save),
+        int(parallel_kv),
+        int(not p.pop("_fresh", False)),
+    )
+    if save:
+        return q, sg, k, v, x1, x1 if int(parallel_kv) == 2 else xkv
+    return q, sg, k, v
 
 
 @functools.lru_cache(maxsize=None)
@@ -231,7 +313,7 @@ def _post_fwd_cubin() -> str:
         f"-I{_DIR}",
         f"-I{_SM90_ATOM_DIR}",
     )
-    return str(_nvcc.cubin("atom90_train/post_fwd_sm90_v1", flags, source=_DIR / "post_fwd_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/post_fwd_sm90_v4", flags, source=_DIR / "post_fwd_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -392,9 +474,71 @@ def reduce_f32_dim0(partial: torch.Tensor) -> torch.Tensor:
 def _row_bwd_kernel(name: str, device_index: int):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
-    smem = 0 if name == "colpart_sum_sm90" else (_TR_BWD_SMEM if name.startswith("tr_bwd90t_v2") else _POST_BWD_SMEM)
+    smem = (
+        0
+        if name == "colpart_sum_sm90"
+        else (
+            _TR_BWD_SMEM
+            if name.startswith("tr_bwd90t_v2")
+            else (_PRE_BWD_SMEM_32G if name == "pre_bwd90t_v2_32g" else _POST_BWD_SMEM)
+        )
+    )
     with torch.cuda.device(device_index):
         return driver.Kernel(_row_bwd_cubin(), name, smem, pdl=True)
+
+
+def pre_bwd_bf16(
+    dp: torch.Tensor,
+    x1: torch.Tensor,
+    x: torch.Tensor,
+    mod: torch.Tensor,
+    mkv: torch.Tensor,
+    da2: torch.Tensor,
+    pb: dict,
+    p: dict,
+    dmod: torch.Tensor,
+    *,
+    eps: float,
+    nmod: int,
+    shared: tuple[int, int, int],
+    parallel_kv: int = 0,
+):
+    from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom as k90
+
+    M = x.shape[0]
+    dev = x.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    _, natoms, _ = shared
+    dx = torch.empty(M, 128, device=dev, dtype=x.dtype)
+    dmkv = (torch.zeros if int(parallel_kv) == 2 else torch.empty)(M // (4 * natoms), natoms, 256, device=dev, dtype=x.dtype)
+    ntile = (M + 31) // 32
+    ctas = min(ntile // 2, sms)
+    colpart = torch.empty(ctas, 384, device=dev, dtype=torch.float32)
+    _row_bwd_kernel("pre_bwd90t_v2_32g", dev_idx)(
+        (ctas, 1, 1),
+        (512, 1, 1),
+        k90._bwd_t_map(pb, "wbt"),
+        dp,
+        x1,
+        x,
+        mod,
+        mkv,
+        da2,
+        p["bs"],
+        dmod,
+        dmkv,
+        dx,
+        colpart,
+        int(M),
+        int(nmod or M),
+        float(eps),
+        int(natoms),
+        int(parallel_kv),
+    )
+    cs = torch.empty(384, device=dev, dtype=torch.float32)
+    _row_bwd_kernel("colpart_sum_sm90", dev_idx)((12, 1, 1), (256, 1, 1), colpart, cs, int(ctas), 384)
+    return dx, dmkv, cs[:128], cs[128:256], cs[256:]
 
 
 def tr_bwd_bf16(
@@ -712,6 +856,56 @@ def _choose_split_k(cta_tiles: int, M: int, k_unit: int, target_ctas: int, cap: 
     return min(sk, max_sk, cap)
 
 
+_WGRAD_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def wgrad_side_stream(device_index: int) -> torch.cuda.Stream:
+    s = _WGRAD_STREAMS.get(device_index)
+    if s is None:
+        with torch.cuda.device(device_index):
+            s = torch.cuda.Stream(device=device_index)
+        _WGRAD_STREAMS[device_index] = s
+    return s
+
+
+def alloc_wgrad_act_partials(
+    M: int, up: bool, device: torch.device, device_index: int, target_waves: int = 1
+) -> tuple[torch.Tensor, int, int]:
+    sms = _sm_count(device_index)
+    total_cta_tiles = 13 if up else 11
+    act_subtiles = 26 if up else 22
+    s_act = _choose_split_k(total_cta_tiles, M, 64, target_waves * sms, cap=24)
+    act_partials = torch.empty(s_act, act_subtiles, 64, 128, device=device, dtype=torch.float32)
+    return act_partials, s_act, act_subtiles
+
+
+def launch_wgrad_subset_bf16(
+    act_partials: torch.Tensor,
+    M: int,
+    s_act: int,
+    act_subtiles: int,
+    subset_specs: list[tuple[int, int, int, int, int, int, int]],
+    device_index: int,
+) -> None:
+    args_bf = _WgradBf16Args()
+    cta_idx = 0
+    for gid, (aptr, bptr, lda, ldb, ntm128, ntn128, sub_base) in enumerate(subset_specs):
+        args_bf.gemms[gid] = _Bf16GemmDesc(aptr, bptr, lda, ldb)
+        for tm in range(ntm128):
+            for tn in range(ntn128):
+                args_bf.tile_gemm[cta_idx] = gid
+                args_bf.tile_tm128[cta_idx] = tm
+                args_bf.tile_tn128[cta_idx] = tn
+                args_bf.tile_sub0[cta_idx] = sub_base + (2 * tm) * ntn128 + tn
+                args_bf.tile_sub1[cta_idx] = sub_base + (2 * tm + 1) * ntn128 + tn
+                cta_idx += 1
+    args_bf.partials = act_partials.data_ptr()
+    args_bf.M = M
+    args_bf.total_subtiles = act_subtiles
+    args_bf.split_k = s_act
+    _kernel("wgrad_bf16_sm90", device_index)((cta_idx, s_act, 1), (256, 1, 1), args_bf)
+
+
 def wgrad_and_finalize_bf16(
     *,
     dp: torch.Tensor,
@@ -741,68 +935,69 @@ def wgrad_and_finalize_bf16(
     outs: list[torch.Tensor],
     out_dwu: torch.Tensor | None,
     device_index: int,
+    precomputed_act: tuple[torch.Tensor, int, int, torch.cuda.Event] | None = None,
 ) -> None:
     """Compute all 10 (+ optional dwu) weight-gradient GEMMs and finalize all 27 (+ optional dwu) parameter gradients."""
     dev = dp.device
     M = dp.shape[0]
     sms = _sm_count(device_index)
 
-    # 2-WG 128x128 CTA tiles (each writes 2 consecutive 64x128 subtiles; for dwd [128, 256], tn=0 writes subtiles 18,20 and tn=1 writes 19,21):
-    #   (aptr, bptr, lda, ldb, n_tm128, n_tn128)
-    gemm_specs: list[tuple[int, int, int, int, int, int]] = [
-        (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1),          # dwgq: subtiles 0..3
-        (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1),  # dwkv: 4..7
-        (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1),    # dwo:  8..9
-        (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1),        # dwab: 10..17
-        (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2),          # dwd:  18..21
-    ]
-    if up:
-        gemm_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1))  # dwu: 22..25
-
     act_subtiles = 26 if up else 22
+    if precomputed_act is not None:
+        act_partials, s_act, total_subtiles, ev_wgrad_done = precomputed_act
+    else:
+        ev_wgrad_done = None
+        gemm_specs: list[tuple[int, int, int, int, int, int]] = [
+            (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1),          # dwgq: subtiles 0..3
+            (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1),  # dwkv: 4..7
+            (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1),    # dwo:  8..9
+            (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1),        # dwab: 10..17
+            (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2),          # dwd:  18..21
+        ]
+        if up:
+            gemm_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1))  # dwu: 22..25
 
-    if not shared:
-        gemm_specs.extend(
-            [
-                (dmod.data_ptr(), nc.data_ptr(), dmod.stride(0), nc.stride(0), 2, 1),            # dc1
-                (dmod.data_ptr() + 384 * 2, nc.data_ptr(), dmod.stride(0), nc.stride(0), 2, 1),  # dc2
-                (dmkv.data_ptr(), nc.data_ptr(), dmkv.stride(0), nc.stride(0), 2, 1),            # dckv
-                (dmod.data_ptr() + 256 * 2, c2g.data_ptr(), dmod.stride(0), c2g.stride(0), 1, 1),  # dwso
-                (dmod.data_ptr() + 640 * 2, c2g.data_ptr(), dmod.stride(0), c2g.stride(0), 1, 1),  # dwst
-            ]
-        )
+        if not shared:
+            gemm_specs.extend(
+                [
+                    (dmod.data_ptr(), nc.data_ptr(), dmod.stride(0), nc.stride(0), 2, 1),            # dc1
+                    (dmod.data_ptr() + 384 * 2, nc.data_ptr(), dmod.stride(0), nc.stride(0), 2, 1),  # dc2
+                    (dmkv.data_ptr(), nc.data_ptr(), dmkv.stride(0), nc.stride(0), 2, 1),            # dckv
+                    (dmod.data_ptr() + 256 * 2, c2g.data_ptr(), dmod.stride(0), c2g.stride(0), 1, 1),  # dwso
+                    (dmod.data_ptr() + 640 * 2, c2g.data_ptr(), dmod.stride(0), c2g.stride(0), 1, 1),  # dwst
+                ]
+            )
 
-    args_bf = _WgradBf16Args()
-    cta_idx = 0
-    sub_base = 0
-    for gid, (aptr, bptr, lda, ldb, ntm128, ntn128) in enumerate(gemm_specs):
-        args_bf.gemms[gid] = _Bf16GemmDesc(aptr, bptr, lda, ldb)
-        for tm in range(ntm128):
-            for tn in range(ntn128):
-                args_bf.tile_gemm[cta_idx] = gid
-                args_bf.tile_tm128[cta_idx] = tm
-                args_bf.tile_tn128[cta_idx] = tn
-                # Subtile layout matches finalize_reduce90: (tm_64 * ntn128 + tn)
-                args_bf.tile_sub0[cta_idx] = sub_base + (2 * tm) * ntn128 + tn
-                args_bf.tile_sub1[cta_idx] = sub_base + (2 * tm + 1) * ntn128 + tn
-                cta_idx += 1
-        sub_base += 2 * ntm128 * ntn128
+        args_bf = _WgradBf16Args()
+        cta_idx = 0
+        sub_base = 0
+        for gid, (aptr, bptr, lda, ldb, ntm128, ntn128) in enumerate(gemm_specs):
+            args_bf.gemms[gid] = _Bf16GemmDesc(aptr, bptr, lda, ldb)
+            for tm in range(ntm128):
+                for tn in range(ntn128):
+                    args_bf.tile_gemm[cta_idx] = gid
+                    args_bf.tile_tm128[cta_idx] = tm
+                    args_bf.tile_tn128[cta_idx] = tn
+                    args_bf.tile_sub0[cta_idx] = sub_base + (2 * tm) * ntn128 + tn
+                    args_bf.tile_sub1[cta_idx] = sub_base + (2 * tm + 1) * ntn128 + tn
+                    cta_idx += 1
+            sub_base += 2 * ntm128 * ntn128
 
-    total_cta_tiles = cta_idx
-    total_subtiles = sub_base
-    s_act = _choose_split_k(total_cta_tiles, M, 64, 2 * sms, cap=24)
-    act_partials = torch.empty(s_act, total_subtiles, 64, 128, device=dev, dtype=torch.float32)
+        total_cta_tiles = cta_idx
+        total_subtiles = sub_base
+        s_act = _choose_split_k(total_cta_tiles, M, 64, 2 * sms, cap=24)
+        act_partials = torch.empty(s_act, total_subtiles, 64, 128, device=dev, dtype=torch.float32)
 
-    args_bf.partials = act_partials.data_ptr()
-    args_bf.M = M
-    args_bf.total_subtiles = total_subtiles
-    args_bf.split_k = s_act
+        args_bf.partials = act_partials.data_ptr()
+        args_bf.M = M
+        args_bf.total_subtiles = total_subtiles
+        args_bf.split_k = s_act
 
-    _kernel("wgrad_bf16_sm90", device_index)((total_cta_tiles, s_act, 1), (256, 1, 1), args_bf)
+        _kernel("wgrad_bf16_sm90", device_index)((total_cta_tiles, s_act, 1), (256, 1, 1), args_bf)
 
     if shared:
         N = nc.shape[0]
-        s_cond = _choose_split_k(16, N, 16, 2 * sms, cap=16)
+        s_cond = _choose_split_k(16, N, 16, 4 * sms, cap=32)
         cond_partials = torch.empty(s_cond, 16, 64, 128, device=dev, dtype=torch.float32)
         args_c = _WgradCondF32Args(
             dmod.data_ptr(),
@@ -813,7 +1008,7 @@ def wgrad_and_finalize_bf16(
             N,
             s_cond,
         )
-        _kernel("wgrad_cond_f32_sm90", device_index)((16, s_cond, 1), (256, 1, 1), args_c)
+        _kernel("wgrad_cond_f32_sm90", device_index)((16, s_cond, 1), (128, 1, 1), args_c)
         cond_stride_tiles = 16
         cond_tile_off = 0
     else:
@@ -821,6 +1016,9 @@ def wgrad_and_finalize_bf16(
         cond_partials = act_partials
         cond_stride_tiles = total_subtiles
         cond_tile_off = act_subtiles
+
+    if ev_wgrad_done is not None:
+        torch.cuda.current_stream(dev).wait_event(ev_wgrad_done)
 
     gamma_parts = torch.empty(3, 4, 128, device=dev, dtype=torch.float32)
 

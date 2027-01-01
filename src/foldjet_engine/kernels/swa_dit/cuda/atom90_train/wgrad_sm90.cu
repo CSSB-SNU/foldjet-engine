@@ -84,13 +84,15 @@ struct WgradBf16Args {
   int split_k;
 };
 
-// Dynamic SMEM: 3 stages * (A0[64][64] + A1[64][64] + B[2][64][64]) bf16 = 3 * 32768 = 98304 B (2 CTAs/SM)
-static constexpr int WG_STAGES = 3;
+// Dynamic SMEM: STAGES * (A0[64][64] + A1[64][64] + B[2][64][64]) bf16 = STAGES * 32768 B
+//   3 stages = 98,304 B (2 CTAs/SM for serial launch)
+//   4 stages = 131,072 B (1 CTA/SM for co-resident overlap with cond_bwd_sh90_v2 + wgrad_cond_f32_sm90!)
 static constexpr int WG_A_BYTES = 2 * 64 * 64 * 2;    // 16384 (A0: 8192, A1: 8192)
 static constexpr int WG_B_BYTES = 2 * 64 * 64 * 2;    // 16384 (B0: 8192, B1: 8192)
 static constexpr int WG_STAGE_BYTES = WG_A_BYTES + WG_B_BYTES;  // 32768
 
-extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __grid_constant__ WgradBf16Args args) {
+template <int WG_STAGES>
+DEVI void wgrad_bf16_body(const WgradBf16Args& args) {
   pdl_wait();
   const int tile_id = blockIdx.x;
   const int sk = blockIdx.y;
@@ -144,7 +146,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __gri
 #pragma unroll
   for (int i = 0; i < 64; ++i) d[i] = 0.f;
 
-  // Prime pipeline with up to 2 stages in flight
+  // Prime pipeline with up to WG_STAGES - 1 stages in flight
   const int preload = num_kb < (WG_STAGES - 1) ? num_kb : (WG_STAGES - 1);
   for (int p = 0; p < preload; ++p) {
     issue_stage(p, kb_start + p);
@@ -158,7 +160,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __gri
       cp_wait<WG_STAGES - 1>();
     } else {
       const int rem = num_kb - 1 - idx;
-      if (rem == 1) cp_wait<1>();
+      if (rem >= 2) cp_wait<2>();
+      else if (rem == 1) cp_wait<1>();
       else cp_wait<0>();
     }
     __syncthreads();
@@ -177,7 +180,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __gri
     }
     wg_commit();
     // Keep current wgmma in flight while waiting only for the previous stage's wgmma to finish,
-    // so stage (idx + 2) % 3 is guaranteed free for next iteration's cp.async!
+    // so stage (idx + WG_STAGES - 1) % WG_STAGES is guaranteed free for next iteration's cp.async!
     wg_wait<1>();
     __syncthreads();
   }
@@ -202,9 +205,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __gri
   }
 }
 
+extern "C" __global__ __launch_bounds__(256, 2) void wgrad_bf16_sm90(const __grid_constant__ WgradBf16Args args) {
+  wgrad_bf16_body<3>(args);
+}
+
 // ============================================================================================================
-// 2. wgrad_cond_f32_sm90: Fused Exact-FP32 Multi-GEMM for 5 Shared-Conditioning Wgrads
+// 2. wgrad_cond_f32_sm90: Fused Exact-FP32 Multi-GEMM for 5 Shared-Conditioning Wgrads (128t, 8x8 tile, 3-stage cp.async)
 // ============================================================================================================
+// Upgrades over 256t 4x8 synchronous version (which had 25.1% short_scoreboard, 17.5% long_scoreboard, 52% SM SOL):
+//   - 128 threads/CTA (8x16 thread grid, 8x8 FP32 register tile/thread -> 64 FMAs per 4 LDS.128, 4 CTAs/SM = 50% Occ).
+//   - 3-stage cp.async.ca.shared.global pipeline hiding GMEM/L2 latency.
+//   - Register double-buffering across k=0..15 hiding LDS.128 latency.
 struct WgradCondF32Args {
   const float* dmod;      // [N, 768] FP32
   const float* dmkv;      // [N, 256] FP32
@@ -216,10 +227,16 @@ struct WgradCondF32Args {
 };
 
 static constexpr int F32_BK = 16;
+static constexpr int F32_STAGES = 3;
 static constexpr int F32_SA_STR = 68;
 static constexpr int F32_SB_STR = 132;
 
-extern "C" __global__ __launch_bounds__(256, 2) void wgrad_cond_f32_sm90(const __grid_constant__ WgradCondF32Args args) {
+DEVI void cp16_ca_z(uint32_t dst, const void* src, bool ok) {
+  const int n = ok ? 16 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(n) : "memory");
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void wgrad_cond_f32_sm90(const __grid_constant__ WgradCondF32Args args) {
   pdl_wait();
   const int tile_id = blockIdx.x;  // 0..15
   const int sk = blockIdx.y;
@@ -253,63 +270,93 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_cond_f32_sm90(const _
   const int n_kb = (N + F32_BK - 1) / F32_BK;
   const int kb_start = (sk * n_kb) / args.split_k;
   const int kb_end = ((sk + 1) * n_kb) / args.split_k;
+  const int num_kb = kb_end - kb_start;
 
-  __shared__ float smA[2][F32_BK][F32_SA_STR];
-  __shared__ float smB[2][F32_BK][F32_SB_STR];
+  __shared__ __align__(16) float smA[F32_STAGES][F32_BK][F32_SA_STR];
+  __shared__ __align__(16) float smB[F32_STAGES][F32_BK][F32_SB_STR];
 
-  const int tid = threadIdx.x;
-  const int ty = tid >> 4;
-  const int tx = tid & 15;
-  const int ar = tid >> 4, ac = (tid & 15) * 4;
-  const int br = tid >> 5, bc0 = (tid & 31) * 4;
+  const int tid = threadIdx.x;  // 0..127
+  const int ty = tid >> 4;      // 0..7  (each computes 8 rows: ty*4 + 0..3 and ty*4 + 32..35)
+  const int tx = tid & 15;      // 0..15 (each computes 8 cols: tx*4 + 0..3 and tx*4 + 64..67)
 
-  auto load_tile = [&](int stage, int kb) {
+  // Cooperative 16B loads per stage:
+  //   smA: 16 rows x 64 floats = 256 float4 -> 2 float4/thread (rows ar0, ar0+8; col ac)
+  //   smB: 16 rows x 128 floats = 512 float4 -> 4 float4/thread (rows br0 + 4*i; col bc)
+  const int ar0 = tid >> 4;            // 0..7
+  const int ac = (tid & 15) * 4;       // 0..60
+  const int br0 = tid >> 5;            // 0..3
+  const int bc = (tid & 31) * 4;       // 0..124
+
+  auto issue_tile = [&](int stage, int kb) {
     const int k0 = kb * F32_BK;
-    const int gka = k0 + ar;
-    float4 va = (gka < N) ? *reinterpret_cast<const float4*>(A + (size_t)gka * lda + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-    *reinterpret_cast<float4*>(&smA[stage][ar][ac]) = va;
-
-    const int gkb0 = k0 + br;
-    const int gkb1 = k0 + br + 8;
-    float4 vb0 = (gkb0 < N) ? *reinterpret_cast<const float4*>(B + (size_t)gkb0 * 128 + bc0) : make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 vb1 = (gkb1 < N) ? *reinterpret_cast<const float4*>(B + (size_t)gkb1 * 128 + bc0) : make_float4(0.f, 0.f, 0.f, 0.f);
-    *reinterpret_cast<float4*>(&smB[stage][br][bc0]) = vb0;
-    *reinterpret_cast<float4*>(&smB[stage][br + 8][bc0]) = vb1;
+    const int gka0 = k0 + ar0;
+    const int gka1 = gka0 + 8;
+    cp16_ca_z(su(&smA[stage][ar0][ac]), A + (size_t)(gka0 < N ? gka0 : 0) * lda + ac, gka0 < N);
+    cp16_ca_z(su(&smA[stage][ar0 + 8][ac]), A + (size_t)(gka1 < N ? gka1 : 0) * lda + ac, gka1 < N);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = br0 + i * 4;
+      const int gkb = k0 + r;
+      cp16_ca_z(su(&smB[stage][r][bc]), B + (size_t)(gkb < N ? gkb : 0) * 128 + bc, gkb < N);
+    }
+    cp_commit();
   };
 
-  float acc[4][8];
+  float acc[8][8];
 #pragma unroll
-  for (int i = 0; i < 4; ++i)
+  for (int i = 0; i < 8; ++i)
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
 
-  if (kb_start < kb_end) {
-    load_tile(0, kb_start);
-    __syncthreads();
+  const int preload = num_kb < (F32_STAGES - 1) ? num_kb : (F32_STAGES - 1);
+  for (int p = 0; p < preload; ++p) {
+    issue_tile(p, kb_start + p);
   }
 
-  for (int kb = kb_start; kb < kb_end; ++kb) {
-    const int cur = (kb - kb_start) & 1;
-    const int nxt = cur ^ 1;
-    if (kb + 1 < kb_end) {
-      load_tile(nxt, kb + 1);
+  for (int idx = 0; idx < num_kb; ++idx) {
+    const int cur = idx % F32_STAGES;
+    const int next_idx = idx + (F32_STAGES - 1);
+    if (next_idx < num_kb) {
+      issue_tile(next_idx % F32_STAGES, kb_start + next_idx);
+      cp_wait<F32_STAGES - 1>();
+    } else {
+      const int rem = num_kb - 1 - idx;
+      if (rem == 1) cp_wait<1>();
+      else cp_wait<0>();
     }
+    __syncthreads();
+
+    float4 a0_cur = *reinterpret_cast<const float4*>(&smA[cur][0][ty * 4]);
+    float4 a1_cur = *reinterpret_cast<const float4*>(&smA[cur][0][ty * 4 + 32]);
+    float4 b0_cur = *reinterpret_cast<const float4*>(&smB[cur][0][tx * 4]);
+    float4 b1_cur = *reinterpret_cast<const float4*>(&smB[cur][0][tx * 4 + 64]);
+
 #pragma unroll
     for (int k = 0; k < F32_BK; ++k) {
-      float4 a4 = *reinterpret_cast<const float4*>(&smA[cur][k][ty * 4]);
-      float4 b0 = *reinterpret_cast<const float4*>(&smB[cur][k][tx * 4]);
-      float4 b1 = *reinterpret_cast<const float4*>(&smB[cur][k][tx * 4 + 64]);
-      const float av[4] = {a4.x, a4.y, a4.z, a4.w};
+      float4 a0_nxt, a1_nxt, b0_nxt, b1_nxt;
+      if (k + 1 < F32_BK) {
+        a0_nxt = *reinterpret_cast<const float4*>(&smA[cur][k + 1][ty * 4]);
+        a1_nxt = *reinterpret_cast<const float4*>(&smA[cur][k + 1][ty * 4 + 32]);
+        b0_nxt = *reinterpret_cast<const float4*>(&smB[cur][k + 1][tx * 4]);
+        b1_nxt = *reinterpret_cast<const float4*>(&smB[cur][k + 1][tx * 4 + 64]);
+      }
+      const float av[8] = {a0_cur.x, a0_cur.y, a0_cur.z, a0_cur.w, a1_cur.x, a1_cur.y, a1_cur.z, a1_cur.w};
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        acc[i][0] = fmaf(av[i], b0.x, acc[i][0]);
-        acc[i][1] = fmaf(av[i], b0.y, acc[i][1]);
-        acc[i][2] = fmaf(av[i], b0.z, acc[i][2]);
-        acc[i][3] = fmaf(av[i], b0.w, acc[i][3]);
-        acc[i][4] = fmaf(av[i], b1.x, acc[i][4]);
-        acc[i][5] = fmaf(av[i], b1.y, acc[i][5]);
-        acc[i][6] = fmaf(av[i], b1.z, acc[i][6]);
-        acc[i][7] = fmaf(av[i], b1.w, acc[i][7]);
+      for (int i = 0; i < 8; ++i) {
+        acc[i][0] = fmaf(av[i], b0_cur.x, acc[i][0]);
+        acc[i][1] = fmaf(av[i], b0_cur.y, acc[i][1]);
+        acc[i][2] = fmaf(av[i], b0_cur.z, acc[i][2]);
+        acc[i][3] = fmaf(av[i], b0_cur.w, acc[i][3]);
+        acc[i][4] = fmaf(av[i], b1_cur.x, acc[i][4]);
+        acc[i][5] = fmaf(av[i], b1_cur.y, acc[i][5]);
+        acc[i][6] = fmaf(av[i], b1_cur.z, acc[i][6]);
+        acc[i][7] = fmaf(av[i], b1_cur.w, acc[i][7]);
+      }
+      if (k + 1 < F32_BK) {
+        a0_cur = a0_nxt;
+        a1_cur = a1_nxt;
+        b0_cur = b0_nxt;
+        b1_cur = b1_nxt;
       }
     }
     __syncthreads();
@@ -320,9 +367,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void wgrad_cond_f32_sm90(const _
   float* __restrict__ dst = args.partials + ((size_t)sk * 16 + tile_id) * 8192;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const int row = ty * 4 + i;
-    *reinterpret_cast<float4*>(dst + row * 128 + tx * 4) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-    *reinterpret_cast<float4*>(dst + row * 128 + tx * 4 + 64) = make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+    const int r0 = ty * 4 + i;
+    const int r1 = r0 + 32;
+    *reinterpret_cast<float4*>(dst + r0 * 128 + tx * 4) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    *reinterpret_cast<float4*>(dst + r0 * 128 + tx * 4 + 64) = make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+    *reinterpret_cast<float4*>(dst + r1 * 128 + tx * 4) = make_float4(acc[i + 4][0], acc[i + 4][1], acc[i + 4][2], acc[i + 4][3]);
+    *reinterpret_cast<float4*>(dst + r1 * 128 + tx * 4 + 64) = make_float4(acc[i + 4][4], acc[i + 4][5], acc[i + 4][6], acc[i + 4][7]);
   }
 }
 
