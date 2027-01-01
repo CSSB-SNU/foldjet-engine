@@ -25,7 +25,7 @@ def _ext():
     return load_extension(
         name="apnovo_step_v1",
         sources=[str(Path(__file__).with_name("step.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "86", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -39,7 +39,7 @@ def _mq_ext():
     return load_extension(
         name="apnovo_mq_v1",
         sources=[str(Path(__file__).with_name("mq.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "86", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -99,6 +99,6 @@ def gate_merge(o: torch.Tensor, p: torch.Tensor, gate: int) -> torch.Tensor:
 def prebuild(target):
     """The build of the denoiser step kernels (kernels/_prebuild.py, family ``apnovo_step``): one multi-arch extension (sm80 / sm90 / sm100); the model
     has no requirements row (``APNovoDenoiser`` takes a ``DenoiserInput``, not a tensor kwargs dict), so the list is fixed (``_prebuild.FIXED_LISTS``)."""
-    if target.arch in ("sm80", "sm90", "sm100"):
+    if target.arch in ("sm80", "sm86", "sm90", "sm100"):
         yield _ext
         yield _mq_ext

@@ -158,13 +158,24 @@ struct AttnArgs {
 };
 
 constexpr int kAttnBlocks = 264;  // 4-warp-block equivalents
-constexpr int kKStride = kD + 4;  // K rows padded to 36 floats: 16-byte rows, and the quarter-warp float4 reads of rows j.. j+7 cover all 32 banks
+constexpr int kKStrideBf = kD + 8;  // K rows padded to 40 bf16 (80 B: 16-byte aligned, avoids bank conflicts; <= 72 KiB at lk = 512 for sm_86 99 KiB opt-in limit)
+
+static int device_smem_optin() {
+  static int cache[16] = {};
+  int dev = 0;
+  AT_CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 16 && cache[dev] > 0) return cache[dev];
+  int lim = 0;
+  AT_CUDA_CHECK(cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < 16) cache[dev] = lim;
+  return lim;
+}
 
 template <typename KV, int NJ>
 __global__ void __launch_bounds__(256) attn_k(AttnArgs a) {
-  extern __shared__ __align__(16) float smem[];
-  float* ks = smem;                       // [lk][36]
-  float* vs = smem + a.lk * kKStride;     // [lk][32]
+  extern __shared__ __align__(16) __nv_bfloat16 smem[];
+  __nv_bfloat16* ks = smem;                       // [lk][40]
+  __nv_bfloat16* vs = smem + a.lk * kKStrideBf;   // [lk][32]
   const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
   const int h = blockIdx.y, b = blockIdx.z;
   const KV* kb = static_cast<const KV*>(a.k) + b * a.k_b + h * a.k_h;
@@ -187,33 +198,24 @@ __global__ void __launch_bounds__(256) attn_k(AttnArgs a) {
   if (first + wid < last) load_row(first + wid);
   const int nchunk = a.lk * (kD / 4);
   if constexpr (std::is_same<KV, float>::value) {
-    // the fp32 rows of the projection GEMM are copied asynchronously (everything in flight at once), then rounded to bfloat16 in shared memory by
-    // the thread that copied them
 #pragma unroll 4
     for (int idx = threadIdx.x; idx < nchunk; idx += blockDim.x) {
       const int j = idx / (kD / 4), c = idx % (kD / 4);
-      cp_async16(ks + j * kKStride + 4 * c, kb + (long)j * a.k_j + 4 * c, true);
-      cp_async16(vs + j * kD + 4 * c, vb + (long)j * a.v_j + 4 * c, true);
-    }
-    cp_commit();
-    cp_wait<0>();
-    for (int idx = threadIdx.x; idx < nchunk; idx += blockDim.x) {
-      const int j = idx / (kD / 4), c = idx % (kD / 4);
-      float4* kp = reinterpret_cast<float4*>(ks + j * kKStride + 4 * c);
-      float4* vp = reinterpret_cast<float4*>(vs + j * kD + 4 * c);
-      float4 x = *kp, y = *vp;
-      *kp = make_float4(bf(x.x), bf(x.y), bf(x.z), bf(x.w));
-      *vp = make_float4(bf(y.x), bf(y.y), bf(y.z), bf(y.w));
+      const float4 kf = *reinterpret_cast<const float4*>(kb + (long)j * a.k_j + 4 * c);
+      const float4 vf = *reinterpret_cast<const float4*>(vb + (long)j * a.v_j + 4 * c);
+      __nv_bfloat162* kp = reinterpret_cast<__nv_bfloat162*>(ks + j * kKStrideBf + 4 * c);
+      __nv_bfloat162* vp = reinterpret_cast<__nv_bfloat162*>(vs + j * kD + 4 * c);
+      kp[0] = __floats2bfloat162_rn(kf.x, kf.y);
+      kp[1] = __floats2bfloat162_rn(kf.z, kf.w);
+      vp[0] = __floats2bfloat162_rn(vf.x, vf.y);
+      vp[1] = __floats2bfloat162_rn(vf.z, vf.w);
     }
   } else {
 #pragma unroll 4
     for (int idx = threadIdx.x; idx < nchunk; idx += blockDim.x) {
       const int j = idx / (kD / 4), c = idx % (kD / 4);
-      float r[4];
-      load4(kb + (long)j * a.k_j + 4 * c, r);
-      *reinterpret_cast<float4*>(ks + j * kKStride + 4 * c) = make_float4(r[0], r[1], r[2], r[3]);
-      load4(vb + (long)j * a.v_j + 4 * c, r);
-      *reinterpret_cast<float4*>(vs + j * kD + 4 * c) = make_float4(r[0], r[1], r[2], r[3]);
+      *reinterpret_cast<uint2*>(ks + j * kKStrideBf + 4 * c) = *reinterpret_cast<const uint2*>(kb + (long)j * a.k_j + 4 * c);
+      *reinterpret_cast<uint2*>(vs + j * kD + 4 * c) = *reinterpret_cast<const uint2*>(vb + (long)j * a.v_j + 4 * c);
     }
   }
   __syncthreads();
@@ -231,15 +233,16 @@ __global__ void __launch_bounds__(256) attn_k(AttnArgs a) {
       const int j = lane + 32 * jj;
       float l = -INFINITY;
       if (j < a.lk) {
-        const float* kr = ks + j * kKStride;
+        const __nv_bfloat162* kr = reinterpret_cast<const __nv_bfloat162*>(ks + j * kKStrideBf);
         float acc = 0.f;
 #pragma unroll
         for (int c = 0; c < kD / 4; ++c) {
-          const float4 kk = reinterpret_cast<const float4*>(kr)[c];
-          acc = fmaf(q[4 * c], kk.x, acc);
-          acc = fmaf(q[4 * c + 1], kk.y, acc);
-          acc = fmaf(q[4 * c + 2], kk.z, acc);
-          acc = fmaf(q[4 * c + 3], kk.w, acc);
+          const float2 k0 = __bfloat1622float2(kr[2 * c]);
+          const float2 k1 = __bfloat1622float2(kr[2 * c + 1]);
+          acc = fmaf(q[4 * c], k0.x, acc);
+          acc = fmaf(q[4 * c + 1], k0.y, acc);
+          acc = fmaf(q[4 * c + 2], k1.x, acc);
+          acc = fmaf(q[4 * c + 3], k1.y, acc);
         }
         l = acc * a.scale + bj[jj];
         mx = fmaxf(mx, l);
@@ -264,7 +267,7 @@ __global__ void __launch_bounds__(256) attn_k(AttnArgs a) {
       const float w = lg[jj] * inv;
       const int jmax = min(32, a.lk - 32 * jj);
 #pragma unroll 8
-      for (int l = 0; l < jmax; ++l) acc = fmaf(__shfl_sync(0xffffffffu, w, l), vs[(32 * jj + l) * kD + lane], acc);
+      for (int l = 0; l < jmax; ++l) acc = fmaf(__shfl_sync(0xffffffffu, w, l), __bfloat162float(vs[(32 * jj + l) * kD + lane]), acc);
     }
     a.out[((long)b * a.lq + i) * a.heads * kD + h * kD + lane] = bf(acc) * sigm(g);
   }
@@ -273,7 +276,7 @@ __global__ void __launch_bounds__(256) attn_k(AttnArgs a) {
 template <typename KV, int NJ>
 void launch_attn
 (const AttnArgs& a, int batch) {
-  const size_t smem = (size_t)a.lk * (kKStride + kD) * sizeof(float);
+  const size_t smem = (size_t)a.lk * (kKStrideBf + kD) * sizeof(__nv_bfloat16);
   if (smem > 48 * 1024) AT_CUDA_CHECK(cudaFuncSetAttribute(attn_k<KV, NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
   // one design: 4-warp blocks of 4 rows (2 per SM). More rows: 8-warp blocks over ~kAttnBlocks tiles, so the K / V of a (b, h) are not restaged per 4 rows
   AttnArgs t = a;
@@ -490,6 +493,7 @@ bool launch_attn_tc_t(const AttnArgs& a, int batch) {
   static_assert(KS * 8 * NT * NCH <= kMaxKeys, "keys");
   if (a.lk != KS * 8 * NT * NCH || a.lq % (16 * MT)) return false;
   const size_t smem = (size_t)a.lk * kTS * 2 * sizeof(__nv_bfloat16) + (size_t)KS * MT * 16 * (2 + kCS) * sizeof(float);
+  if ((int)smem > device_smem_optin()) return false;
   if (smem > 48 * 1024) AT_CUDA_CHECK(cudaFuncSetAttribute(attn_tc_k<KS, NT, MT, NCH>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
   dim3 grid(a.lq / (16 * MT), a.heads, batch);
   attn_tc_k<KS, NT, MT, NCH><<<grid, KS * 32, smem, at::cuda::getCurrentCUDAStream()>>>(a);
