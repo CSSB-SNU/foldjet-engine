@@ -201,25 +201,28 @@ __global__ __launch_bounds__(128) void rowdot_k(const float* __restrict__ pair, 
 }
 
 // ----------------------------------------------------------------------------------------------------------------- logits + softmax
-// per (b, h, 16 queries): attn[b,h,q,:] = softmax_k(scale * (sw <q_s,k_s> + w (<q_p,k_p> - |q_p|^2/2 - |k_p|^2/2) + pairbias + b + mask)). FFMA.
+// per (b, h, 8 queries): attn[b,h,q,:] = softmax_k(scale * (sw <q_s,k_s> + w (<q_p,k_p> - |q_p|^2/2 - |k_p|^2/2) + pairbias + b + mask)). FFMA.
+// 8 queries/block (= 1 warp/query in softmax) halves dynamic smem vs 16 queries/block, fitting L <= 2048 within sm_86's 99 KB opt-in limit
+// and doubling/tripling SM occupancy at L >= 512.
 template <int H>
 __global__ __launch_bounds__(256) void logits_k(const float* __restrict__ qh, const float* __restrict__ kh, const float* __restrict__ bias,
                                                 const uint8_t* __restrict__ mask, const float* __restrict__ bb, const float* __restrict__ wraw,
                                                 float* __restrict__ attn, int L, float sw, float scale, float pw) {
-  const int q0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
+  constexpr int QB = 8;
+  const int q0 = blockIdx.x * QB, h = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
   const size_t bh = (size_t)b * H + h;
   extern __shared__ __align__(16) float sm[];
-  float* qs = sm;            // 16 * 28
-  float* qterm = qs + 16 * NFK;
-  float* mq = qterm + 16;
-  float* lg = mq + 16;       // 16 * L
+  float* qs = sm;             // QB * 28
+  float* qterm = qs + QB * NFK;
+  float* mq = qterm + QB;
+  float* lg = mq + QB;        // QB * L
   const float w = softplusf(wraw[h]) * pw;
-  for (int i = tid; i < 16 * NFK; i += 256) {
+  for (int i = tid; i < QB * NFK; i += 256) {
     const int q = i / NFK, j = i % NFK;
     qs[i] = q0 + q < L ? qh[(bh * L + q0 + q) * NFP + j] : 0.f;
   }
   __syncthreads();
-  if (tid < 16) {
+  if (tid < QB) {
     float qn = 0.f;
     for (int j = NC; j < NFK; ++j) qn += qs[tid * NFK + j] * qs[tid * NFK + j];
     qterm[tid] = -0.5f * w * qn;
@@ -240,7 +243,7 @@ __global__ __launch_bounds__(256) void logits_k(const float* __restrict__ qh, co
 #pragma unroll
     for (int j = NC; j < NFK; ++j) kn += kv[j] * kv[j];
 #pragma unroll
-    for (int q = 0; q < 16; ++q) {
+    for (int q = 0; q < QB; ++q) {
       if (q0 + q < L) {
         float ds = 0.f, dp = 0.f;
 #pragma unroll
@@ -256,8 +259,8 @@ __global__ __launch_bounds__(256) void logits_k(const float* __restrict__ qh, co
   }
   __syncthreads();
   const int lane = tid & 31, warp = tid >> 5;
-  for (int q = warp; q < 16; q += 8) {
-    if (q0 + q >= L) continue;
+  const int q = warp;
+  if (q0 + q < L) {
     float m = -FLT_MAX;
     for (int k = lane; k < L; k += 32) m = fmaxf(m, lg[q * L + k]);
     m = warp_max(m);
@@ -497,16 +500,17 @@ __global__ __launch_bounds__(256) void bwd_b0_k(const float* __restrict__ R, con
 }
 
 // ----------------------------------------------------------------------------------------------------------------- backward: dsoft
-// dl = scale * attn * (dattn - sum_k attn dattn), dattn = dattn_pair (in `dl` on entry) + d_res_v . vh. Per (b, h, 16 queries).
+// dl = scale * attn * (dattn - sum_k attn dattn), dattn = dattn_pair (in `dl` on entry) + d_res_v . vh. Per (b, h, 8 queries).
 template <int H>
 __global__ __launch_bounds__(256) void dsoft_k(const float* __restrict__ vh, const float* __restrict__ dres, const float* __restrict__ attn,
                                                float* __restrict__ dl, int L, float scale) {
-  const int q0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
+  constexpr int QB = 8;
+  const int q0 = blockIdx.x * QB, h = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
   const size_t bh = (size_t)b * H + h;
   extern __shared__ __align__(16) float sm[];
-  float* ds = sm;        // 16 * 40
-  float* lg = ds + 16 * NFV;  // 16 * L
-  for (int i = tid; i < 16 * NFV; i += 256) {
+  float* ds = sm;              // QB * 40
+  float* lg = ds + QB * NFV;   // QB * L
+  for (int i = tid; i < QB * NFV; i += 256) {
     const int q = i / NFV, j = i % NFV;
     ds[i] = q0 + q < L ? dres[(bh * L + q0 + q) * NFV + j] : 0.f;
   }
@@ -520,7 +524,7 @@ __global__ __launch_bounds__(256) void dsoft_k(const float* __restrict__ vh, con
       vv[4 * c] = x.x; vv[4 * c + 1] = x.y; vv[4 * c + 2] = x.z; vv[4 * c + 3] = x.w;
     }
 #pragma unroll
-    for (int q = 0; q < 16; ++q) {
+    for (int q = 0; q < QB; ++q) {
       if (q0 + q < L) {
         float a = 0.f;
 #pragma unroll
@@ -531,8 +535,8 @@ __global__ __launch_bounds__(256) void dsoft_k(const float* __restrict__ vh, con
   }
   __syncthreads();
   const int lane = tid & 31, warp = tid >> 5;
-  for (int q = warp; q < 16; q += 8) {
-    if (q0 + q >= L) continue;
+  const int q = warp;
+  if (q0 + q < L) {
     const float* arow = attn + (bh * L + q0 + q) * L;
     float d = 0.f;
     for (int k = lane; k < L; k += 32) d += arow[k] * lg[q * L + k];
@@ -728,8 +732,10 @@ void check_f32(const at::Tensor& t, const char* name) {
 }
 
 template <typename K>
-void set_smem(K kernel, size_t bytes) {
-  TORCH_CHECK(bytes <= 227 * 1024, "ipa_tc: needs ", bytes, " bytes of shared memory (the token axis is too long)");
+void set_smem(K kernel, size_t bytes, int device) {
+  int max_optin = 0;
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  TORCH_CHECK(bytes <= (size_t)max_optin, "ipa_tc: needs ", bytes, " bytes of shared memory (device limit ", max_optin, " bytes)");
   C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 
@@ -751,6 +757,7 @@ std::vector<at::Tensor> forward(at::Tensor proj, at::Tensor bq, at::Tensor bk, a
   TORCH_CHECK(mask.is_cuda() && mask.scalar_type() == at::kBool && mask.is_contiguous(), "ipa_tc: mask must be a contiguous bool tensor");
   const int B = (int)pair.size(0), L = (int)pair.size(1), DPv = (int)pair.size(3), NP = (int)proj.size(2);
   const at::cuda::CUDAGuard guard(proj.device());
+  const int dev = proj.device().index();
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto opt = proj.options();
   at::Tensor qh = at::empty({B, H, L, NFP}, opt), kh = at::empty({B, H, L, NFP}, opt), vh = at::empty({B, H, L, NFV}, opt);
@@ -765,19 +772,19 @@ std::vector<at::Tensor> forward(at::Tensor proj, at::Tensor bq, at::Tensor bk, a
                                               vh.data_ptr<float>(), NP, L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const size_t smr = (size_t)(2 * 16 + 4 * 16) * (DD + 4) * sizeof(float);
-    set_smem(rowdot_k<HH, DD>, smr);
+    set_smem(rowdot_k<HH, DD>, smr, dev);
     // the pair bias goes into `attn`'s storage and is overwritten in place by the softmax (each block reads and writes only its own rows)
     rowdot_k<HH, DD><<<dim3(cdiv(L, 256), L, B), 128, smr, stream>>>(pair.data_ptr<float>(), Wb.data_ptr<float>(), 0, attn.data_ptr<float>(), L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const size_t sml = (size_t)(16 * NFK + 32 + 16 * L) * sizeof(float);
-    set_smem(logits_k<HH>, sml);
-    logits_k<HH><<<dim3(cdiv(L, 16), HH, B), 256, sml, stream>>>(qh.data_ptr<float>(), kh.data_ptr<float>(), attn.data_ptr<float>(),
+    const size_t sml = (size_t)(8 * NFK + 16 + 8 * L) * sizeof(float);
+    set_smem(logits_k<HH>, sml, dev);
+    logits_k<HH><<<dim3(cdiv(L, 8), HH, B), 256, sml, stream>>>(qh.data_ptr<float>(), kh.data_ptr<float>(), attn.data_ptr<float>(),
                                                                 reinterpret_cast<const uint8_t*>(mask.data_ptr<bool>()), bb.data_ptr<float>(),
                                                                 wraw.data_ptr<float>(), attn.data_ptr<float>(), L, (float)sw, (float)scale, (float)pw);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     headgemm_k<NFV / 8, false><<<dim3(cdiv(L, 16), HH, B), 128, 0, stream>>>(attn.data_ptr<float>(), vh.data_ptr<float>(), rv.data_ptr<float>(), L, HH);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    set_smem(pairagg_k<HH, DD>, smpa);
+    set_smem(pairagg_k<HH, DD>, smpa, dev);
     pairagg_k<HH, DD><<<dim3(L, B), 256, smpa, stream>>>(attn.data_ptr<float>(), pair.data_ptr<float>(), feats.data_ptr<float>(), LY::DFEAT, LY::OFF_P, L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     epi_fwd_k<HH, DD><<<B * L, 192, 0, stream>>>(rv.data_ptr<float>(), R.data_ptr<float>(), t.data_ptr<float>(), feats.data_ptr<float>(),
@@ -794,6 +801,7 @@ std::vector<at::Tensor> backward(at::Tensor proj, at::Tensor bq, at::Tensor bk, 
   for (auto* x : {&proj, &bq, &bk, &bv, &pair, &Wb, &wraw, &R, &t, &qh, &kh, &vh, &attn, &feats, &rpg, &dfeats}) check_f32(*x, "input");
   const int B = (int)pair.size(0), L = (int)pair.size(1), DPv = (int)pair.size(3), NP = (int)proj.size(2);
   const at::cuda::CUDAGuard guard(proj.device());
+  const int dev = proj.device().index();
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto opt = proj.options();
   at::Tensor dl = at::empty({B, H, L, L}, opt), dres = at::empty({B, H, L, NFV}, opt), dRt = at::empty({B, L, 12}, opt);
@@ -811,13 +819,13 @@ std::vector<at::Tensor> backward(at::Tensor proj, at::Tensor bq, at::Tensor bk, 
                                                 dfeats.data_ptr<float>(), dres.data_ptr<float>(), dRt.data_ptr<float>(), L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const size_t smr = (size_t)(2 * 16 + 4 * 16) * (DD + 4) * sizeof(float);
-    set_smem(rowdot_k<HH, DD>, smr);
+    set_smem(rowdot_k<HH, DD>, smr, dev);
     rowdot_k<HH, DD><<<dim3(cdiv(L, 256), L, B), 128, smr, stream>>>(pair.data_ptr<float>(), dfeats.data_ptr<float>() + LY::OFF_P, LY::DFEAT,
                                                                     dl.data_ptr<float>(), L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const size_t smd = (size_t)(16 * NFV + 16 * L) * sizeof(float);
-    set_smem(dsoft_k<HH>, smd);
-    dsoft_k<HH><<<dim3(cdiv(L, 16), HH, B), 256, smd, stream>>>(vh.data_ptr<float>(), dres.data_ptr<float>(), attn.data_ptr<float>(), dl.data_ptr<float>(),
+    const size_t smd = (size_t)(8 * NFV + 8 * L) * sizeof(float);
+    set_smem(dsoft_k<HH>, smd, dev);
+    dsoft_k<HH><<<dim3(cdiv(L, 8), HH, B), 256, smd, stream>>>(vh.data_ptr<float>(), dres.data_ptr<float>(), attn.data_ptr<float>(), dl.data_ptr<float>(),
                                                                L, (float)scale);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const dim3 gg(cdiv(L, 16), HH, B);
@@ -825,12 +833,12 @@ std::vector<at::Tensor> backward(at::Tensor proj, at::Tensor bq, at::Tensor bk, 
     headgemm_k<NFP / 8, true><<<gg, 128, 0, stream>>>(dl.data_ptr<float>(), qh.data_ptr<float>(), dkr.data_ptr<float>(), L, HH);
     headgemm_k<NFV / 8, true><<<gg, 128, 0, stream>>>(attn.data_ptr<float>(), dres.data_ptr<float>(), dvr.data_ptr<float>(), L, HH);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    set_smem(pairagg_k<HH, DD>, smpa);
+    set_smem(pairagg_k<HH, DD>, smpa, dev);
     pairagg_k<HH, DD><<<dim3(L, B), 256, smpa, stream>>>(dl.data_ptr<float>(), pair.data_ptr<float>(), wpart.data_ptr<float>(), HH * DD, 0, L);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (need_dpair) {
       const size_t smp = (size_t)2 * 32 * (DD + 8) * sizeof(float);
-      set_smem(dpair_k<HH, DD>, smp);
+      set_smem(dpair_k<HH, DD>, smp, dev);
       dpair_k<HH, DD><<<dim3(cdiv(L, 64), L, B), 128, smp, stream>>>(attn.data_ptr<float>(), dl.data_ptr<float>(), dfeats.data_ptr<float>(),
                                                                     Wb.data_ptr<float>(), dpair.data_ptr<float>(), L);
       C10_CUDA_KERNEL_LAUNCH_CHECK();

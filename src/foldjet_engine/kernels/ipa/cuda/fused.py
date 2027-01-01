@@ -15,8 +15,9 @@ from foldjet_engine.kernels.ipa.cuda import fused_ext
 #: ``(n_head, d_pair)`` pairs the kernels are instantiated for, and the fixed per-head widths of AF2-Multimer.
 SUPPORTED_SHAPES = ((12, 128), (4, 32))
 D_HIDDEN, D_VALUE, N_POINT_QK, N_POINT_V = 16, 16, 4, 8
-#: The key-side backward kernel holds a head's query features and read-out gradients (68 floats a token) in shared memory.
-MAX_LENGTH = 700
+#: ``logits_k`` and ``dsoft_k`` hold 8 query rows of logits in shared memory: at L=2048, ``(8 * 40 + 8 * 2048) * 4 = 66.8 KB``,
+#: fitting within both H100 (227 KB) and RTX A5000 / A6000 sm_86 (99 KB) dynamic shared memory limits and matching ``ipa_attention.cu``.
+MAX_LENGTH = 2048
 
 
 def supported(n_head: int, d_pair: int, d_hidden: int, d_value: int, n_point_qk: int, n_point_v: int, length: int) -> str | None:
