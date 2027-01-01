@@ -648,7 +648,9 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_h16_sm90(
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // dQ and dbias for S > 512 (L = 768, 1024, ...), FP16 operands + FP16 score + ex2.approx.f16x2
-// QR=8 (keeps dBias TMA reduce-add traffic minimal), NB=4 bias ring, flush() overlapped inside G(0)+M(RW-1) Tensor Core window.
+// QR=8 (keeps dBias TMA reduce-add traffic minimal), NB=4 bias ring, RN=4 KV ring (power-of-2, 0B spill),
+// 4-warp decoupled TMA producer (b / w0 / w1 / db), per-(w,r) Q/dO barriers overlapping next-g loads with j=KS-1,
+// p-outer CTA order (keeps active dBias slabs <= 26 MB in L2 for L=768) + selective L2 evict_first on Q/dO only (K/V reuse 12x in L2).
 namespace q8r {
 constexpr int BQ = 64, BK = 64, NB = 4, RW = 4, QR = 2 * RW, RN = 4, NDB = 2;
 constexpr int QT = BQ * D * 2, KT = BK * D * 2, BT = BQ * BK * 2, DBT = 64 * 64 * 4;
@@ -659,7 +661,7 @@ static_assert(SMEM <= 232448, "q8r smem");
 }  // namespace q8r
 
 __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
-    int N, int H, int S, int ntasks, int P, int fresh, int l2h, long slabrows, float scl, float scale,
+    int N, int H, int S, int ntasks, int P, int tiles_per_p, int fresh, int l2h, long slabrows, float scl, float scale,
     const __grid_constant__ CUtensorMap qmap,
     const __grid_constant__ CUtensorMap dmap,
     const __grid_constant__ CUtensorMap kmap,
@@ -676,67 +678,79 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
   auto sK = [&](int w, int ks) { return base + OKV + (w * RN + ks) * 2 * KT; };
   auto sDB = [&](int sl) { return base + ODB + sl * DBT; };
   auto bar = [&](int k) { return base + 8 * k; };
-  const uint32_t qf = bar(0), qe = bar(1);
-  auto kf = [&](int w, int ks) { return bar(2 + w * RN + ks); };
-  auto ke = [&](int w, int ks) { return bar(10 + w * RN + ks); };
-  auto bf = [&](int st) { return bar(18 + st); };
-  auto be = [&](int st) { return bar(22 + st); };
-  auto dbx = [&](int sl) { return bar(26 + sl); };
-  auto dbf = [&](int sl) { return bar(28 + sl); };
-  auto dbe = [&](int sl) { return bar(30 + sl); };
+  auto qf = [&](int w) { return bar(2 + w); };                              // 2..3 (base + 8 + 8*wg, non-negative offset)
+  auto qe = [&](int w) { return bar(4 + w); };                              // 4..5
+  auto kf = [&](int w, int ks) { return bar(6 + w * RN + ks); };            // 6..13
+  auto ke = [&](int w, int ks) { return bar(14 + w * RN + ks); };           // 14..21
+  auto bf = [&](int st) { return bar(22 + st); };                           // 22..25
+  auto be = [&](int st) { return bar(26 + st); };                           // 26..29
+  auto dbx = [&](int sl) { return bar(30 + sl); };                          // 30..31
+  auto dbf = [&](int sl) { return bar(32 + sl); };                          // 32..33
+  auto dbe = [&](int sl) { return bar(34 + sl); };                          // 34..35
   const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
-    auto init = [&](uint32_t b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(b), "r"(c) : "memory"); };
-    init(qf, 1); init(qe, 8);
-    for (int w = 0; w < 2; ++w)
-      for (int s = 0; s < RN; ++s) { init(kf(w, s), 1); init(ke(w, s), 4); }
-    for (int s = 0; s < NB; ++s) { init(bf(s), 1); init(be(s), 8); }
-    for (int s = 0; s < NDB; ++s) { init(dbx(s), 4); init(dbf(s), 4); init(dbe(s), 1); }
+    uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (base - sa(raw)));
+    for (int w = 0; w < 2; ++w) {
+      bar_init(bars + 2 + w, 1);
+      bar_init(bars + 4 + w, 4);
+      for (int s = 0; s < RN; ++s) { bar_init(bars + 6 + w * RN + s, 1); bar_init(bars + 14 + w * RN + s, 4); }
+    }
+    for (int s = 0; s < NB; ++s) { bar_init(bars + 22 + s, 1); bar_init(bars + 26 + s, 8); }
+    for (int s = 0; s < NDB; ++s) { bar_init(bars + 30 + s, 4); bar_init(bars + 32 + s, 4); bar_init(bars + 34 + s, 1); }
     bar_init_fence();
   }
   __syncthreads();
   auto decode = [&](int c, int& b, int& h, int& qt, int& g0, int& g1, int& p) {
-    const int tile = c / P; p = c % P;
+    p = c / tiles_per_p;
+    const int tile = c - p * tiles_per_p;
     qt = tile % QTILES; int r = tile / QTILES; h = r % H; b = r / H;
     g0 = (int)((long)p * NG / P); g1 = (int)((long)(p + 1) * NG / P);
   };
   auto row0 = [&](int b, int n) -> int { n = min(n, N - 1); return (b * N + n) * S; };
 
   if (wg == 0) {
-    reg_dealloc<40>();
+    reg_dealloc<48>();
     if (tid == 0) {
       prefetch_map(&qmap); prefetch_map(&dmap); prefetch_map(&kmap); prefetch_map(&vmap); prefetch_map(&bmap); prefetch_map(&dbmap);
     }
     fjepdl::wait();
-    if (tid == 0) {
+    if (tid == 0 || tid == 64) {
+      const int pw = tid == 64 ? 1 : 0;
       const uint64_t pf_ = l2_pol_first(); (void)pf_;
-      int lt = 0, bs = 0, bph = 0, ks = 0, kph = 0;
+      int lt = 0, ks = 0, kph = 0;
       for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
         int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
         for (int g = g0; g < g1; ++g, ++lt) {
-          wait(qe, (lt & 1) ^ 1);
-          expect_tx(qf, QR * 2 * QT);
-          for (int w = 0; w < 2; ++w)
+          wait(qe(pw), (lt & 1) ^ 1);
+          expect_tx(qf(pw), RW * 2 * QT);
+          for (int r = 0; r < RW; ++r) {
+            const int rw = row0(b, g * QR + RW * pw + r);
+            LDQ(&qmap, sQ(pw, r), qf(pw), h * D, rw + qt * BQ);
+            LDQ(&dmap, sQ(pw, r) + QT, qf(pw), h * D, rw + qt * BQ);
+          }
+          for (int j = 0; j < KS; ++j) {
             for (int r = 0; r < RW; ++r) {
-              const int rw = row0(b, g * QR + RW * w + r);
-              LDQ(&qmap, sQ(w, r), qf, h * D, rw + qt * BQ);
-              LDQ(&dmap, sQ(w, r) + QT, qf, h * D, rw + qt * BQ);
+              const int rw = row0(b, g * QR + RW * pw + r);
+              wait(ke(pw, ks), kph ^ 1);
+              expect_tx(kf(pw, ks), 2 * KT);
+              LDQ(&kmap, sK(pw, ks), kf(pw, ks), h * D, rw + j * BK);
+              LDQ(&vmap, sK(pw, ks) + KT, kf(pw, ks), h * D, rw + j * BK);
+              if (++ks == RN) { ks = 0; kph ^= 1; }
             }
+          }
+        }
+      }
+    } else if (tid == 96) {
+      const uint64_t pf_ = l2_pol_first(); (void)pf_;
+      int bs = 0, bph = 0;
+      for (int t = blockIdx.x; t < ntasks; t += gridDim.x) {
+        int b, h, qt, g0, g1, p; decode(t, b, h, qt, g0, g1, p);
+        for (int g = g0; g < g1; ++g) {
           for (int j = 0; j < KS; ++j) {
             wait(be(bs), bph ^ 1);
             expect_tx(bf(bs), BT);
             LDQ(&bmap, base + OB + bs * BT, bf(bs), j * BK, (b * H + h) * S + qt * BQ);
             if (++bs == NB) { bs = 0; bph ^= 1; }
-            for (int r = 0; r < RW; ++r) {
-              for (int w = 0; w < 2; ++w) {
-                const int rw = row0(b, g * QR + RW * w + r);
-                wait(ke(w, ks), kph ^ 1);
-                expect_tx(kf(w, ks), 2 * KT);
-                LDQ(&kmap, sK(w, ks), kf(w, ks), h * D, rw + j * BK);
-                LDQ(&vmap, sK(w, ks) + KT, kf(w, ks), h * D, rw + j * BK);
-              }
-              if (++ks == RN) { ks = 0; kph ^= 1; }
-            }
           }
         }
       }
@@ -773,7 +787,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
     return;
   }
 
-  reg_alloc<232>();
+  reg_alloc<224>();
   fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4, x7 = lane & 7;
@@ -869,7 +883,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
       }
 #pragma unroll
       for (int i = 0; i < 16; ++i) db_h[i] = 0u;
-      wait(qf, lt & 1);
+      wait(qf(w), lt & 1);
       G(0);
       wg_wait<0>();
       fence_regs(s_h); fence_regs(dp_h);
@@ -884,7 +898,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
           fence_regs(s_h); fence_regs(dp_h);
           if (j == KS - 1 && r == RW - 1) {
             __syncwarp();
-            if (lane == 0) arrive(qe);
+            if (lane == 0) arrive(qe(w));
           }
           X(r);
           wg_wait<0>();
@@ -1137,7 +1151,7 @@ torch::Tensor triattn_bwd_q_h16(torch::Tensor q, torch::Tensor k, torch::Tensor 
   if (!attr8r) { C10_CUDA_CHECK(cudaFuncSetAttribute(triattn_bwd_q8r_h16_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, q8r::SMEM)); attr8r = true; }
   C10_CUDA_CHECK(fjepdl::launch(bwd_pdl_on(S), triattn_bwd_q8r_h16_sm90, dim3((int)std::min<long>(nt8, sms0)), dim3(q8r::THREADS), q8r::SMEM,
                                 at::cuda::getCurrentCUDAStream(),
-                                (int)N, (int)H, (int)S, (int)nt8, (int)P8, (fresh || flip) ? 1 : 0, (int)l2h, (long)(B * H * S),
+                                (int)N, (int)H, (int)S, (int)nt8, (int)P8, (int)tiles8, (fresh || flip) ? 1 : 0, (int)l2h, (long)(B * H * S),
                                 (float)(scale * 1.4426950408889634), (float)scale, qm8, dm8, km8, vm8, bm8, dbm8,
                                 lse.data_ptr<float>(), delta.data_ptr<float>(), bf16p(dq), (long)dq.stride(2)));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
