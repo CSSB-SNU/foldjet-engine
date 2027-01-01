@@ -306,9 +306,6 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
     float gs0 = 0.f, gx0 = 0.f, gs1 = 0.f, gx1 = 0.f;
     const __nv_bfloat16 e0 = sdb[(j0 + 2 * q) * H + r], e1 = sdb[(j0 + 2 * q + 1) * H + r], e2 = sdb[(j0 + 2 * q + 8) * H + r], e3 = sdb[(j0 + 2 * q + 9) * H + r];
     const uint32_t bdb0 = pack2(__bfloat162float(e0), __bfloat162float(e1)), bdb1 = pack2(__bfloat162float(e2), __bfloat162float(e3));
-    // Row sums of g = dzn gamma without forming dzn: sum_d g = sum_h db_h c_h with c_h = sum_d gamma_d Wb[h][d] (constant), and
-    // sum_d g xhat = rs sum_h db_h (a_h - mean c_h) with a_h = sum_d x_d P[h][d], P = gamma Wb (fp32, split hi + lo into two bf16
-    // operands: the x operand is exact bf16, so the product error is ~2^-17).  a is a [16 rows x 8 heads] mma over the x tile.
     {
       float ca[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -327,42 +324,36 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
     }
     __syncwarp();
     gs0 = qsum(gs0) * (1.f / DZ); gx0 = qsum(gx0) * (1.f / DZ); gs1 = qsum(gs1) * (1.f / DZ); gx1 = qsum(gx1) * (1.f / DZ);
-    // pass B (per d-half): dz into the x tile
+    // pass B (per d-half): dz into the x tile (0B spill!)
 #pragma unroll
-    for (int pass = 1; pass < 2; ++pass) {
+    for (int hf = 0; hf < DZ / 64; ++hf) {
+      float dzn[8][4];
 #pragma unroll
-      for (int hf = 0; hf < DZ / 64; ++hf) {
-        float dzn[8][4];
+      for (int t = 0; t < 8; ++t) { const int nt = hf * 8 + t; dzn[t][0] = dzn[t][1] = dzn[t][2] = dzn[t][3] = 0.f; mma_bf16(dzn[t], adb, wbt2[(nt * 8 + r) * 4 + q], 0u); }
 #pragma unroll
-        for (int t = 0; t < 8; ++t) { const int nt = hf * 8 + t; dzn[t][0] = dzn[t][1] = dzn[t][2] = dzn[t][3] = 0.f; mma_bf16(dzn[t], adb, wbt2[(nt * 8 + r) * 4 + q], 0u); }
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-          const int ks = hf * 4 + kk, col = 16 * ks + 2 * q;
-          uint32_t a[4]; ldm_a(tile, ks, lane, a);
-          const float2 x0 = unpack2(a[0]), x1 = unpack2(a[1]), x2 = unpack2(a[2]), x3 = unpack2(a[3]);
-          const float2 g0 = *reinterpret_cast<const float2*>(sg + col), g1 = *reinterpret_cast<const float2*>(sg + col + 8);
-          const float xa = (x0.x - m0) * rs0, xb = (x0.y - m0) * rs0, xc = (x2.x - m0) * rs0, xd = (x2.y - m0) * rs0;   // row r
-          const float xe = (x1.x - m1) * rs1, xf = (x1.y - m1) * rs1, xg = (x3.x - m1) * rs1, xhh = (x3.y - m1) * rs1;  // row r+8
-          {                                                             // M^T[d][h] += xhat^T . db: the bf16 xhat
-                                                                        // fragment, transposed in registers
-            uint32_t at[4];
-            const uint32_t p0 = pack2(xa, xb), p1 = pack2(xe, xf), p2 = pack2(xc, xd), p3 = pack2(xg, xhh);
-            asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[0]) : "r"(p0));
-            asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[1]) : "r"(p2));
-            asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[2]) : "r"(p1));
-            asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[3]) : "r"(p3));
-            mma_bf16(cm[ks], at, bdb0, bdb1);
-          }
-          const float* d0 = dzn[2 * kk]; const float* d1 = dzn[2 * kk + 1];
-          const float ga = d0[0] * g0.x, gb = d0[1] * g0.y, gc = d1[0] * g1.x, gd = d1[1] * g1.y;
-          const float ge = d0[2] * g0.x, gf = d0[3] * g0.y, gg = d1[2] * g1.x, gh = d1[3] * g1.y;
-          {
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r, 2 * ks) + 4 * q), "r"(pack2(rs0 * (ga - gs0 - xa * gx0), rs0 * (gb - gs0 - xb * gx0))) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r + 8, 2 * ks) + 4 * q), "r"(pack2(rs1 * (ge - gs1 - xe * gx1), rs1 * (gf - gs1 - xf * gx1))) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r, 2 * ks + 1) + 4 * q), "r"(pack2(rs0 * (gc - gs0 - xc * gx0), rs0 * (gd - gs0 - xd * gx0))) : "memory");
-            asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r + 8, 2 * ks + 1) + 4 * q), "r"(pack2(rs1 * (gg - gs1 - xg * gx1), rs1 * (gh - gs1 - xhh * gx1))) : "memory");
-          }
+      for (int kk = 0; kk < 4; ++kk) {
+        const int ks = hf * 4 + kk, col = 16 * ks + 2 * q;
+        uint32_t a[4]; ldm_a(tile, ks, lane, a);
+        const float2 x0 = unpack2(a[0]), x1 = unpack2(a[1]), x2 = unpack2(a[2]), x3 = unpack2(a[3]);
+        const float2 g0 = *reinterpret_cast<const float2*>(sg + col), g1 = *reinterpret_cast<const float2*>(sg + col + 8);
+        const float xa = (x0.x - m0) * rs0, xb = (x0.y - m0) * rs0, xc = (x2.x - m0) * rs0, xd = (x2.y - m0) * rs0;   // row r
+        const float xe = (x1.x - m1) * rs1, xf = (x1.y - m1) * rs1, xg = (x3.x - m1) * rs1, xhh = (x3.y - m1) * rs1;  // row r+8
+        {
+          uint32_t at[4];
+          const uint32_t p0 = pack2(xa, xb), p1 = pack2(xe, xf), p2 = pack2(xc, xd), p3 = pack2(xg, xhh);
+          asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[0]) : "r"(p0));
+          asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[1]) : "r"(p2));
+          asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[2]) : "r"(p1));
+          asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(at[3]) : "r"(p3));
+          mma_bf16(cm[ks], at, bdb0, bdb1);
         }
+        const float* d0 = dzn[2 * kk]; const float* d1 = dzn[2 * kk + 1];
+        const float ga = d0[0] * g0.x, gb = d0[1] * g0.y, gc = d1[0] * g1.x, gd = d1[1] * g1.y;
+        const float ge = d0[2] * g0.x, gf = d0[3] * g0.y, gg = d1[2] * g1.x, gh = d1[3] * g1.y;
+        asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r, 2 * ks) + 4 * q), "r"(pack2(rs0 * (ga - gs0 - xa * gx0), rs0 * (gb - gs0 - xb * gx0))) : "memory");
+        asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r + 8, 2 * ks) + 4 * q), "r"(pack2(rs1 * (ge - gs1 - xe * gx1), rs1 * (gf - gs1 - xf * gx1))) : "memory");
+        asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r, 2 * ks + 1) + 4 * q), "r"(pack2(rs0 * (gc - gs0 - xc * gx0), rs0 * (gd - gs0 - xd * gx0))) : "memory");
+        asm volatile("st.shared.b32 [%0], %1;\n" :: "r"(tile + tile_off(r + 8, 2 * ks + 1) + 4 * q), "r"(pack2(rs1 * (gg - gs1 - xg * gx1), rs1 * (gh - gs1 - xhh * gx1))) : "memory");
       }
     }
     __syncwarp();
@@ -377,18 +368,25 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
   }
   cp_wait<0>();
   // ---- block reductions: M^T (as acc[h][d]) ----
-  // Warp by warp in a fixed order (a float atomicAdd would make the sum depend on which warp arrives first): within a warp every
-  // (h, d) element is held by exactly one lane, so the read-modify-write below is race-free.
-  for (int w = 0; w < NWARP; ++w) {
-    if (warp == w) {
+  // Reuse the dead tile ring for fixed-order parallel warp partials (replaces 8 serial __syncthreads() with 2!).
+  __syncthreads();
+  float* warp_partials = reinterpret_cast<float*>(tiles);
+  {
+    float* p = warp_partials + warp * H * DZ;
 #pragma unroll
-      for (int mt = 0; mt < KS_; ++mt) {
-        acc[(2 * q) * DZ + 16 * mt + r] += cm[mt][0]; acc[(2 * q + 1) * DZ + 16 * mt + r] += cm[mt][1];
-        acc[(2 * q) * DZ + 16 * mt + r + 8] += cm[mt][2]; acc[(2 * q + 1) * DZ + 16 * mt + r + 8] += cm[mt][3];
-      }
+    for (int mt = 0; mt < KS_; ++mt) {
+      p[(2 * q) * DZ + 16 * mt + r] = cm[mt][0]; p[(2 * q + 1) * DZ + 16 * mt + r] = cm[mt][1];
+      p[(2 * q) * DZ + 16 * mt + r + 8] = cm[mt][2]; p[(2 * q + 1) * DZ + 16 * mt + r + 8] = cm[mt][3];
     }
-    __syncthreads();
   }
+  __syncthreads();
+  for (int k = tid; k < H * DZ; k += THREADS) {
+    float value = 0.f;
+#pragma unroll
+    for (int w = 0; w < NWARP; ++w) value += warp_partials[w * H * DZ + k];
+    acc[k] = value;
+  }
+  __syncthreads();
   // dWb[h][d] = gamma[d] M[h][d] + beta[d] S[h];  dgamma[d] = sum_h Wb[h][d] M[h][d];  dbeta[d] = sum_h Wb[h][d] S[h]
   const float* S = acc + H * DZ + DZ;
   for (int k = tid; k < H * DZ; k += THREADS) { const int h = k / DZ, d = k - h * DZ; PWB[(long)i * H * DZ + k] = sg[d] * acc[k] + sg[DZ + d] * S[h]; }

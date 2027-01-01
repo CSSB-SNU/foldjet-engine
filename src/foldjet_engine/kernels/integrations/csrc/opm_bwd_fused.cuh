@@ -508,9 +508,16 @@ struct Params {
   int N, S, tilesOut, tilesIn, splitsK;
 };
 
-// Unified Zero-dO dA / dB kernel on prescaled dzp: 0 SMEM bank conflicts, 0B spill, overlapped kh=1 mmaN64_tn + next-tile mmaN256!
+struct DualParams {
+  Params side[2];
+};
+
+// Unified Zero-dO dual-side (dA + dB) kernel on prescaled dzp:
+// 1 launch for both sides eliminates tail wave quantization (L=384: 384 half-CTAs = 2.91 waves vs 2x 0.73 waves)
+// and eliminates split-K reduction at L=768 (384 full-CTAs = 2.91 waves, 0 reduce kernels, 0 part_side HBM!).
 template <int NS_STEPS>
-__global__ void __launch_bounds__(384) opm_bwd_dside_kernel(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384) opm_bwd_dside_dual_kernel(const __grid_constant__ DualParams dp) {
+  const Params& p = dp.side[blockIdx.z];
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sW = sm + W_O;
   uint8_t* sDZ = sm + DZ_O;
@@ -712,10 +719,10 @@ __global__ void __launch_bounds__(384) opm_bwd_dside_kernel(const __grid_constan
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int s0 = ks * 64 + nt * 8 + tig * 2;
-        p.out_bf16[(int64_t)(s0 + 0) * rowStride + col0] = __float2bfloat16_rn(accSide[ks][nt * 4 + 0]);
-        p.out_bf16[(int64_t)(s0 + 1) * rowStride + col0] = __float2bfloat16_rn(accSide[ks][nt * 4 + 1]);
-        p.out_bf16[(int64_t)(s0 + 0) * rowStride + col1] = __float2bfloat16_rn(accSide[ks][nt * 4 + 2]);
-        p.out_bf16[(int64_t)(s0 + 1) * rowStride + col1] = __float2bfloat16_rn(accSide[ks][nt * 4 + 3]);
+        *reinterpret_cast<__nv_bfloat162*>(p.out_bf16 + (int64_t)(s0 + 0) * rowStride + col0) =
+            __floats2bfloat162_rn(accSide[ks][nt * 4 + 0], accSide[ks][nt * 4 + 2]);
+        *reinterpret_cast<__nv_bfloat162*>(p.out_bf16 + (int64_t)(s0 + 1) * rowStride + col0) =
+            __floats2bfloat162_rn(accSide[ks][nt * 4 + 1], accSide[ks][nt * 4 + 3]);
       }
     }
   } else {
@@ -725,10 +732,10 @@ __global__ void __launch_bounds__(384) opm_bwd_dside_kernel(const __grid_constan
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int s0 = ks * 64 + nt * 8 + tig * 2;
-        partBase[(int64_t)(s0 + 0) * rowStride + col0] = accSide[ks][nt * 4 + 0];
-        partBase[(int64_t)(s0 + 1) * rowStride + col0] = accSide[ks][nt * 4 + 1];
-        partBase[(int64_t)(s0 + 0) * rowStride + col1] = accSide[ks][nt * 4 + 2];
-        partBase[(int64_t)(s0 + 1) * rowStride + col1] = accSide[ks][nt * 4 + 3];
+        *reinterpret_cast<float2*>(partBase + (int64_t)(s0 + 0) * rowStride + col0) =
+            make_float2(accSide[ks][nt * 4 + 0], accSide[ks][nt * 4 + 2]);
+        *reinterpret_cast<float2*>(partBase + (int64_t)(s0 + 1) * rowStride + col0) =
+            make_float2(accSide[ks][nt * 4 + 1], accSide[ks][nt * 4 + 3]);
       }
     }
   }
@@ -803,8 +810,11 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
   const int tilesOut = (int)(N / 16);
   const int tilesIn = (int)(N / 8);
   const int base_ctas = tilesOut * dside::GROUPS;
-  // Wave-balancing split-K: 384 CTAs (2.91 waves) at L=768, 96 CTAs (1 wave, no reduction!) at L=384
-  int splitsK = (tilesIn >= 96 && base_ctas < 264) ? 2 : 1;
+  // Dual-side wave-balancing:
+  //   L=768: 2 * 192 = 384 CTAs (2.91 waves, splitsK=1 -> 0 reduce, 0 part_side HBM!)
+  //   L=384: 2 * 96 * 2 = 384 CTAs (2.91 waves of 0.5x -> 1.50x vs 2.00x wave time!)
+  //   L=256: 2 * 64 * 2 = 256 CTAs (1.94 waves of 0.5x -> 1.00x vs 2.00x wave time!)
+  const int splitsK = (base_ctas * 2 < 264 && tilesIn >= 32) ? 2 : 1;
 
   auto dA = torch::empty({S, N * 32}, bf_opt);
   auto dB = torch::empty({S, N * 32}, bf_opt);
@@ -813,60 +823,51 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
       reinterpret_cast<const uint4*>(wot.data_ptr()), reinterpret_cast<uint4*>(wot_ec.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-  torch::Tensor part_side;
-  if (splitsK > 1) part_side = torch::empty({(long)splitsK, S, N * 32}, fp_opt);
+  torch::Tensor part_A, part_B;
+  if (splitsK > 1) {
+    part_A = torch::empty({(long)splitsK, S, N * 32}, fp_opt);
+    part_B = torch::empty({(long)splitsK, S, N * 32}, fp_opt);
+  }
 
   static bool dside_attr = false;
   if (!dside_attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dside::opm_bwd_dside_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, dside::SMEM));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dside::opm_bwd_dside_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, dside::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dside::opm_bwd_dside_dual_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, dside::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dside::opm_bwd_dside_dual_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, dside::SMEM));
     dside_attr = true;
   }
 
-  // 1. dA
+  // 1 & 2. Fused dual-side dA + dB in a single wave-balanced kernel launch
   {
-    dside::Params sp{};
-    enc3(&sp.mW, wot.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
-    enc4(&sp.mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {(uint64_t)N * 256, 256, 128}, {64, 8, 8, 2});
-    enc2(&sp.mR, bt.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
-    sp.out_bf16 = reinterpret_cast<__nv_bfloat16*>(dA.data_ptr<at::BFloat16>());
-    sp.out_part = splitsK > 1 ? part_side.data_ptr<float>() : nullptr;
-    sp.N = (int)N; sp.S = (int)S; sp.tilesOut = tilesOut; sp.tilesIn = tilesIn; sp.splitsK = splitsK;
-    if (S == 64) {
-      dside::opm_bwd_dside_kernel<1><<<dim3(base_ctas, splitsK), 384, dside::SMEM, stream>>>(sp);
-    } else {
-      dside::opm_bwd_dside_kernel<2><<<dim3(base_ctas, splitsK), 384, dside::SMEM, stream>>>(sp);
-    }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (splitsK > 1) {
-      const int64_t nelem = S * N * 32;
-      const int blocks = (int)((nelem / 4 + 255) / 256);
-      reduce_side_bf16_kernel<<<blocks, 256, 0, stream>>>(
-          part_side.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dA.data_ptr<at::BFloat16>()), splitsK, nelem);
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-  }
+    dside::DualParams dp{};
+    // side[0]: dA
+    enc3(&dp.side[0].mW, wot.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
+    enc4(&dp.side[0].mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {(uint64_t)N * 256, 256, 128}, {64, 8, 8, 2});
+    enc2(&dp.side[0].mR, bt.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
+    dp.side[0].out_bf16 = reinterpret_cast<__nv_bfloat16*>(dA.data_ptr<at::BFloat16>());
+    dp.side[0].out_part = splitsK > 1 ? part_A.data_ptr<float>() : nullptr;
+    dp.side[0].N = (int)N; dp.side[0].S = (int)S; dp.side[0].tilesOut = tilesOut; dp.side[0].tilesIn = tilesIn; dp.side[0].splitsK = splitsK;
 
-  // 2. dB
-  {
-    dside::Params sp{};
-    enc3(&sp.mW, wot_ec.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
-    enc4(&sp.mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {256, (uint64_t)N * 256, 128}, {64, 8, 8, 2});
-    enc2(&sp.mR, a2.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
-    sp.out_bf16 = reinterpret_cast<__nv_bfloat16*>(dB.data_ptr<at::BFloat16>());
-    sp.out_part = splitsK > 1 ? part_side.data_ptr<float>() : nullptr;
-    sp.N = (int)N; sp.S = (int)S; sp.tilesOut = tilesOut; sp.tilesIn = tilesIn; sp.splitsK = splitsK;
+    // side[1]: dB
+    enc3(&dp.side[1].mW, wot_ec.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
+    enc4(&dp.side[1].mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {256, (uint64_t)N * 256, 128}, {64, 8, 8, 2});
+    enc2(&dp.side[1].mR, a2.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
+    dp.side[1].out_bf16 = reinterpret_cast<__nv_bfloat16*>(dB.data_ptr<at::BFloat16>());
+    dp.side[1].out_part = splitsK > 1 ? part_B.data_ptr<float>() : nullptr;
+    dp.side[1].N = (int)N; dp.side[1].S = (int)S; dp.side[1].tilesOut = tilesOut; dp.side[1].tilesIn = tilesIn; dp.side[1].splitsK = splitsK;
+
     if (S == 64) {
-      dside::opm_bwd_dside_kernel<1><<<dim3(base_ctas, splitsK), 384, dside::SMEM, stream>>>(sp);
+      dside::opm_bwd_dside_dual_kernel<1><<<dim3(base_ctas, splitsK, 2), 384, dside::SMEM, stream>>>(dp);
     } else {
-      dside::opm_bwd_dside_kernel<2><<<dim3(base_ctas, splitsK), 384, dside::SMEM, stream>>>(sp);
+      dside::opm_bwd_dside_dual_kernel<2><<<dim3(base_ctas, splitsK, 2), 384, dside::SMEM, stream>>>(dp);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (splitsK > 1) {
       const int64_t nelem = S * N * 32;
       const int blocks = (int)((nelem / 4 + 255) / 256);
       reduce_side_bf16_kernel<<<blocks, 256, 0, stream>>>(
-          part_side.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dB.data_ptr<at::BFloat16>()), splitsK, nelem);
+          part_A.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dA.data_ptr<at::BFloat16>()), splitsK, nelem);
+      reduce_side_bf16_kernel<<<blocks, 256, 0, stream>>>(
+          part_B.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(dB.data_ptr<at::BFloat16>()), splitsK, nelem);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   }

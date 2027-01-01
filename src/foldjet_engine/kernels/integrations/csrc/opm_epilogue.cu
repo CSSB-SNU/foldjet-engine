@@ -731,28 +731,71 @@ __device__ __forceinline__ void mma_m64n136k16_mn(uint64_t da, uint64_t db, floa
 // the normalized rows and stacked weights from shared memory; the output is
 // transposed there so each global store spans contiguous MSA rows.
 __global__ __launch_bounds__(128) void opm_prologue_wgmma_native(
-    const __nv_bfloat16* m,const bool* mask,const float* gamma,const float* beta,
-    const __nv_bfloat16* wa,const __nv_bfloat16* wb,__nv_bfloat16* a,
-    __nv_bfloat16* b,__nv_bfloat16* mask16,float* stats,int S,int N,float eps) {
-  __shared__ __align__(1024) __nv_bfloat16 sx[64*64],sw[64*64],so[64*64];
-  int tid=threadIdx.x,lane=tid%32,warp=tid/32,n=blockIdx.x,s0=blockIdx.y*64;
-  for(int i=tid;i<4096;i+=128) {
-    int c=i/64,k=i%64;
-    sw[wg::off_n(64,0,c,k/8)+k%8]=(c<32?wa:wb)[(c%32)*64+k];
+    const __nv_bfloat16* __restrict__ m,const bool* __restrict__ mask,const float* __restrict__ gamma,const float* __restrict__ beta,
+    const __nv_bfloat16* __restrict__ wa,const __nv_bfloat16* __restrict__ wb,__nv_bfloat16* __restrict__ a,
+    __nv_bfloat16* __restrict__ b,__nv_bfloat16* __restrict__ mask16,float* __restrict__ stats,int S,int N,float eps) {
+  __shared__ __align__(1024) __nv_bfloat16 sx[64*64],sw[64*64];
+  __shared__ __align__(128) __nv_bfloat16 so[64*72];  // +8 bf16 padding -> 0 bank conflicts on transpose read!
+  __shared__ float sgam[64], sbet[64];
+  __shared__ uint8_t smask[64];
+  const int tid=threadIdx.x,lane=tid&31,warp=tid>>5,n=blockIdx.x,s0=blockIdx.y*64;
+  if(tid<64){
+    sgam[tid]=gamma[tid];
+    sbet[tid]=beta[tid];
+    const long row=(long)(s0+tid)*N+n;
+    const bool mk=mask[row];
+    smask[tid]=mk?1:0;
+    mask16[row]=__float2bfloat16_rn(mk?1.f:0.f);
   }
-  for(int rr=0;rr<16;++rr) {
-    int r=warp*16+rr;long row=(long)(s0+r)*N+n;
-    float x0=__bfloat162float(m[row*64+lane]);
-    float x1=__bfloat162float(m[row*64+lane+32]);
-    float mean=opm_warp_sum(x0+x1)*(1.f/64);
-    x0-=mean;x1-=mean;
-    float rs=rsqrtf(opm_warp_sum(x0*x0+x1*x1)*(1.f/64)+eps);
-    sx[wg::off_n(64,0,r,lane/8)+lane%8]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(x0*rs,gamma[lane]),beta[lane]));
-    sx[wg::off_n(64,0,r,(lane+32)/8)+lane%8]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(x1*rs,gamma[lane+32]),beta[lane+32]));
-    if(lane==0) {
-      mask16[row]=__float2bfloat16_rn(mask[row]?1.f:0.f);
-      if(stats){stats[row*2]=mean;stats[row*2+1]=rs;}
+  // Vectorized 128-bit weight load into swizzled sw[64][64] (512 uint4s = 4 per thread)
+  #pragma unroll
+  for(int i=tid;i<512;i+=128) {
+    const int c=i>>3, k8=i&7;
+    const uint4 v=*reinterpret_cast<const uint4*>((c<32?wa:wb)+(c&31)*64+k8*8);
+    *reinterpret_cast<uint4*>(sw+wg::off_n(64,0,c,k8))=v;
+  }
+  __syncthreads();
+  // Coalesced 128-bit LN: 8 lanes/row (each lane loads 1 uint4 = 8 bf16), 4 rows/warp/step, 4 steps -> 64 rows
+  const int row_in_w = lane >> 3;  // 0..3
+  const int k8 = lane & 7;         // 0..7 (chunk of 8 bf16)
+  float g[8], bt[8];
+  #pragma unroll
+  for(int j=0;j<8;++j){ g[j]=sgam[k8*8+j]; bt[j]=sbet[k8*8+j]; }
+  #pragma unroll
+  for(int step=0;step<4;++step) {
+    const int r = warp*16 + step*4 + row_in_w;
+    const long row = (long)(s0+r)*N+n;
+    const uint4 raw = *reinterpret_cast<const uint4*>(m + row*64 + k8*8);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float x[8];
+    float s = 0.f;
+    #pragma unroll
+    for(int j=0;j<4;++j){
+      const float2 f = __bfloat1622float2(h[j]);
+      x[j*2]=f.x; x[j*2+1]=f.y;
+      s += f.x + f.y;
     }
+    s += __shfl_xor_sync(0xffffffffu, s, 1);
+    s += __shfl_xor_sync(0xffffffffu, s, 2);
+    s += __shfl_xor_sync(0xffffffffu, s, 4);
+    const float mean = s * (1.f / 64.f);
+    float vv = 0.f;
+    #pragma unroll
+    for(int j=0;j<8;++j){ x[j] -= mean; vv = fmaf(x[j], x[j], vv); }
+    vv += __shfl_xor_sync(0xffffffffu, vv, 1);
+    vv += __shfl_xor_sync(0xffffffffu, vv, 2);
+    vv += __shfl_xor_sync(0xffffffffu, vv, 4);
+    const float rs = rsqrtf(vv * (1.f / 64.f) + eps);
+    uint4 out_v;
+    __nv_bfloat162* oh = reinterpret_cast<__nv_bfloat162*>(&out_v);
+    #pragma unroll
+    for(int j=0;j<4;++j){
+      oh[j] = __floats2bfloat162_rn(
+          __fadd_rn(__fmul_rn(x[j*2]*rs, g[j*2]), bt[j*2]),
+          __fadd_rn(__fmul_rn(x[j*2+1]*rs, g[j*2+1]), bt[j*2+1]));
+    }
+    *reinterpret_cast<uint4*>(sx + wg::off_n(64, 0, r, k8)) = out_v;
+    if(k8==0 && stats){ stats[row*2]=mean; stats[row*2+1]=rs; }
   }
   wg::proxy_fence();__syncthreads();wg::fence();
   float acc[32]={};
@@ -761,17 +804,24 @@ __global__ __launch_bounds__(128) void opm_prologue_wgmma_native(
     wg::mma_m64n64k16(wg::desc(sx+wg::off_n(64,0,0,ks*2)),
                        wg::desc(sw+wg::off_n(64,0,0,ks*2)),acc,ks!=0);
   wg::commit();wg::wait();
+  const int r0 = warp*16 + (lane>>2);
+  const bool mk0 = smask[r0] != 0, mk1 = smask[r0+8] != 0;
   #pragma unroll
   for(int t=0;t<8;++t) {
-    int c=t*8+(lane%4)*2,r=warp*16+lane/4;
-    *reinterpret_cast<__nv_bfloat162*>(so+r*64+c)=__floats2bfloat162_rn(acc[t*4],acc[t*4+1]);
-    *reinterpret_cast<__nv_bfloat162*>(so+(r+8)*64+c)=__floats2bfloat162_rn(acc[t*4+2],acc[t*4+3]);
+    const int c=t*8+(lane&3)*2;
+    *reinterpret_cast<__nv_bfloat162*>(so+r0*72+c) = mk0 ? __floats2bfloat162_rn(acc[t*4],acc[t*4+1]) : __float2bfloat162_rn(0.f);
+    *reinterpret_cast<__nv_bfloat162*>(so+(r0+8)*72+c) = mk1 ? __floats2bfloat162_rn(acc[t*4+2],acc[t*4+3]) : __float2bfloat162_rn(0.f);
   }
   __syncthreads();
-  for(int t=tid;t<4096;t+=128) {
-    int c=t/64,r=t%64;
-    (c<32?a:b)[((long)n*32+c%32)*S+s0+r]=
-        mask[(long)(s0+r)*N+n]?so[r*64+c]:__float2bfloat16_rn(0.f);
+  // Coalesced 128-bit stores of a/b [N*32, S]: 512 uint4s = 4 per thread, 0 bank conflicts on so[r*72+c]!
+  #pragma unroll
+  for(int i=tid;i<512;i+=128) {
+    const int c = i >> 3;      // 0..63
+    const int r8 = (i & 7) << 3; // 0, 8, ..., 56
+    __nv_bfloat16 tmp[8];
+    #pragma unroll
+    for(int j=0;j<8;++j) tmp[j] = so[(r8+j)*72 + c];
+    *reinterpret_cast<uint4*>((c<32?a:b) + ((long)n*32+(c&31))*S + s0 + r8) = *reinterpret_cast<const uint4*>(tmp);
   }
 }
 
