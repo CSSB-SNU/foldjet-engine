@@ -71,10 +71,10 @@ def backward(
     small kernel: no atomics, bit-reproducible); db is the fixed-order sum of the CTAs' partial rows.  ``fused=False`` selects the older two-step form for A/B runs: the
     kernel of ``msg_bwd_sm80.cuh`` writes dP, a and dproj and dW is one cuBLAS GEMM per chunk of rows."""
     if fused is None:
-        from foldjet_engine.kernels._sm120 import is_sm120
+        from foldjet_engine.kernels._sm120 import is_small_smem
 
-        # the RTX 5090: the fused kernel's 162 KB of tiles exceed its 99 KB a block (sm_120a has the split form only)
-        fused = not is_sm120(p.device)
+        # 99 KB shared-memory cards (RTX 5090 sm_120a, RTX A5000/A6000 sm_86): the fused kernel's 162 KB of tiles exceed 99 KB a block
+        fused = not is_small_smem(p.device)
     if fused:
         return _backward_fused(p, weight, bias, mask, grad_reduced, scale)
     return _backward_split(p, weight, bias, mask, grad_reduced, scale)

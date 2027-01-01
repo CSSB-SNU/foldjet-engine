@@ -50,8 +50,8 @@ def _loads() -> bool:
 
 
 def on_a100(device: torch.device) -> bool:
-    """A card the sm_80 sources are built for: the A100 (8.0) or the RTX 5090 (12.0, the same sources as ``mpnn_edge_sm80_sm120`` for sm_120a)."""
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) in ((8, 0), (12, 0), (10, 0))  # (10, 0): B200, sm_100a builds
+    """A card the sm_80 sources are built for: the A100 (8.0), RTX A5000 / A6000 (8.6, ``_sm86``), B200 (10.0, ``_sm100``) or RTX 5090 (12.0, ``_sm120``)."""
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) in ((8, 0), (8, 6), (12, 0), (10, 0))
 
 
 def _aligned(t: torch.Tensor) -> torch.Tensor:
