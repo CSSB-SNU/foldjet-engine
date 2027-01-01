@@ -31,6 +31,8 @@ from foldjet_engine.kernels._nvcc import build_failed
 CH = 32
 #: The port's E053 short training pipeline (``pipeline_sm80``), an opt-in experiment: off.
 _PIPELINE = False
+#: sm_86 fused on-chip OPM forward (S <= 64): avoids materializing the [32*L, 32*L] O matrix in DRAM.
+_FUSED_SM86 = True
 
 
 @device_constant
@@ -362,6 +364,21 @@ def inference(
         m = msa[0]
         mk = _mask_u8(mask)
         a, b, _ = sm.prologue(m, mk, lnw, lnb, wl, wr, eps, False, None, *pb)
+        if _FUSED_SM86 and _card.sm86() and m.shape[0] <= 64 and wo.shape[0] % 128 == 0:
+            norm, nconst = _norm(mk, m.shape[0], clamp=dmin > 0)
+            out = _lt_fwd_sm86().fused_fwd(
+                a,
+                b,
+                norm,
+                nconst,
+                wo,
+                bo,
+                None if residual is None else residual[0].contiguous(),
+                norm_first,
+                dmin=dmin,
+                doff=doff,
+            )
+            return out.unsqueeze(0)
         if (
             _card.small_smem() and m.shape[1] * m.shape[1] > sm.ROWS_TOKENS
         ):  # RTX 5090 past L 2048: O per chunk of rows (2 KiB a pair in one piece)

@@ -98,6 +98,49 @@ SM120_TILES: dict[tuple[int, int, int], int] = {  # every listed shape 1.0-3.0x 
 }
 
 
+#: RTX A5000 (sm_86, 64 SMs) and RTX A6000 (sm_86, 84 SMs): measured tile configs per (mode, channels, length); -1 selects cuBLAS.
+#: Shapes not listed fall back to ``SM120_TILES``.
+SM86_A5000_TILES: dict[tuple[int, int, int], int] = {
+    (0, 64, 128): 2, (1, 64, 128): 3, (2, 64, 128): 2, (0, 64, 256): 2, (1, 64, 256): 14, (2, 64, 256): 3,
+    (0, 64, 384): 2, (1, 64, 384): -1, (2, 64, 384): 3, (0, 64, 512): 1, (1, 64, 512): 1, (2, 64, 512): 1,
+    (0, 64, 640): 1, (1, 64, 640): 1, (2, 64, 640): 1, (0, 64, 768): 1, (1, 64, 768): 1, (2, 64, 768): 10,
+    (0, 64, 1024): 10, (1, 64, 1024): 10, (2, 64, 1024): 10,
+    (0, 128, 128): 4, (1, 128, 128): 4, (2, 128, 128): 3, (0, 128, 256): 2, (1, 128, 256): 14, (2, 128, 256): 3,
+    (0, 128, 384): 1, (1, 128, 384): -1, (2, 128, 384): 1, (0, 128, 512): 1, (1, 128, 512): 1, (2, 128, 512): 1,
+    (0, 128, 640): 1, (1, 128, 640): 1, (2, 128, 640): 1, (0, 128, 768): 10, (1, 128, 768): 10, (2, 128, 768): 10,
+    (0, 128, 1024): 10, (1, 128, 1024): 1, (2, 128, 1024): 1,
+    (0, 256, 128): 4, (1, 256, 128): 4, (2, 256, 128): 4, (0, 256, 256): 3, (1, 256, 256): 14, (2, 256, 256): 14,
+    (0, 256, 384): 1, (1, 256, 384): -1, (2, 256, 384): 1, (0, 256, 512): 1, (1, 256, 512): 1, (2, 256, 512): 10,
+    (0, 256, 640): 10, (1, 256, 640): 1, (2, 256, 640): 10, (0, 256, 768): 1, (1, 256, 768): 1, (2, 256, 768): 1,
+    (0, 256, 1024): 1, (1, 256, 1024): 1, (2, 256, 1024): 1,
+}
+
+SM86_A6000_TILES: dict[tuple[int, int, int], int] = {
+    (0, 64, 128): 2, (1, 64, 128): 2, (2, 64, 128): 0, (0, 64, 256): 2, (1, 64, 256): 4, (2, 64, 256): 3,
+    (0, 64, 384): 3, (1, 64, 384): 3, (2, 64, 384): 3, (0, 64, 512): 2, (1, 64, 512): 10, (2, 64, 512): 10,
+    (0, 64, 640): 1, (1, 64, 640): 1, (2, 64, 640): 10, (0, 64, 768): 1, (1, 64, 768): 10, (2, 64, 768): 10,
+    (0, 64, 1024): 10, (1, 64, 1024): 1, (2, 64, 1024): 10,
+    (0, 128, 128): 4, (1, 128, 128): 4, (2, 128, 128): 3, (0, 128, 256): 4, (1, 128, 256): 2, (2, 128, 256): 3,
+    (0, 128, 384): 3, (1, 128, 384): 3, (2, 128, 384): 14, (0, 128, 512): 1, (1, 128, 512): 10, (2, 128, 512): 10,
+    (0, 128, 640): 1, (1, 128, 640): 10, (2, 128, 640): 10, (0, 128, 768): 1, (1, 128, 768): 10, (2, 128, 768): 10,
+    (0, 128, 1024): 1, (1, 128, 1024): 10, (2, 128, 1024): 10,
+    (0, 256, 128): 7, (1, 256, 128): 4, (2, 256, 128): 4, (0, 256, 256): 4, (1, 256, 256): 4, (2, 256, 256): 3,
+    (0, 256, 384): 2, (1, 256, 384): 2, (2, 256, 384): 14, (0, 256, 512): 1, (1, 256, 512): 10, (2, 256, 512): 10,
+    (0, 256, 640): 10, (1, 256, 640): 10, (2, 256, 640): 10, (0, 256, 768): 1, (1, 256, 768): 10, (2, 256, 768): 10,
+    (0, 256, 1024): 1, (1, 256, 1024): 1, (2, 256, 1024): 1,
+}
+
+
+@functools.lru_cache(maxsize=8)
+def _sm86_table(index: int) -> dict[tuple[int, int, int], int] | None:
+    import torch
+
+    if torch.cuda.get_device_capability(index) != (8, 6):
+        return None
+    sms = torch.cuda.get_device_properties(index).multi_processor_count
+    return SM86_A6000_TILES if sms >= 80 else SM86_A5000_TILES
+
+
 def _cublas(mode: int, a, b, out) -> None:
     import torch
 
@@ -112,15 +155,18 @@ def _cublas(mode: int, a, b, out) -> None:
 
 
 def planes(mode: int, a, b, out) -> None:
-    """``out[c] = op(a[c]) op(b[c])`` over [C, n, n] planes (mode 0 NT, 1 TN, 2 NN, 3 TT): the own kernel where ``SM120_TILES`` names a tile for this
-    shape on an RTX 5090 (bf16, contiguous), cuBLAS otherwise (every other card: the A100 / H100 paths are unchanged)."""
+    """``out[c] = op(a[c]) op(b[c])`` over [C, n, n] planes (mode 0 NT, 1 TN, 2 NN, 3 TT): the own kernel where ``SM86_*_TILES`` / ``SM120_TILES``
+    names a tile for this shape on an sm_86 / RTX 5090 card (bf16, contiguous), cuBLAS otherwise (every other card: the A100 / H100 paths are unchanged)."""
     import torch
 
     from . import sm80
 
     if a.dtype is torch.bfloat16 and a.is_cuda and sm80.on_sm120():
-        cfg = SM120_TILES.get((mode, a.shape[0], a.shape[1]))
-        if cfg is not None and a.is_contiguous() and b.is_contiguous() and out.is_contiguous():
+        key = (mode, a.shape[0], a.shape[1])
+        idx = a.device.index if a.device.index is not None else torch.cuda.current_device()
+        tbl = _sm86_table(idx)
+        cfg = tbl.get(key) if tbl is not None and key in tbl else SM120_TILES.get(key)
+        if cfg is not None and cfg >= 0 and a.is_contiguous() and b.is_contiguous() and out.is_contiguous():
             _ext120().run(a, b, out, 0, mode, cfg, 0)
             return
     _cublas(mode, a, b, out)
