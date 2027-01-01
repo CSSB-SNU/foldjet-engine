@@ -1016,7 +1016,7 @@ def _fwd_fake(single, cond, pair, mask, params, qk, eq, ek, fp32, heads, extra=N
     from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_train as f8
 
     act = f8.active(single.shape[0] * single.shape[2], single.shape[-1], fp32, plain, _sm90(single.device))
-    nox, hsave, rx1 = "nox" in act, "hsave" in act and "squeeze" not in act and "dexpand" not in act, bool(act & {"rx1", "rx1b"})
+    nox, hsave, rx1 = "nox" in act, "hsave" in act and "squeeze" not in act, bool(act & {"rx1", "rx1b"})
     return [
         torch.empty_like(single),
         *_saved_like(
@@ -1133,7 +1133,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     xst = torch.empty(M, 2, device=dev)
     xt = torch.empty(M, D, device=dev, dtype=at)
     f8, f8p, f8w = _fp8_train(W, M, D, fp32, plain, h100, ("qkvg", "out", "expand", "squeeze"))
-    hsave = "hsave" in f8p and "squeeze" not in f8p and "dexpand" not in f8p  # keep h for the backward (swiglu_bwd then writes no h)
+    hsave = "hsave" in f8p and "squeeze" not in f8p  # keep h for the backward (swiglu_bwd / swiglu_bwd_q8 then writes no h)
     sin = single.reshape(M, D).contiguous()
     # "nox" (docs/fp8_training.md, round 2): the fp32 residual x is float(input) exactly, so the saved fp32 copy (written 2 u, read 2 u by
     # res_adaln_b and 2 u by adaln_a_bwd; u = M D bf16 bytes) is dropped: both kernels read the input itself (1 u each); bit-identical
@@ -1708,8 +1708,9 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     allp = torch.empty(T.part_rows(M, fp32, _part_rpb(M) if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
     part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
     pwqk = allp[:, 5 * D :]
-    dG = torch.empty(M, 4 * D, device=dev, dtype=at)
-    dGg = torch.empty(M, 2 * D, device=dev, dtype=at)
+    shared_c = _shared_cond(single, cond) and native and plain and not par
+    dG = torch.empty(2 * L if shared_c else M, 4 * D, device=dev, dtype=at)
+    dGg = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=at)
     sd = _Side(dev, 3)  # B200 inside a capture: the weight-gradient GEMMs (streams 0, 2) and the pair backward (stream 1) beside the chain
     dz = torch.empty(M, D, device=dev, dtype=at)
     dzq = None
@@ -1722,7 +1723,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dab = torch.empty_like(ab)
     h = hs if hs.numel() else torch.empty_like(dh)  # hsave: the forward's h
     if "dexpand" in f8p:  # swiglu_bwd + dab as 8-bit with row scales, for the dxt dgrad
-        dab8, sdab = f8.swiglu_bwd_q8(dh, ab, dab, h, e5)
+        dab8, sdab = f8.swiglu_bwd_q8(dh, ab, dab, None if hs.numel() else h, e5)
     else:
         T.swiglu_bwd(dh, ab, dab, None if hs.numel() else h, up)
     if lf is not None:
@@ -1731,10 +1732,10 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     else:
         dWsq = sd.run(0, lambda: mm32(dz.t(), h))
     # fp32: the dxt / dxa GEMMs write straight into their column blocks of dG (the row kernels then copy nothing); the H100 owned
-    # GEMMs return a fresh tensor, which the row kernels copy as before
-    direct = (fp32 and mm is torch.mm) or (_DIRECT90 and h100 and not _owned_scratch(single))
+    # GEMMs return a fresh tensor, which the row kernels copy as before (shared_c: row kernels sum dxt / dxa into [2*L, 4*D] directly)
+    direct = not shared_c and ((fp32 and mm is torch.mm) or (_DIRECT90 and h100 and not _owned_scratch(single)))
     if "dexpand" in f8p:
-        dxt = f8.mm(dab8, sdab, f8w["dexpand"])
+        dxt = f8.mm(dab8, sdab, f8w["dexpand"], out=dG[:, 3 * D :] if direct else None)
     elif direct:
         dxt = mm(dab, Wab, out=dG[:, 3 * D :])
     else:
@@ -1864,7 +1865,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     if fuse != 3:
         T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm, fuse)
     if "dqkvg" in f8p:
-        dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"])
+        dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"], out=dG[:, D : 2 * D] if direct else None)
     elif direct:
         dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D])
     else:
@@ -1889,11 +1890,15 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     final_prep = None
     if Mc != M:
         assert native and plain
-        # the sum as two operands hi + lo ([2 L, n]: the sample sum rounded once to the operand type would add an error of the size of the
-        # per-row roundings it replaces); the GEMMs run on 2 L rows and their fp32 halves are added
-        dGs = torch.empty(2 * L, 4 * D, device=dev, dtype=at)
-        dGgs = torch.empty(2 * L, 2 * D, device=dev, dtype=at)
-        T.sample_sum2(dG.view(A, L, 4 * D), dGs, dGg.view(A, L, 2 * D), dGgs)
+        if shared_c:
+            # Fused shared-cond row kernels already accumulated the hi + lo sample sums directly into dG [2*L, 4*D] and dGg [2*L, 2*D]
+            dGs, dGgs = dG, dGg
+        else:
+            # the sum as two operands hi + lo ([2 L, n]: the sample sum rounded once to the operand type would add an error of the size of the
+            # per-row roundings it replaces); the GEMMs run on 2 L rows and their fp32 halves are added
+            dGs = torch.empty(2 * L, 4 * D, device=dev, dtype=at)
+            dGgs = torch.empty(2 * L, 2 * D, device=dev, dtype=at)
+            T.sample_sum2(dG.view(A, L, 4 * D), dGs, dGg.view(A, L, 2 * D), dGgs)
 
         def halves(y):  # fp32: cond_bwd reads them as they are (no operand rounding between the GEMM and the LayerNorm backward)
             return y[:L] + y[L:]
