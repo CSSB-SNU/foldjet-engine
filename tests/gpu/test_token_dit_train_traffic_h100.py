@@ -182,13 +182,13 @@ def test_epilogue_on_every_head_layout(heads, d, A, L, name, monkeypatch) -> Non
     cu = typing.cast(typing.Any, C.cast(m, "master")).train().set_backend("cuda")
     with _route(qkb=0):
         old = _step(cu, inp, dout)
-    cores, tag = (("attn_dqb" if A % 3 == 0 else "attn_dq"), "attn_dkv"), (f"QKB={2 if name == 'miniworld' else 1}",)
+    cores, tag = (("attn_dqb" if A >= 3 else "attn_dq"), "attn_dkv"), (f"QKB={2 if name == 'miniworld' else 1}",)
     assert not [b for b in built if b[1]]
     for fuse in (1, 2, 3):
         built.clear()
         with _route(qkb=fuse):
             new = _step(cu, inp, dout)
-        on = fuse & ~1 if A % 3 == 0 and d // heads > 48 else fuse  # (attn_dqb has no epilogue at 64-wide heads)
+        on = fuse & ~1 if A >= 3 and d // heads > 48 else fuse  # (attn_dqb has no epilogue at 64-wide heads)
         assert {b[0] for b in built if b[1] == tag} == {c for i, c in enumerate(cores) if on >> i & 1}  # the fused builds ran, no other
         for k in old:
             eo, en = _rel(old[k], gold[k]), _rel(new[k], gold[k])

@@ -1578,17 +1578,24 @@ std::vector<at::Tensor> train_tf32_bwd_layout90(at::Tensor bp,at::Tensor lse,at:
  train_tf32_bwd_layout90_k<<<(std::max(bp.numel(),lse.numel())+255)/256,256,0,S()>>>(CP<float>(bp),CP<float>(lse),CP<float>(dd),P<float>(bt),P<float>(lp),P<float>(dp),A,L);
  C10_CUDA_KERNEL_LAUNCH_CHECK();return {bt,lp,dp};
 }
-template<typename AT> __global__ void train_db_reduce90_k(const float* in,AT* out,int A,int L,float scale) {
+template<typename AT> __global__ void __launch_bounds__(256) train_db_reduce90_k(const float* __restrict__ in, AT* __restrict__ out, int A, int L, float scale) {
  __shared__ float tile[32][33];
- const int x=threadIdx.x%32,y=threadIdx.x/32;
- const int q0=blockIdx.x*32,k0=blockIdx.y*32,h=blockIdx.z;
- for(int j=y;j<32;j+=8){
-  float v=0.f;
-  for(int a=0;a<A;++a)v+=in[(((long)a*NHH+h)*L+k0+j)*L+q0+x];
-  tile[j][x]=v;
+ const int r = threadIdx.x >> 3, c4 = (threadIdx.x & 7) << 2;
+ const int q0 = blockIdx.x * 32, k0 = blockIdx.y * 32, h = blockIdx.z;
+ float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+ const long base = (((long)h * L + k0 + r) * L) + q0 + c4;
+ const long a_stride = (long)NHH * L * L;
+ for (int a = 0; a < A; ++a) {
+  const float4 v = *reinterpret_cast<const float4*>(in + (long)a * a_stride + base);
+  acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
  }
+ tile[r][c4 + 0] = acc.x;
+ tile[r][c4 + 1] = acc.y;
+ tile[r][c4 + 2] = acc.z;
+ tile[r][c4 + 3] = acc.w;
  __syncthreads();
- for(int j=y;j<32;j+=8)out[((long)h*L+q0+j)*L+k0+x]=(AT)(tile[x][j]*scale);
+ float4 o = make_float4(tile[c4 + 0][r] * scale, tile[c4 + 1][r] * scale, tile[c4 + 2][r] * scale, tile[c4 + 3][r] * scale);
+ V4<AT>::store(out + (((long)h * L + q0 + r) * L) + k0 + c4, o);
 }
 __global__ void train_db_tf32_reduce90_k(const float* in,float* out,int A,int L) {
  long i=(long)blockIdx.x*256+threadIdx.x,n=(long)NHH*L*L;

@@ -372,13 +372,22 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_k(const __gr
     mbar_fence_init();
   }
   if (warp == 0) {                                                          // dx^ tile t's B: heads 2q, 2q+1 (| 2q+8, 2q+9) at f(t, g)
+    // Layout [u][k][lane][4 words]: lane-contiguous 16B vectors eliminate 8-way SMEM bank conflicts on lds128(bwt)
 #pragma unroll
-    for (int t = 0; t < 16; ++t) {
-      const int col = 32 * (t >> 2) + 8 * (g >> 1) + 2 * (t & 3) + (g & 1);
+    for (int u = 0; u < 4; ++u) {
+      uint32_t w4[4 * BW];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int col = 32 * u + 8 * (g >> 1) + 2 * s + (g & 1);
+#pragma unroll
+        for (int k = 0; k < BW; ++k)
+          w4[s * BW + k] =
+              2 * q + 8 * k < NH ? pack2(__bfloat162float(W[(2 * q + 8 * k) * DP + col]), __bfloat162float(W[(2 * q + 1 + 8 * k) * DP + col])) : 0u;
+      }
 #pragma unroll
       for (int k = 0; k < BW; ++k)
-        bwt[((t >> 2) * 32 + lane) * 4 * BW + (t & 3) * BW + k] =
-            2 * q + 8 * k < NH ? pack2(__bfloat162float(W[(2 * q + 8 * k) * DP + col]), __bfloat162float(W[(2 * q + 1 + 8 * k) * DP + col])) : 0u;
+        *reinterpret_cast<uint4*>(bwt + ((u * BW + k) * 32 + lane) * 4) =
+            make_uint4(w4[4 * k], w4[4 * k + 1], w4[4 * k + 2], w4[4 * k + 3]);
     }
   }
   __syncthreads();
@@ -447,7 +456,7 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_k(const __gr
         uint32_t bw4[4 * BW];
 #pragma unroll
         for (int k = 0; k < BW; ++k) {
-          const uint4 bv = lds128(su32(bwt + (u * 32 + lane) * 4 * BW + 4 * k));
+          const uint4 bv = lds128(su32(bwt + ((u * BW + k) * 32 + lane) * 4));
           bw4[4 * k] = bv.x; bw4[4 * k + 1] = bv.y; bw4[4 * k + 2] = bv.z; bw4[4 * k + 3] = bv.w;
         }
 #pragma unroll
@@ -589,13 +598,22 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide_k(const
     mbar_fence_init();
   }
   if (warp == 0) {                                                          // dx^ B words of the chunk's columns
+    // Layout [u][k][lane][4 words]: lane-contiguous 16B vectors eliminate 8-way SMEM bank conflicts on lds128(bwt)
 #pragma unroll
-    for (int t = 0; t < 16; ++t) {
-      const int col = c0 + 32 * (t >> 2) + 8 * (g >> 1) + 2 * (t & 3) + (g & 1);
+    for (int u = 0; u < 4; ++u) {
+      uint32_t w4[4 * BW];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int col = c0 + 32 * u + 8 * (g >> 1) + 2 * s + (g & 1);
+#pragma unroll
+        for (int k = 0; k < BW; ++k)
+          w4[s * BW + k] =
+              2 * q + 8 * k < NH ? pack2(__bfloat162float(W[(2 * q + 8 * k) * dpw + col]), __bfloat162float(W[(2 * q + 1 + 8 * k) * dpw + col])) : 0u;
+      }
 #pragma unroll
       for (int k = 0; k < BW; ++k)
-        bwt[((t >> 2) * 32 + lane) * 4 * BW + (t & 3) * BW + k] =
-            2 * q + 8 * k < NH ? pack2(__bfloat162float(W[(2 * q + 8 * k) * dpw + col]), __bfloat162float(W[(2 * q + 1 + 8 * k) * dpw + col])) : 0u;
+        *reinterpret_cast<uint4*>(bwt + ((u * BW + k) * 32 + lane) * 4) =
+            make_uint4(w4[4 * k], w4[4 * k + 1], w4[4 * k + 2], w4[4 * k + 3]);
     }
   }
   __syncthreads();
@@ -652,7 +670,7 @@ __global__ void __launch_bounds__(256, bwd_bps<NH>()) pair_bias_bwd_wide_k(const
         uint32_t bw4[4 * BW];
 #pragma unroll
         for (int k = 0; k < BW; ++k) {
-          const uint4 bv = lds128(su32(bwt + (u * 32 + lane) * 4 * BW + 4 * k));
+          const uint4 bv = lds128(su32(bwt + ((u * BW + k) * 32 + lane) * 4));
           bw4[4 * k] = bv.x; bw4[4 * k + 1] = bv.y; bw4[4 * k + 2] = bv.z; bw4[4 * k + 3] = bv.w;
         }
 #pragma unroll

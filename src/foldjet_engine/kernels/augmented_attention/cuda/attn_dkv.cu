@@ -150,6 +150,11 @@ TMN_DEVI void mma_o(float (&d)[DH / 2], const uint32_t (&a)[4], uint64_t b) {
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 #endif
 }
+TMN_DEVI void tma_load_2d_el(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
+  constexpr uint64_t policy = 0x14F0000000000000ull;  // L2::evict_last: keep shared bias resident in L2 across A samples
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;"
+               :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "l"(policy) : "memory");
+}
 TMN_DEVI void tma_load_mc(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1, uint16_t mask) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4}], [%2], %5;"
                :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "h"(mask) : "memory");
@@ -306,8 +311,12 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
           tma_load_2d(slot + OFF_QT, &mq, &full[s], jb.qcol, jb.samp * L + nb * QB);
           tma_load_2d(slot + OFF_DOT, &mdo, &full[s], jb.qcol, jb.samp * L + nb * QB);
           if constexpr (!BIAS_FREE)
-            for (int w = 0; w < NWG; ++w)
-              tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, (PSB ? jb.head * A + jb.samp : jb.head) * L + nb * QB);
+            for (int w = 0; w < NWG; ++w) {
+              if constexpr (!PSB)
+                tma_load_2d_el(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, jb.head * L + nb * QB);
+              else
+                tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, (jb.head * A + jb.samp) * L + nb * QB);
+            }
           const size_t li = ((size_t)jb.samp * H + jb.head) * L + nb * QB;
           asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                        :: "r"(smem_u32(slot + OFF_LD)), "l"(LSE + li), "r"(QB * 4), "r"(smem_u32(&full[s])) : "memory");
