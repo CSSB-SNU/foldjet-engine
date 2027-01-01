@@ -648,8 +648,9 @@ __global__ void __launch_bounds__(qw::THREADS, 1) triattn_bwd_qw_h16_sm90(
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // dQ and dbias for S > 512 (L = 768, 1024, ...), FP16 operands + FP16 score + ex2.approx.f16x2
+// QR=8 (keeps dBias TMA reduce-add traffic minimal), NB=4 bias ring, flush() overlapped inside G(0)+M(RW-1) Tensor Core window.
 namespace q8r {
-constexpr int BQ = 64, BK = 64, NB = 2, RW = 4, QR = 2 * RW, RN = 4, NDB = 2;
+constexpr int BQ = 64, BK = 64, NB = 4, RW = 4, QR = 2 * RW, RN = 4, NDB = 2;
 constexpr int QT = BQ * D * 2, KT = BK * D * 2, BT = BQ * BK * 2, DBT = 64 * 64 * 4;
 constexpr int THREADS = 384, HEAD = 1024;
 constexpr uint32_t OQ = HEAD, OB = OQ + QR * 2 * QT, OKV = OB + NB * BT, ODB = OKV + 2 * RN * 2 * KT;
@@ -679,10 +680,10 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
   auto kf = [&](int w, int ks) { return bar(2 + w * RN + ks); };
   auto ke = [&](int w, int ks) { return bar(10 + w * RN + ks); };
   auto bf = [&](int st) { return bar(18 + st); };
-  auto be = [&](int st) { return bar(20 + st); };
-  auto dbx = [&](int sl) { return bar(22 + sl); };
-  auto dbf = [&](int sl) { return bar(24 + sl); };
-  auto dbe = [&](int sl) { return bar(26 + sl); };
+  auto be = [&](int st) { return bar(22 + st); };
+  auto dbx = [&](int sl) { return bar(26 + sl); };
+  auto dbf = [&](int sl) { return bar(28 + sl); };
+  auto dbe = [&](int sl) { return bar(30 + sl); };
   const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     auto init = [&](uint32_t b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(b), "r"(c) : "memory"); };
@@ -725,7 +726,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
             wait(be(bs), bph ^ 1);
             expect_tx(bf(bs), BT);
             LDQ(&bmap, base + OB + bs * BT, bf(bs), j * BK, (b * H + h) * S + qt * BQ);
-            bs ^= 1; if (bs == 0) bph ^= 1;
+            if (++bs == NB) { bs = 0; bph ^= 1; }
             for (int r = 0; r < RW; ++r) {
               for (int w = 0; w < 2; ++w) {
                 const int rw = row0(b, g * QR + RW * w + r);
@@ -893,12 +894,12 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
           pack();
         }
         if (lane == 0) arrive(be(bs));
-        flush();
-        bs ^= 1; if (bs == 0) bph ^= 1;
+        if (++bs == NB) { bs = 0; bph ^= 1; }
         y += RW;
         if (j + 1 < KS) {
           G(0);
           M(RW - 1, y - 1);
+          flush();
           wg_wait<1>();
           fence_regs(s_h); fence_regs(dp_h);
           X(0);
@@ -910,6 +911,7 @@ __global__ void __launch_bounds__(q8r::THREADS, 1) triattn_bwd_q8r_h16_sm90(
         }
       }
       M(RW - 1, y - 1);
+      flush();
       wg_wait<0>();
 #pragma unroll
       for (int r = 0; r < RW; ++r) fence_regs(dq[r]);

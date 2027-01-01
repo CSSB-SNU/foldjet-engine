@@ -64,7 +64,7 @@ def _core_h16(defs: tuple[str, ...] = ()):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_core_h16{tag}_v3",
+        name=f"triattn_h100_core_h16{tag}_v5",
         sources=[str(_SRC / "triattn_h16_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
@@ -536,7 +536,7 @@ def _mod(defs: tuple[str, ...] = ()):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_mod{tag}_v12",
+        name=f"triattn_h100_mod{tag}_v16",
         sources=[str(_SRC / "triattn_mod_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
@@ -837,11 +837,15 @@ def _bwd_h16(defs: tuple[str, ...] = ()):
     ensure_cuda_home()
     tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
     return load_extension(
-        name=f"triattn_h100_bwd_h16{tag}_v11",
+        name=f"triattn_h100_bwd_h16{tag}_v15",
         sources=[str(_SRC / "triattn_bwd_h16_sm90.cu")],
         extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
         verbose=True,
     )
+
+
+#: Opt-in FP8 E4M3 PV TriAttn training path (default OFF; FJE_TRIATTN_FP8=1 enables for L >= 384, L % 128 == 0).
+TRAIN_FP8 = os.environ.get("FJE_TRIATTN_FP8", "0") == "1"
 
 
 #: Route H100 d128 training attention core (L >= 384, L % 128 == 0) through FP16-operand cores (tri_front h16 -> triattn_fwd_h16 ->
@@ -887,33 +891,69 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
     front_flip = flip and L <= 384
-    use_h16 = (
-        TRAIN_H16
+    use_fp8 = (
+        TRAIN_FP8
         and L >= 384
         and L % 128 == 0
         and not (SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64)
         and not (BWD_QKV_WIN and L in (256, 512))
     )
-    q, k, v, g, sbias = m.tri_front(
-        x,
-        lw,
-        lb,
-        eps,
-        w4,
-        wb16,
-        mask if mask is not None and (not flip or front_flip) else empty.bool(),
-        B,
-        L,
-        D**-0.5,
-        trans,
-        use_h16,
-        True,
-        front_flip,
+    use_h16 = (
+        not use_fp8
+        and TRAIN_H16
+        and L >= 384
+        and L % 128 == 0
+        and not (SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64)
+        and not (BWD_QKV_WIN and L in (256, 512))
     )
+    vt = None
+    vscale = None
+    if use_fp8:
+        vscale, vinv = m.tri_f8_vscale(w4)
+        ovf = _OVF.setdefault(pair.device, torch.zeros(1, dtype=torch.int32, device=pair.device))
+        q, k, v, g, sbias, vt = m.tri_front_vt(
+            x,
+            lw,
+            lb,
+            eps,
+            w4,
+            wb16,
+            mask if mask is not None and (not flip or front_flip) else empty.bool(),
+            B,
+            L,
+            D**-0.5,
+            trans,
+            vinv,
+            ovf,
+            1,
+            flip=front_flip,
+            gate=True,
+        )
+    else:
+        q, k, v, g, sbias = m.tri_front(
+            x,
+            lw,
+            lb,
+            eps,
+            w4,
+            wb16,
+            mask if mask is not None and (not flip or front_flip) else empty.bool(),
+            B,
+            L,
+            D**-0.5,
+            trans,
+            use_h16,
+            True,
+            front_flip,
+        )
     if flip and not front_flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, H, D)
-    if use_h16:
+    if use_fp8:
+        o, lse = _core_h16(("TA_F8PV=1",)).triattn_fwd_h16(
+            q.view(shp), k.view(shp), k.view(shp), sbias, D**-0.5, need, vt=vt, vscale=vscale.repeat(B)
+        )[:2]
+    elif use_h16:
         o, lse = _core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)[:2]
     elif SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64 and q.dtype == torch.bfloat16:
         sp = _bwd_qkv_sparse()
@@ -1032,14 +1072,14 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     if not wgrad:  # frozen weights: the head backward alone, then empty parameter gradients
         m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans, hw_flip)
         return (dpair.view(B, L, L, C), *(t.new_empty(0) for t in (lnw, lnb, wq, wk, wv, wg, wb, wo)))
-    # fp32 outputs whenever any parameter is fp32 (master weights, or the bf16 model's fp32 LayerNorm affine): the wrapper's `.to` then
-    # rounds the bf16 ones exactly as the kernel's own bf16 store would, and gamma / beta keep their fp32 value
-    fp32 = wq.dtype == torch.float32 or lnw.dtype == torch.float32
+    # matrix weights vs LayerNorm affine dtypes independently: avoids 6 fp32->bf16 cast launches when ln_pair is fp32 and weights are bf16
+    fp32 = wq.dtype == torch.float32
+    ln_fp32 = lnw.dtype == torch.float32
     if hw:
-        dpair, *grads = m.tri_hw_bwd(dq, dk, dv, dg, dbias, x, dy, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans, hw_flip)
+        dpair, *grads = m.tri_hw_bwd(dq, dk, dv, dg, dbias, x, dy, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans, hw_flip, ln_fp32)
     else:
         m.tri_head_bwd(dq, dk, dv, dg, dbias, x, w4, wb, lw, eps, dpair, B, L, trans, hw_flip)
-        grads = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans, hw_flip)
+        grads = m.tri_wgrad(dq, dk, dv, dg, dbias, x, eps, B, L, w4, wb, lw, lb, dwo_part, fp32, trans, hw_flip, ln_fp32)
     dwq, dwk, dwv, dwg, dgamma, dbeta, dwb, dwo = grads
     # separate buffers from the kernel (no slices: the outputs of a custom op may not alias each other); .to is a no-op in the common case
     return (
