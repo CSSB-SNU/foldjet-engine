@@ -1138,11 +1138,16 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     # "nox" (docs/fp8_training.md, round 2): the fp32 residual x is float(input) exactly, so the saved fp32 copy (written 2 u, read 2 u by
     # res_adaln_b and 2 u by adaln_a_bwd; u = M D bf16 bytes) is dropped: both kernels read the input itself (1 u each); bit-identical
     x = None if "nox" in f8p else torch.empty(M, D, device=dev)  # else the fp32 residual, written by adaln_a
-    T.adaln_a(
-        sin, G, bs1, xa, xst, ada_eps, x, opt, xt if par else None, bs2 if par else None
-    )  # reads the input, writes x on the way (the parallel block: xt as well)
+    xaq = None
+    if "qkvg" in f8p and not par and f8.FUSE_Q8 and at is BF:
+        xaq = (torch.empty(M, D, device=dev, dtype=f8.E4M3), torch.empty(M, 1, device=dev))
+        T.adaln_a_q8(sin, G, bs1, xa, xst, xaq[0], xaq[1].view(-1), ada_eps, x, opt)
+    else:
+        T.adaln_a(
+            sin, G, bs1, xa, xst, ada_eps, x, opt, xt if par else None, bs2 if par else None
+        )  # reads the input, writes x on the way (the parallel block: xt as well)
     Wqkvg, bqkvg = W["Wqkvg"], W["bqkvg"]
-    qkvg = f8.mm(*f8.q8(xa), f8w["qkvg"], bias=bqkvg) if "qkvg" in f8p else addmm(bqkvg, xa, Wqkvg.t())
+    qkvg = f8.mm(*(xaq or f8.q8(xa)), f8w["qkvg"], bias=bqkvg) if "qkvg" in f8p else addmm(bqkvg, xa, Wqkvg.t())
     rqk = torch.empty(M, 2 * H, device=dev)
     nq, nk = W["nq"], W["nk"]
     if copies:  # (less k / v where the core reads the column view of qkvg: _kv_views)
@@ -1707,8 +1712,13 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dGg = torch.empty(M, 2 * D, device=dev, dtype=at)
     sd = _Side(dev, 3)  # B200 inside a capture: the weight-gradient GEMMs (streams 0, 2) and the pair backward (stream 1) beside the chain
     dz = torch.empty(M, D, device=dev, dtype=at)
-    T.res_c_bwd(dout, z, Gg, bg2, dz, dGg, part[0])
-    dh = f8.mm(*f8.q8(dz, e5), f8w["dsqueeze"]) if "dsqueeze" in f8p else mm(dz, Wsq)  # [M, n D]
+    dzq = None
+    if "dsqueeze" in f8p and f8.FUSE_Q8 and at is BF:
+        dzq = (torch.empty(M, D, device=dev, dtype=f8.E5M2 if e5 else f8.E4M3), torch.empty(M, 1, device=dev))
+        T.res_c_bwd_q8(dout, z, Gg, bg2, dz, dGg, part[0], dzq[0], dzq[1].view(-1))
+    else:
+        T.res_c_bwd(dout, z, Gg, bg2, dz, dGg, part[0])
+    dh = f8.mm(*(dzq or f8.q8(dz, e5)), f8w["dsqueeze"]) if "dsqueeze" in f8p else mm(dz, Wsq)  # [M, n D]
     dab = torch.empty_like(ab)
     h = hs if hs.numel() else torch.empty_like(dh)  # hsave: the forward's h
     if "dexpand" in f8p:  # swiglu_bwd + dab as 8-bit with row scales, for the dxt dgrad
@@ -1738,13 +1748,19 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dx1 = torch.empty(M, D, device=dev)
     dy = torch.empty(M, D, device=dev, dtype=at)
     xin = single.reshape(M, D).contiguous() if x.numel() == 0 else x  # nox: the block input is the residual (see _fwd_body)
-    if x1.numel() == 0:  # rx1: x1 was not kept; the kernel recomputes it from the input
+    dyq = None
+    if "dout" in f8p and not par and f8.FUSE_Q8 and at is BF:
+        dyq = (torch.empty(M, D, device=dev, dtype=f8.E5M2 if e5 else f8.E4M3), torch.empty(M, 1, device=dev))
+        T.res_adaln_b_bwd_q8(
+            dout, dxt, xin if x1.numel() == 0 else x1, x1st, G, bs2, Gg, bg1, y, dx1, dy, dG, dGg, part[1], part[2], dyq[0], dyq[1].view(-1), opt, x1.numel() == 0
+        )
+    elif x1.numel() == 0:  # rx1: x1 was not kept; the kernel recomputes it from the input
         T.res_adaln_b_bwd(dout, dxt, xin, x1st, G, bs2, Gg, bg1, y, dx1, dy, dG, dGg, part[1], part[2], opt, True)
     else:
         T.res_adaln_b_bwd(
             dout, dxt, x1, x1st, G, bs2, Gg, bg1, y, dx1, dy, dG, dGg, part[1], part[2], opt
         )  # the parallel block: no AdaLN of x1 (dxt goes to adaln_a_bwd)
-    dog = f8.mm(*f8.q8(dy, e5), f8w["dout"]) if "dout" in f8p else mm(dy, Wo)
+    dog = f8.mm(*(dyq or f8.q8(dy, e5)), f8w["dout"]) if "dout" in f8p else mm(dy, Wo)
     if lf is not None:
         sd.run(0, lambda: _mm32(dy.t(), og, out=lf["attention.to_out.weight"]))
         dWo = None

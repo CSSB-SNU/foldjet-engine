@@ -56,6 +56,40 @@ __device__ __forceinline__ void stq8(uint8_t* p, const float* v, float inv) {
   *reinterpret_cast<uint2*>(p) = make_uint2(w[0], w[1]);
 }
 
+__device__ __forceinline__ uint4 pack8(const float* v) {
+  uint4 u;
+  __nv_bfloat162* h = reinterpret_cast<__nv_bfloat162*>(&u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) h[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+  return u;
+}
+
+template <bool E5>
+__device__ __forceinline__ void stq8_u4(uint8_t* p, const uint4& u, float inv) {
+  constexpr __nv_fp8_interpretation_t F = E5 ? __NV_E5M2 : __NV_E4M3;
+  const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+  uint32_t w[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float2 f0 = __bfloat1622float2(h[2 * j]);
+    const float2 f1 = __bfloat1622float2(h[2 * j + 1]);
+    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, F);
+    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, F);
+    w[j] = (uint32_t)lo | ((uint32_t)hi << 16);
+  }
+  *reinterpret_cast<uint2*>(p) = make_uint2(w[0], w[1]);
+}
+
+__device__ __forceinline__ float amax_u4(const uint4& u, float am) {
+  const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(h[i]);
+    am = fmaxf(am, fmaxf(fabsf(f.x), fabsf(f.y)));
+  }
+  return am;
+}
+
 template <bool E5>
 __device__ __forceinline__ float fmax_of() { return E5 ? 57344.f : 448.f; }
 
@@ -116,6 +150,7 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_q8_k(const __nv_bfloat16* __r
 }
 
 // backward: swiglu_bwd's outputs (dab, h in bf16) plus dab quantized per row (the dgrad dxt = dab Wab operand)
+// Holds packed bf162 (uint4[IT] x 2 = 48 regs for IT=6) instead of 96 fp32 regs, cutting register pressure in half.
 template <int IT, bool E5>
 __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16* __restrict__ DH, const __nv_bfloat16* __restrict__ AB,
                                                             __nv_bfloat16* __restrict__ DAB, __nv_bfloat16* __restrict__ Hh,
@@ -124,12 +159,12 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
   if (r >= M) return;
   const int lane = threadIdx.x % 32;
   constexpr int N = IT * 256;
-  float da[IT * 8], db[IT * 8];
+  uint4 u_da[IT], u_db[IT];
   float am = 0.f;
 #pragma unroll
   for (int i = 0; i < IT; ++i) {
     const int c = i * 256 + lane * 8;
-    float a[8], b[8], dh[8], h[8];
+    float a[8], b[8], dh[8], h[8], da[8], db[8];
     ld8(DH + r * N + c, dh);
     ld8(AB + r * 2 * N + c, a);
     ld8(AB + r * 2 * N + N + c, b);
@@ -142,19 +177,16 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
 #endif
       const float as = a[j] * s;
       h[j] = as * b[j];
-      da[8 * i + j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));
-      db[8 * i + j] = dh[j] * as;
+      da[j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));
+      db[j] = dh[j] * as;
     }
     st8(Hh + r * N + c, h);
-    // the bf16 values the wgrad reads; the e4m3 / e5m2 copy quantizes the same rounded values
-    st8(DAB + r * 2 * N + c, da + 8 * i);
-    st8(DAB + r * 2 * N + N + c, db + 8 * i);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      da[8 * i + j] = __bfloat162float(__float2bfloat16_rn(da[8 * i + j]));
-      db[8 * i + j] = __bfloat162float(__float2bfloat16_rn(db[8 * i + j]));
-      am = fmaxf(am, fmaxf(fabsf(da[8 * i + j]), fabsf(db[8 * i + j])));
-    }
+    u_da[i] = pack8(da);
+    u_db[i] = pack8(db);
+    *reinterpret_cast<uint4*>(DAB + r * 2 * N + c) = u_da[i];
+    *reinterpret_cast<uint4*>(DAB + r * 2 * N + N + c) = u_db[i];
+    am = amax_u4(u_da[i], am);
+    am = amax_u4(u_db[i], am);
   }
   am = wmax(am);
   const float sc = fmaxf(am / fmax_of<E5>(), 1e-30f), inv = 1.f / sc;  // floor: a channel with amax ~ 1e-37
@@ -162,8 +194,8 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
 #pragma unroll
   for (int i = 0; i < IT; ++i) {
     const int c = i * 256 + lane * 8;
-    stq8<E5>(DAB8 + r * 2 * N + c, da + 8 * i, inv);
-    stq8<E5>(DAB8 + r * 2 * N + N + c, db + 8 * i, inv);
+    stq8_u4<E5>(DAB8 + r * 2 * N + c, u_da[i], inv);
+    stq8_u4<E5>(DAB8 + r * 2 * N + N + c, u_db[i], inv);
   }
   if (lane == 0) S[r] = sc;
 }
