@@ -16,6 +16,7 @@ run the TF32 kernels; operands are rounded to nearest tf32, the residual stream,
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Iterable
 from typing import cast
 
@@ -303,6 +304,11 @@ def _fwd_fake(
         t(m, DS),
         t(m, DS),
         t(m if kqln else 0, 2 * DS),  # qkr: the raw q | k (KQLN)
+        t(5 if slide else 0, d=torch.int64),  # e_idx
+        t(5 if slide else 0, DS, d=torch.int64),  # e_keys
+        t(5 if slide else 0, NH, 32, DS, d=F32),  # e_bias
+        t(3 if (slide and mask is not None) else 0, d=torch.int64),  # t_info
+        t(1 if (slide and mask is not None) else 0, tail_loop(_n0) if (slide and mask is not None) else 0, NH, 32, DS, d=F32),  # t_tb
     ]
 
 
@@ -439,7 +445,14 @@ def _fwd(
                 k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts, kq=kq, kq_eps=kq_eps),
             )
         o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
+        e_idx = s2.new_empty(0, dtype=torch.int64)
+        e_keys = s2.new_empty(0, DS, dtype=torch.int64)
+        e_bias = s2.new_empty(0, NH, 32, DS, dtype=F32)
+        t_info = s2.new_empty(0, dtype=torch.int64)
+        t_tb = s2.new_empty(0, 0, NH, 32, DS, dtype=F32)
         if slide:
+            opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+            has_tail = (mask is not None) or (not opt_on)
 
             def edges():
                 kmask, u = keys()
@@ -447,12 +460,17 @@ def _fwd(
                 gamma, wb = weights[_ld._GAMMA], weights[_ld._WBIAS]
                 return (
                     [_edge_tables(zg, gamma, wb, n, kmask, _n0, qblock, u) for zg in zs],
-                    _tail_tables(zs, gamma, wb, kmask, _n0, qblock),
+                    _tail_tables(zs, gamma, wb, kmask, _n0, qblock) if has_tail else None,
                 )
 
             edge_tables, tail = _ld._hoisted(_HOIST_EDGES, pair, (wkey, n, mk, qblock), edges, also) if hoist else edges()
             _slid_edges(o, q, k, v, edge_tables, a, groups, n)
-            _slid_tail(o, q, k, v, tail, a, n)
+            if tail is not None:
+                _slid_tail(o, q, k, v, tail, a, n)
+            if save:
+                e_idx, e_keys, e_bias = edge_tables[0]
+                if tail is not None:
+                    t_info, t_tb = tail
         o = o.view(m, DS)
         if "post" in f8:
             out8 = f8mod.post_fwd8(s2, o, sg, mod, p8, eps=eps, nmod=nmod, options=opts)
@@ -495,6 +513,11 @@ def _fwd(
             x2,
             t,
             qkr,
+            e_idx,
+            e_keys,
+            e_bias,
+            t_info,
+            t_tb,
         ],
     )
 
@@ -554,7 +577,7 @@ def _bwd(
         sm100_atom_local as local,
     )
 
-    bias2, mod, mkv, q, k, v, sg, x1, xkv, o, lse, u, a2, x2, t, qkr = saved
+    bias2, mod, mkv, q, k, v, sg, x1, xkv, o, lse, u, a2, x2, t, qkr, e_idx, e_keys, e_bias, t_info, t_tb = saved
     if parallel_kv == 2:  # one AdaLN for q and k / v: xkv is x1
         xkv = x1
     opts = (
@@ -589,13 +612,24 @@ def _bwd(
         da2, du, gated, do, dd, cs_so, cs_sc2 = k90.post_bwd(
             dab, dyp, s2 if pars else a2, mod, u, sg, o, pb, dmod, dp, n, tf32, eps=eps, nmod=nmod, shared=sh, options=opts
         )
+        opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+        has_tail = slide and ((t_info.numel() > 0) or (not opt_on))
         if (
             slide
         ):  # the edge and tail windows: their do / dd rows zeroed for the window kernels, their gradients from the edge / tail kernels
-            etab = _edge_tables(z, weights[_ld._GAMMA], weights[_ld._WBIAS], n, kmask, _n0, qblock, uid)
-            ttab = _tail_tables([z], weights[_ld._GAMMA], weights[_ld._WBIAS], kmask, _n0, qblock)
+            etab = (
+                (e_idx, e_keys, e_bias)
+                if (opt_on and e_idx.numel() > 0)
+                else _edge_tables(z, weights[_ld._GAMMA], weights[_ld._WBIAS], n, kmask, _n0, qblock, uid)
+            )
             edges = _slid_edges_bwd(do, dd, q, k, v, etab, a, n)
-            tails = _slid_tail_bwd(do, dd, q, k, v, ttab, a, n)
+            if has_tail:
+                ttab = (
+                    (t_info, t_tb)
+                    if (opt_on and t_info.numel() > 0)
+                    else _tail_tables([z], weights[_ld._GAMMA], weights[_ld._WBIAS], kmask, _n0, qblock)
+                )
+                tails = _slid_tail_bwd(do, dd, q, k, v, ttab, a, n)
         dbias = local.attn_bwd_mma(
             q.view(a, n, DS),
             k.view(a, n, DS),
@@ -610,8 +644,11 @@ def _bwd(
         dzk, dgamma_pair, dwb = local.pair_bias_bwd_mma(z, p["gamma"], p["wbias"], dbias)
         if slide:  # after the kernels wrote dp and dz: add the edge windows' dq / dk / dv / d z, then the tail windows'
             dz, dg_e, dwb_e = _slid_edges_add(edges, etab, dp, dzk, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n)
-            dg_t, dwb_t = _slid_tail_add(tails, ttab, dp, dz, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n)
-            dgamma_pair, dwb = dgamma_pair + dg_e + dg_t, dwb + dwb_e + dwb_t
+            if has_tail:
+                dg_t, dwb_t = _slid_tail_add(tails, ttab, dp, dz, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n)
+                dgamma_pair, dwb = dgamma_pair + dg_e + dg_t, dwb + dwb_e + dwb_t
+            else:
+                dgamma_pair, dwb = dgamma_pair + dg_e, dwb + dwb_e
         else:
             dz = dzk
         if kqln:  # the flat q / k LayerNorm backward on dp's dq / dk (after the attention backward and the edge windows)
@@ -628,44 +665,81 @@ def _bwd(
         else:
             dc, nc = k90.cond_bwd(dmod, dmkv, c2, pb, tf32, options=opts)
             c2g = c2
-        mm = lambda x, y: _mmT(x, y, tf32)
-        dwgq = mm(dp[:, 0:256], x1)  # [dg | dq]^T x1 -> Wg, Wq
-        dwkv = mm(dp[:, 256:512], xkv)  # [dk | dv]^T xkv -> Wk, Wv
-        dwo = mm(du, gated)
-        dwab = mm(dab[:, :512], x2)  # [Wa; Wb]
-        dwu = mm(dab[:, 512:], x2) if up else None  # W_u (the up-gate)
-        dwd = mm(dt, hh)
-        dc1 = mm(dmod[:, 0:256], nc)  # d W' of (Ws1', Wb1')
-        dc2 = mm(dmod[:, 384:640], nc)  # (Ws2', Wb2')
-        dckv = mm(dmkv, nc)  # (Wkp', Wks')
-        dwso = mm(dmod[:, 256:384], c2g)
-        dwst = mm(dmod[:, 640:768], c2g)
         outs = [torch.empty(w.shape, device=dev, dtype=w.dtype) for w in weights]
-        k90.finalize(
-            {
-                "dwgq": dwgq,
-                "dwkv": dwkv,
-                "dwo": dwo,
-                "dwab": dwab,
-                "dwd": dwd,
-                "dc1": dc1,
-                "dc2": dc2,
-                "dckv": dckv,
-                "dwso": dwso,
-                "dwst": dwst,
-                "cs_sc1": cs_sc1,
-                "cs_bq": cs_bq,
-                "cs_so": cs_so,
-                "cs_sc2": cs_sc2,
-                "cs_st": cs_st,
-                "cs_bs": cs_bs,
-                "dgamma_pair": dgamma_pair,
-                "dwb": dwb,
-            },
-            weights,
-            outs,
-            dev.index if dev.index is not None else torch.cuda.current_device(),
-        )
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        use_fused_wgrad = (not tf32) and os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+        if use_fused_wgrad:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            out_dwu = torch.empty(wup.shape, device=dev, dtype=wup.dtype) if up and wup is not None else None
+            atom90_train.wgrad_and_finalize_bf16(
+                dp=dp,
+                x1=x1,
+                xkv=xkv,
+                du=du,
+                gated=gated,
+                dab=dab,
+                x2=x2,
+                dt=dt,
+                hh=hh,
+                dmod=dmod,
+                dmkv=dmkv,
+                nc=nc,
+                c2g=c2g,
+                shared=shared,
+                up=up,
+                cs_sc1=cs_sc1,
+                cs_bq=cs_bq,
+                cs_so=cs_so,
+                cs_sc2=cs_sc2,
+                cs_st=cs_st,
+                cs_bs=cs_bs,
+                dgamma_pair=dgamma_pair,
+                dwb=dwb,
+                weights=weights,
+                outs=outs,
+                out_dwu=out_dwu,
+                device_index=dev_idx,
+            )
+            dwu = out_dwu
+        else:
+            mm = lambda x, y: _mmT(x, y, tf32)
+            dwgq = mm(dp[:, 0:256], x1)  # [dg | dq]^T x1 -> Wg, Wq
+            dwkv = mm(dp[:, 256:512], xkv)  # [dk | dv]^T xkv -> Wk, Wv
+            dwo = mm(du, gated)
+            dwab = mm(dab[:, :512], x2)  # [Wa; Wb]
+            dwu = mm(dab[:, 512:], x2) if up else None  # W_u (the up-gate)
+            dwd = mm(dt, hh)
+            dc1 = mm(dmod[:, 0:256], nc)  # d W' of (Ws1', Wb1')
+            dc2 = mm(dmod[:, 384:640], nc)  # (Ws2', Wb2')
+            dckv = mm(dmkv, nc)  # (Wkp', Wks')
+            dwso = mm(dmod[:, 256:384], c2g)
+            dwst = mm(dmod[:, 640:768], c2g)
+            k90.finalize(
+                {
+                    "dwgq": dwgq,
+                    "dwkv": dwkv,
+                    "dwo": dwo,
+                    "dwab": dwab,
+                    "dwd": dwd,
+                    "dc1": dc1,
+                    "dc2": dc2,
+                    "dckv": dckv,
+                    "dwso": dwso,
+                    "dwst": dwst,
+                    "cs_sc1": cs_sc1,
+                    "cs_bq": cs_bq,
+                    "cs_so": cs_so,
+                    "cs_sc2": cs_sc2,
+                    "cs_st": cs_st,
+                    "cs_bs": cs_bs,
+                    "dgamma_pair": dgamma_pair,
+                    "dwb": dwb,
+                },
+                weights,
+                outs,
+                dev_idx,
+            )
     dsingle = _ld._unpadded(dx.view(a, 1, n, DS), single.shape)
     if shared:  # the gradient of the one shared row set, split evenly over the expanded view's A copies (autograd sums them back)
         dcond = _ld._unpadded(
@@ -676,7 +750,7 @@ def _bwd(
         dcond = _ld._unpadded(dc.view(a, 1, n, DC), cond.shape)
     dpair = dz[: pair.shape[1]].reshape(pair.shape).to(pair.dtype)
     kq_grads = [cs_kq[128 * i : 128 * (i + 1)].to(w.dtype).clone() for i, w in enumerate(kq_leaves)] if kqln else []
-    up_grads = [cast(torch.Tensor, dwu).to(cast(torch.Tensor, wup).dtype)] if up else []  # (both set when up)
+    up_grads = [cast(torch.Tensor, dwu).to(cast(torch.Tensor, wup).dtype)] if (up and not use_fused_wgrad) else ([cast(torch.Tensor, dwu)] if up else [])
     return [dsingle, dcond, dpair, *outs, *kq_grads, *up_grads]
 
 
