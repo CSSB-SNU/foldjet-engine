@@ -2422,13 +2422,13 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   TORCH_CHECK(stats.is_contiguous() && stats.scalar_type() == torch::kFloat32 && stats.numel() == S * N * 2,
               "stats: contiguous fp32 [S, N, 2] (mean, rstd) from the forward prologue");
   TORCH_CHECK(mask.is_contiguous() && mask.scalar_type() == torch::kBFloat16, "mask: contiguous bf16 [S, N]");
-  // 8 s blocks of 32 rows a CTA (S % 256 == 0), or 4 (S % 128 == 0: the depth 384 of Boltz-2 / MiniWorld runs unpadded)
-  const bool sb8 = S % (PB_BS * PB_SB) == 0;
-  TORCH_CHECK(N % PB_BI == 0 && (sb8 || S % (PB_BS * PB_SB / 2) == 0),
-              "the kernel tiles ", PB_BI, " tokens x ", PB_BS * PB_SB / 2, " rows");
+  // 8 s blocks of 32 rows a CTA (S % 256 == 0), 4 (S % 128 == 0), or 2 (S % 64 == 0: AF3 depth 64 runs unpadded)
+  const int sbt = (S % (PB_BS * PB_SB) == 0) ? PB_SB : (S % (PB_BS * PB_SB / 2) == 0) ? (PB_SB / 2) : (PB_SB / 4);
+  TORCH_CHECK(N % PB_BI == 0 && S % (PB_BS * sbt) == 0,
+              "the kernel tiles ", PB_BI, " tokens x ", PB_BS * (PB_SB / 4), " rows");
   auto opts = m.options();
   auto dm = torch::empty({1, S, N, (long)CM_MSA}, opts);
-  dim3 grid(N / PB_BI, S / (PB_BS * (sb8 ? PB_SB : PB_SB / 2)));
+  dim3 grid(N / PB_BI, S / (PB_BS * sbt));
   // d_msa 256 (one CTA per SM): the persistent balanced grid, at every length
   if constexpr (CM_MSA == 256) {
     int dev = 0, sms = 0;
@@ -2447,6 +2447,7 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
     } else {
       cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
       cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
     }
     pb_attr = true;
   }
@@ -2470,7 +2471,9 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   if constexpr (CM_MSA == 256) {
     pb_launch(opm_prologue_bwd_kernel<PB_SB, true>);
   } else {
-    if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+    if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB>);
+    else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+    else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4>);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
@@ -2616,6 +2619,9 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
 
 #if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
 #include "opm_bwd_pair.cuh"
+#if defined(MINIWORLD_OPM_FUSED) && OPM_CM == 64 && OPM_CZ == 128
+#include "opm_bwd_fused.cuh"
+#endif
 #endif
 
 #if defined(MINIWORLD_OPM_FP8)
@@ -3014,7 +3020,7 @@ std::vector<torch::Tensor> opm_native_prologue(torch::Tensor m,torch::Tensor mas
   TORCH_CHECK(m.is_cuda() && m.is_contiguous() && m.scalar_type()==torch::kBFloat16 && m.dim()==3 && m.size(2)==64,
       "native OPM input must be contiguous BF16 [S,N,64]");
   int S=m.size(0),N=m.size(1);
-  TORCH_CHECK(S%256==0 && N%64==0 && mask.is_contiguous() && mask.scalar_type()==torch::kBool
+  TORCH_CHECK(S%64==0 && N%64==0 && mask.is_contiguous() && mask.scalar_type()==torch::kBool
       && mask.device()==m.device() && mask.numel()==S*N && p.size()==8,"native OPM mask/shape contract");
   auto fo=m.options().dtype(torch::kFloat32);
   auto a=torch::empty({N*32,S},m.options()),b=torch::empty_like(a);
@@ -3430,7 +3436,13 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
               "a2 / bt: contiguous bf16 [N * 32, S]");
   const long rows = a2.size(0), S = a2.size(1), N = rows / CH;
   TORCH_CHECK(rows % CH == 0 && (route >= 1 ? N % 8 == 0 : N % 16 == 0) && S % BK == 0 && S >= BK, "fused OPM: N % 16 (route 1: N % 8), S % 64");
-  TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N && bits.size(1) % 4 == 0, "bits: int32 [N, S / 32]");
+  const bool is_norm = (route == 5 && bits.scalar_type() == torch::kFloat32);
+  if (is_norm) {
+    TORCH_CHECK(bits.is_contiguous() && bits.numel() == N * N, "norm: fp32 [N, N]");
+  } else {
+    TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N
+                && (route == 5 ? bits.size(1) % 2 == 0 : bits.size(1) % 4 == 0), "bits: int32 [N, S / 32]");
+  }
   TORCH_CHECK(wperm.scalar_type() == torch::kBFloat16 && wperm.is_contiguous() && wperm.numel() == 128 * 1024, "wperm: bf16 [128, 1024] (k-permuted)");
   TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.numel() == 128, "bias: fp32 [128]");
   if (residual.has_value())
@@ -3454,10 +3466,12 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     enc3(&p.mL, a2.data_ptr(), S, N, 32, (uint64_t)S * 64, (uint64_t)S * 2, 64, 8, 8);
     enc3(&p.mR, bt.data_ptr(), S, rows, 1, (uint64_t)S * 2, (uint64_t)S * 2 * rows, 64, 128, 1);
     enc3(&p.mW, wperm.data_ptr(), 1024, 128, 1, 2048, 2048 * 128, 64, 128, 1);
-    p.bias = bias.data_ptr<float>(); p.bits = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+    p.bias = bias.data_ptr<float>();
+    p.bits = is_norm ? nullptr : reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+    p.norm = is_norm ? bits.data_ptr<float>() : nullptr;
     p.residual = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
     p.z = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
-    p.n = (int)N; p.Sp = (int)S; p.bw = (int)bits.size(1);
+    p.n = (int)N; p.Sp = (int)S; p.bw = is_norm ? 0 : (int)bits.size(1);
     p.tilesI = (int)((N + 15) / 16); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
     p.dmin = (float)dmin; p.doff = (float)doff; p.after = after != 0;
     static bool ready = false;
@@ -3541,6 +3555,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
   m.def("opm_bwd_pair", &opm_bwd_pair, "dO and dWo in one pass over dz / n (d_pair 128)", py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("o"),
         py::arg("ni"), py::arg("nj"), py::arg("after") = 0);
+#if defined(MINIWORLD_OPM_FUSED) && OPM_CM == 64
+  m.def("opm_bwd_dwo_prescaled", &opm_bwd_dwo_prescaled, "Zero-O Hopper WGMMA+TMA dWo from prescaled dzp, a2, bt",
+        py::arg("dzp"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
+#endif
 #endif
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",

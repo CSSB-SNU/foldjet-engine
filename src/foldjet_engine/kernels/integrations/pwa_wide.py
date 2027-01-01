@@ -19,9 +19,7 @@ Every kernel is built per (d_msa, d_hidden) / d_pair. The MiniWorld shape (64 / 
 """
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
-import os
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +27,8 @@ import torch
 import torch.nn.functional as F
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
+from foldjet_engine.kernels import _cast_cuda
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.integrations import pwa_lt as _lt
 
@@ -200,7 +200,7 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
             wv16, wg16, wo16 = (t.detach().to(bf).contiguous() for t in (wv, wg, wo))
             return _f8.forward_wide(m, wv, lnw, lnb, wv16, wg16, wo16, eps_m, w16, kv)
     if save:
-        wv16 = wv.detach().to(bf).contiguous()
+        wv16, wg16, wo16 = _cast_cuda.cast([wv.detach(), wg.detach(), wo.detach()], [bf, bf, bf], force=True)
     # inference: the bf16 weight forms are made while the weights are unchanged (a capture reads the entry its eager warm-up made: no cast
     # kernels in the graph)
     else:
@@ -217,8 +217,6 @@ def _forward_math(args: list[torch.Tensor], eps_m: float, eps_z: float, p_drop: 
     if p_drop > 0:  # the module's drop_msa: one keep-mask per (token, channel) shared over the MSA rows
         dmask = (torch.rand(m.shape[1], d_msa, device=m.device, dtype=bf) > p_drop).to(bf)
         dscale = 1.0 / (1.0 - p_drop)
-    if save:
-        wg16, wo16 = wg.detach().to(bf).contiguous(), wo.detach().to(bf).contiguous()
     if is_big(d_msa, hc // H):  # gate_out_w split at the gated product; training keeps the sigmoid gate g for the backward
         if not save:
             a, _ = kv.gate_w(o, y, wg16, False) if BIG_INFER_Y else kv.gate_w(o, m, wg16, False, lnw, lnb, eps_m)
@@ -312,11 +310,7 @@ def _backward_op(
     s, n, d_msa = m.shape
     d_pair, hc = z.shape[2], wv.shape[0]
     kv, kp = _value(d_msa, hc // H), _pair(d_pair)
-    wg16, wv16, wo16 = (
-        wg.to(bf).contiguous(),
-        wv.to(bf).contiguous(),
-        wo.to(bf).contiguous(),
-    )
+    wg16, wv16, wo16 = _cast_cuda.cast([wg.detach(), wv.detach(), wo.detach()], [bf, bf, bf], force=True)
     dres = dres.contiguous()
     # the residual's gradient is dres itself; the update's is dres * mask / (1 - p) (what autograd of x * mask / (1-p) gives)
     if not p_drop:
@@ -362,22 +356,21 @@ def _backward_op(
         w16,
         dw,
         lnz_w.detach().float().contiguous(),
-        torch.zeros_like(lnz_w, dtype=torch.float32),
+        _zeros32(lnz_w),
         eps_z,
         wb.detach(),
     )
-    cp = lambda t, ref: t.to(ref.dtype, copy=True)  # a custom op's returns may not alias each other (dlw / dlb, dWg / dWv are slices)
-    return [
-        dm,
-        dz,
-        cp(dlw, lnm_w),
-        cp(dlb, lnm_b),
-        cp(dwgv[hc:], wv),
-        cp(dwgv[:hc], wg),
-        cp(dzw, lnz_w),
-        cp(dwb, wb),
-        cp(dwo, wo),
-    ]
+    # Batch all parameter gradient casts/copies in one launch (dlw/dlb/dzw/dwb are already fresh non-aliasing fp32 tensors;
+    # dwgv[hc:] and dwgv[:hc] are slices so force=True gives them non-aliasing output buffers).
+    p_srcs = [dlw, dlb, dwgv[hc:], dwgv[:hc], dzw, dwb, dwo]
+    p_refs = [lnm_w, lnm_b, wv, wg, lnz_w, wb, wo]
+    need_idx = [i for i, (s_, r_) in enumerate(zip(p_srcs, p_refs, strict=True)) if s_.dtype != r_.dtype or i in (2, 3)]
+    out_p = list(p_srcs)
+    if need_idx:
+        casted = _cast_cuda.cast([p_srcs[i] for i in need_idx], [p_refs[i].dtype for i in need_idx], force=True)
+        for i, t in zip(need_idx, casted, strict=True):
+            out_p[i] = t
+    return [dm, dz, *out_p]
 
 
 class PwaWideFn(torch.autograd.Function):

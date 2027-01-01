@@ -17,7 +17,8 @@ struct Params {
   CUtensorMap mR;      // BT bf16 [n*32][S]:         dims {S, n*32},        box {64, 128},   128B swizzle
   CUtensorMap mW;      // Wout [128][1024] bf16:     dims {1024, 128},      box {64, 128},   128B swizzle
   const float* bias;
-  const unsigned* bits;                      // [fje] mask bit rows [n][bw]
+  const unsigned* bits;                      // [fje] mask bit rows [n][bw] (or null when norm != nullptr)
+  const float* norm;                         // [fje] optional fp32 [n][n] divisor table (training fused forward)
   const __nv_bfloat16* residual;             // [fje] or null
   __nv_bfloat16* z;
   int n, Sp, bw, tilesI, tilesJ, tiles;
@@ -207,16 +208,31 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
     // [fje] the divisors of this lane group's two pairs, from the mask bit rows: each of the group's four lanes counts a quarter of the words, while
     // the ring fills
     float inv0, inv1;
-    {
+    if (p.norm != nullptr) {
       const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
-      const uint4* bi = reinterpret_cast<const uint4*>(p.bits + (size_t)(iBase + (pr0 & 7)) * p.bw);
-      const uint4* bj0 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr0 >> 3)) * p.bw);
-      const uint4* bj1 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr1 >> 3)) * p.bw);
+      inv0 = 1.f / __ldg(p.norm + (size_t)(iBase + (pr0 & 7)) * p.n + jBase + (pr0 >> 3));
+      inv1 = 1.f / __ldg(p.norm + (size_t)(iBase + (pr1 & 7)) * p.n + jBase + (pr1 >> 3));
+    } else {
+      const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
       int c0 = 0, c1 = 0;
-      for (int k = tig; k < p.bw / 4; k += 4) {
-        const uint4 x = __ldg(bi + k), y0 = __ldg(bj0 + k), y1 = __ldg(bj1 + k);
-        c0 += __popc(x.x & y0.x) + __popc(x.y & y0.y) + __popc(x.z & y0.z) + __popc(x.w & y0.w);
-        c1 += __popc(x.x & y1.x) + __popc(x.y & y1.y) + __popc(x.z & y1.z) + __popc(x.w & y1.w);
+      if (p.bw >= 4) {
+        const uint4* bi = reinterpret_cast<const uint4*>(p.bits + (size_t)(iBase + (pr0 & 7)) * p.bw);
+        const uint4* bj0 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr0 >> 3)) * p.bw);
+        const uint4* bj1 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr1 >> 3)) * p.bw);
+        for (int k = tig; k < p.bw / 4; k += 4) {
+          const uint4 x = __ldg(bi + k), y0 = __ldg(bj0 + k), y1 = __ldg(bj1 + k);
+          c0 += __popc(x.x & y0.x) + __popc(x.y & y0.y) + __popc(x.z & y0.z) + __popc(x.w & y0.w);
+          c1 += __popc(x.x & y1.x) + __popc(x.y & y1.y) + __popc(x.z & y1.z) + __popc(x.w & y1.w);
+        }
+      } else {
+        const unsigned* bi = p.bits + (size_t)(iBase + (pr0 & 7)) * p.bw;
+        const unsigned* bj0 = p.bits + (size_t)(jBase + (pr0 >> 3)) * p.bw;
+        const unsigned* bj1 = p.bits + (size_t)(jBase + (pr1 >> 3)) * p.bw;
+        for (int k = tig; k < p.bw; k += 4) {
+          const unsigned x = __ldg(bi + k);
+          c0 += __popc(x & __ldg(bj0 + k));
+          c1 += __popc(x & __ldg(bj1 + k));
+        }
       }
       c0 += __shfl_xor_sync(~0u, c0, 1); c0 += __shfl_xor_sync(~0u, c0, 2);
       c1 += __shfl_xor_sync(~0u, c1, 1); c1 += __shfl_xor_sync(~0u, c1, 2);

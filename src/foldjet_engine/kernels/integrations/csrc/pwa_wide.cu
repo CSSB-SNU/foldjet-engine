@@ -1054,6 +1054,14 @@ inline bf16* W(torch::Tensor& t) { return reinterpret_cast<bf16*>(t.data_ptr<at:
 void check_bf16(const torch::Tensor& t, const char* what) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kBFloat16 && t.is_contiguous(), what, ": contiguous cuda bf16");
 }
+__global__ void pw_ln_reduce(const float* __restrict__ part, float* __restrict__ dgam, float* __restrict__ dbet, int rows) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= 2 * D) return;
+  float v = 0.f;
+  for (int r = 0; r < rows; ++r) v += part[(long)r * (2 * D) + c];
+  if (c < D) dgam[c] = v;
+  else dbet[c - D] = v;
+}
 }  // namespace
 
 std::vector<torch::Tensor> ln_vg_w(torch::Tensor m, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wv, double eps, bool save_y) {
@@ -1135,8 +1143,11 @@ std::vector<torch::Tensor> dm_bwd_w(torch::Tensor dvh, torch::Tensor dgv, torch:
   auto part = torch::empty({grid, 2, (long)D}, m.options().dtype(torch::kFloat));
   dm_bwd_kernel<<<grid, NT, smem, at::cuda::getCurrentCUDAStream()>>>(P(dvh), W(dgv), P(m), stats.data_ptr<float>(), P(dres), P(wgvt), lnw.data_ptr<float>(), W(dm), part.data_ptr<float>(), N, S, ntile);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  auto red = part.sum(0);
-  return {dm, red[0], red[1]};
+  auto dgam = torch::empty({(long)D}, m.options().dtype(torch::kFloat));
+  auto dbet = torch::empty({(long)D}, m.options().dtype(torch::kFloat));
+  pw_ln_reduce<<<(2 * D + 127) / 128, 128, 0, at::cuda::getCurrentCUDAStream()>>>(part.data_ptr<float>(), dgam.data_ptr<float>(), dbet.data_ptr<float>(), grid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {dm, dgam, dbet};
 }
 
 #else  // PW_BIG
@@ -1218,8 +1229,11 @@ std::vector<torch::Tensor> ln_bwd_w(torch::Tensor dy, torch::Tensor m, torch::Te
   auto part = torch::empty({grid, 2, (long)D}, m.options().dtype(torch::kFloat));
   ln_bwd_big_kernel<<<grid, LB_WARPS * 32, 0, at::cuda::getCurrentCUDAStream()>>>(dy.data_ptr<float>(), P(m), stats.data_ptr<float>(), P(dres), lnw.data_ptr<float>(), W(dm), part.data_ptr<float>(), rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  auto red = part.sum(0);
-  return {dm, red[0], red[1]};
+  auto dgam = torch::empty({(long)D}, m.options().dtype(torch::kFloat));
+  auto dbet = torch::empty({(long)D}, m.options().dtype(torch::kFloat));
+  pw_ln_reduce<<<(2 * D + 127) / 128, 128, 0, at::cuda::getCurrentCUDAStream()>>>(part.data_ptr<float>(), dgam.data_ptr<float>(), dbet.data_ptr<float>(), grid);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {dm, dgam, dbet};
 }
 #endif  // PW_BIG
 

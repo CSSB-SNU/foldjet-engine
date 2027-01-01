@@ -30,10 +30,8 @@ bf16 on sm_90a (inference pads S to a multiple of 128 only), normalize_before_pr
 # history: docs/version_history/kernels.integrations.opm_train.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import functools
-import os
 from pathlib import Path
 from typing import Any, cast
 
@@ -41,6 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _cast_cuda
 
 CM, CH, CZ = 64, 32, 128
@@ -826,25 +825,42 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
     return z
 
 
+#: Small-S fused training switch (zero O / zero dO in HBM via opm_fused_cf + opm_bwd_fused, CM=64, CZ=128, S <= FUSED_TRAIN_MAX_S)
+FUSED_TRAIN = True
+FUSED_TRAIN_MAX_S = 128
+
+
+def _use_fused_train(s: int, n: int, cm: int, cz: int) -> bool:
+    return FUSED_TRAIN and cm == CM and cz == CZ and s <= FUSED_TRAIN_MAX_S and s % 64 == 0 and n % 16 == 0
+
+
 def _forward_train(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, after, pbias, dmin, doff):
     """The H100 training forward at every width: one launch packs the weight forms of both passes, then the persistent TMA prologue, the grouped
-    product (cuBLASLt) and the epilogue.  The weight forms the backward needs are kept."""
+    product (cuBLASLt) and the epilogue.  For small S (CM=64, CZ=128, S <= FUSED_TRAIN_MAX_S), runs zero-O fused forward (`opm_fused_cf`)
+    so O [N*32, N*32] never touches HBM.  The weight forms the backward needs are kept."""
     m, mk = msa[0].contiguous(), mask[0].contiguous()
     if mk.dtype != torch.bool:
         mk = mk != 0
     s, n, cm, cz = m.shape[0], m.shape[1], m.shape[2], wo.shape[0]
-    ext = _ext(msa.device, native=True, cm=cm, cz=cz)
+    fused_train = _use_fused_train(s, n, cm, cz)
+    ext = _ext(msa.device, native=True, cm=cm, cz=cz, fused=fused_train)
     gam, bet, wa16, wb16, wo16, ob, wot, bwp = packed = ext.opm_native_pack(
         [t.detach().contiguous() for t in (lnw, lnb, wa, wb, wo, bo)], False
     )
     dkw = {} if (dmin, doff) == (1.0, 0.0) else {"dmin": float(dmin), "doff": float(doff)}  # the pair divisor max(count, dmin) + doff
-    if s % 256:  # a depth that is an odd multiple of 128 (`outer_product_mean` pads the other cases)
+    if s % 128:  # S % 64 == 0 (e.g. AF3 depth 64): native 64-row WGMMA prologue (no 4x padding to 256)
+        a2, bt, stats, mask16, norm = ext.opm_native_prologue(m, mk, packed, float(eps), True, True, **dkw)
+    elif s % 256:  # a depth that is an odd multiple of 128 (`outer_product_mean` pads the other cases)
         a2, bt, stats, mask16, norm = ext.opm_native_prologue_tma(m, mk, packed, float(eps), True, True, **dkw)
     else:
         pb = pbias.detach().float().contiguous() if pbias is not None else None
         a2, bt, stats, mask16, norm = ext.opm_prologue_wide(m, mk, gam, bet, wa16, wb16, float(eps), True, pb, True, **dkw)
-    o = _gemm("o", a2, bt.t())  # the grouped outer product [(i,c), (j,e)]
-    z = ext.opm_epilogue(o, norm, wo16, ob, n, n, residual, int(after))
+    if fused_train:
+        z = ext.opm_fused_infer(a2, bt, norm, wo16, ob, residual, int(after), route=5, **dkw)
+        o = msa.new_empty((0,))
+    else:
+        o = _gemm("o", a2, bt.t())  # the grouped outer product [(i,c), (j,e)]
+        z = ext.opm_epilogue(o, norm, wo16, ob, n, n, residual, int(after))
     ctx.save_for_backward(m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo, o)
     ctx.packed = [gam, bet, wot, bwp]
     ctx.eps = eps
@@ -853,20 +869,32 @@ def _forward_train(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, residual, afte
 
 def _backward_train(ctx, dz):
     """Backward of `_forward_train`: dO and dWo (one kernel at d_pair 128, `opm_bwd_pair`), the products dA / dB, the prologue
-    backward and its finish.  Gradients come back in the parameters' dtype."""
+    backward and its finish.  When O was omitted (small-S fused training), runs `opm_bwd_fused` (zero O / zero dO in HBM).
+    Gradients come back in the parameters' dtype."""
     m, mask16, norm, a2, bt, stats, lnw, lnb, wa, wb, wo, bo, o = ctx.saved_tensors
     gam, bet, wot, bwp = ctx.packed
     s, n, cm, cz = m.shape[0], m.shape[1], m.shape[2], wo.shape[0]
-    ext = _ext(dz.device, native=True, cm=cm, cz=cz)
-    if cz == CZ:
+    fused_train = o.numel() == 0
+    ext = _ext(dz.device, native=True, cm=cm, cz=cz, fused=fused_train)
+    if fused_train:
+        dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, wot, n, n, int(ctx.after))
+        dWo = ext.opm_bwd_dwo_prescaled(dzp, a2, bt, n, s)
+        del dzp
+        dA = _gemm("da", bt.t(), dO.t())
+        dB = _gemm("db", a2.t(), dO)
+        del dO
+    elif cz == CZ:
         dO, dWo, dbo = ext.opm_bwd_pair(dz[0].contiguous(), norm, wot, o, n, n, int(ctx.after))
+        dA = _gemm("da", bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous
+        dB = _gemm("db", a2.t(), dO)  # [s, (j,e)]
+        del dO
     else:
         dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, wot, n, n, int(ctx.after))
         dWo = ext.opm_dwo(dzp, o, n, n)
         del dzp
-    dA = _gemm("da", bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous
-    dB = _gemm("db", a2.t(), dO)  # [s, (j,e)]
-    del dO
+        dA = _gemm("da", bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous
+        dB = _gemm("db", a2.t(), dO)  # [s, (j,e)]
+        del dO
     # the projection biases (RoseTTAFold3): left[s, i, c] = mask[s, i] (proj + b_L[c]), so db_L[c] = sum_{s, i} mask[s, i] dA[s, i, c]
     # (dA is the gradient of the grouped A2 in [s, (i, c)] order), one fp32-accumulated GEMV per side
     db = None
@@ -1141,10 +1169,12 @@ def outer_product_mean(
         fits = not after and (msa.shape[3], cz) == (CM, CZ) and not (with_bias and module.to_left.bias is not None) and not fp8_train
     else:  # inference: the wide prologue works on 128-row tiles, so no kernel needs the 128 masked rows more (off with the opt-in FP8 route, S % 256)
         fits = DEPTH128_INFER and opm_fp8.POLICY not in ("bound", "calib")
-    s_mult = 128 if h100 and fits else 256
+    s_mult = 64 if (h100 and fits and torch.is_grad_enabled()) else (128 if h100 and fits else 256)
     pn, ps = -n0 % 64, -msa.shape[1] % s_mult
-    if torch.is_grad_enabled() and s_mult == 128 and (msa.shape[1] + ps) % 256 and msa.shape[1] + ps not in _TMA_TRAIN_DEPTHS:
-        ps += 128  # the native prologue (every training depth outside the TMA set) takes a multiple of 256
+    if torch.is_grad_enabled() and s_mult == 64:
+        s_pad = msa.shape[1] + ps
+        if s_pad % 256 and s_pad % 128 == 0 and s_pad not in _TMA_TRAIN_DEPTHS:
+            ps += 128  # odd multiples of 128 outside _TMA_TRAIN_DEPTHS pad to 256; odd multiples of 64 run opm_native_prologue directly
     if pn or ps:
         msa = torch.nn.functional.pad(msa, (0, 0, 0, pn, 0, ps))
         mask = torch.nn.functional.pad(mask, (0, pn, 0, ps))
