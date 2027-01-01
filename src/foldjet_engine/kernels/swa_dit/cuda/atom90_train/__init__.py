@@ -10,6 +10,16 @@ import torch
 
 _DIR = Path(__file__).parent
 _WG_SMEM = 3 * (2 * 64 * 64 * 2 + 2 * 64 * 64 * 2)  # 98,304 bytes (3 stages x 32 KB, 2 CTAs/SM)
+_ATTN_FWD_SMEM = 64 * 132 * 4 + 2 * (64 + 160 + 160) * 32 * 2  # 82,944 bytes (2 CTAs/SM)
+_ATTN_DQ_SMEM = 64 * 132 * 4 + 2 * ((64 * 2 + 160 * 2) * 32 * 2 + 2 * 64 * 4)  # 92,160 bytes (2 CTAs/SM)
+_ATTN_DKV_SMEM = 4 * 16 * 132 * 4 + 2 * ((192 * 2 + 64 * 2) * 32 * 2 + 2 * 192 * 4)  # 102,400 bytes (2 CTAs/SM)
+_TR_BWD_SMEM = 4 * 32768 + 4 * 16384 + 4 * 32 * 128 + 16  # 213,008 bytes
+_POST_BWD_SMEM = 5 * 32768 + 8 * 32 * 128 + 16 + 3 * 8192 + 2 * 32 * 128  # 229,392 bytes
+_EDGE_FWD_SMEM = 32 * 132 * 4 + (32 + 128 + 128) * 32 * 2  # 35,328 bytes
+_EDGE_BWD_SMEM = 32 * 132 * 4 + 32 * 128 * 4 + (32 * 2 + 128 * 2) * 32 * 2 + 2 * 32 * 136 * 2  # 71,168 bytes
+_POST_FWD_SMEM_32 = 3 * (32768 + 16384) + 2 * 5 * 32 * 128 + 16 * 3  # 188,464 bytes
+_POST_FWD_SMEM_40 = 3 * (32768 + 16384) + 2 * 5 * 40 * 128 + 16 * 3  # 198,704 bytes
+_SM90_ATOM_DIR = _DIR.parent.parent.parent / "augmented_attention" / "cuda" / "sm90_atom"
 
 _WNAMES = (
     "g1",
@@ -116,6 +126,28 @@ class _GammaFinArgs(ctypes.Structure):
     ]
 
 
+class _CondBwdShArgs(ctypes.Structure):
+    _fields_ = [
+        ("dmodp", ctypes.c_void_p),
+        ("dmkvp", ctypes.c_void_p),
+        ("c", ctypes.c_void_p),
+        ("w", ctypes.c_void_p * 8),
+        ("g", ctypes.c_void_p * 3),
+        ("ds_out", ctypes.c_void_p),
+        ("dk_out", ctypes.c_void_p),
+        ("n_out", ctypes.c_void_p),
+        ("dcond_exp", ctypes.c_void_p),
+        ("N", ctypes.c_int),
+        ("n0", ctypes.c_int),
+        ("P", ctypes.c_int),
+        ("A", ctypes.c_int),
+        ("eps", ctypes.c_float),
+        ("inv_a", ctypes.c_float),
+        ("wbf_mask", ctypes.c_uint32),
+        ("ident", ctypes.c_int),
+    ]
+
+
 @functools.lru_cache(maxsize=None)
 def _cubin() -> str:
     from foldjet_engine.kernels import _nvcc
@@ -125,12 +157,498 @@ def _cubin() -> str:
 
 
 @functools.lru_cache(maxsize=None)
+def _attn_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
+    return str(_nvcc.cubin("atom90_train/attn_sm90_v3", flags, source=_DIR / "attn_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _cond_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
+    return str(_nvcc.cubin("atom90_train/cond_bwd_sm90_v1", flags, source=_DIR / "cond_bwd_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _row_bwd_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = (
+        "-std=c++17",
+        "-O3",
+        "-arch=sm_90a",
+        "-cubin",
+        "-lineinfo",
+        "-DNWARP=4",
+        "-DMINB=1",
+        f"-I{_DIR}",
+        f"-I{_SM90_ATOM_DIR}",
+    )
+    return str(_nvcc.cubin("atom90_train/row_bwd_sm90_v1", flags, source=_DIR / "row_bwd_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _edge_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
+    return str(_nvcc.cubin("atom90_train/edge_sm90_v2", flags, source=_DIR / "edge_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _post_fwd_cubin() -> str:
+    from foldjet_engine.kernels import _nvcc
+
+    flags = (
+        "-std=c++17",
+        "-O3",
+        "-arch=sm_90a",
+        "-cubin",
+        "-lineinfo",
+        "-DNWARP=4",
+        "-DMINB=1",
+        f"-I{_DIR}",
+        f"-I{_SM90_ATOM_DIR}",
+    )
+    return str(_nvcc.cubin("atom90_train/post_fwd_sm90_v1", flags, source=_DIR / "post_fwd_sm90.cu"))
+
+
+@functools.lru_cache(maxsize=None)
+def _post_fwd_kernel(na: int, device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    smem = _POST_FWD_SMEM_32 if na == 32 else _POST_FWD_SMEM_40
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_post_fwd_cubin(), f"post90t_v2_{na}", smem, pdl=True)
+
+
+def post_fwd_bf16(
+    a: torch.Tensor,
+    o: torch.Tensor,
+    sg: torch.Tensor,
+    mod: torch.Tensor,
+    p: dict,
+    *,
+    save: bool,
+    eps: float,
+    nmod: int,
+):
+    from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom as k90
+
+    M = a.shape[0]
+    dev = a.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    na = 40 if M > sms * 64 else 32
+    out = torch.empty(M, 128, device=dev, dtype=a.dtype)
+    u, a2, x2, t = (
+        (
+            torch.empty(M, 128, device=dev, dtype=a.dtype),
+            torch.empty(M, 128, device=dev, dtype=a.dtype),
+            torch.empty(M, 128, device=dev, dtype=a.dtype),
+            torch.empty(M, 128, device=dev, dtype=a.dtype),
+        )
+        if save
+        else (None, None, None, None)
+    )
+    mo, mab, _, md = k90._post_t_maps(p, False)
+    tiles = (M + 2 * na - 1) // (2 * na)
+    _post_fwd_kernel(na, dev_idx)(
+        (min(tiles, sms), 1, 1),
+        (384, 1, 1),
+        mo,
+        mab,
+        md,
+        a,
+        o,
+        sg,
+        mod,
+        out,
+        u,
+        a2,
+        x2,
+        t,
+        int(M),
+        int(nmod or M),
+        float(eps),
+        int(save),
+    )
+    return (out, u, a2, x2, t) if save else out
+
+
+@functools.lru_cache(maxsize=None)
+def _edge_kernel(name: str, device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    smem = {
+        "swa_edge_fwd_sm90": _EDGE_FWD_SMEM,
+        "swa_edge_bwd_compute_sm90": _EDGE_BWD_SMEM,
+        "swa_edge_bwd_apply_sm90": 0,
+    }[name]
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_edge_cubin(), name, smem, pdl=True)
+
+
+def edge_attn_fwd_bf16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    keys: torch.Tensor,
+    widx: torch.Tensor,
+    ebias: torch.Tensor,
+    o: torch.Tensor,
+) -> None:
+    A, N, _ = q.shape
+    dev = q.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sp = min(A, 16)
+    spc = (A + sp - 1) // sp
+    sp = (A + spc - 1) // spc
+    _edge_kernel("swa_edge_fwd_sm90", dev_idx)(
+        (5, 4, sp), (64, 1, 1), q, k, v, keys, widx, ebias, o, int(N), int(A), int(spc)
+    )
+
+
+def edge_bwd_compute_bf16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    do: torch.Tensor,
+    dd: torch.Tensor,
+    keys: torch.Tensor,
+    widx: torch.Tensor,
+    ebias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    A, N, _ = q.shape
+    dev = q.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sp = min(A, 12)
+    spc = (A + sp - 1) // sp
+    sp = (A + spc - 1) // spc
+    dqe = torch.empty(A, 5, 32, 128, device=dev, dtype=torch.bfloat16)
+    dke = torch.empty(A, 5, 128, 128, device=dev, dtype=torch.bfloat16)
+    dve = torch.empty(A, 5, 128, 128, device=dev, dtype=torch.bfloat16)
+    dbp = torch.empty(sp, 5, 4, 32, 128, device=dev, dtype=torch.float32)
+    _edge_kernel("swa_edge_bwd_compute_sm90", dev_idx)(
+        (5, 4, sp), (128, 1, 1), q, k, v, do, dd, keys, widx, ebias, dqe, dke, dve, dbp, int(N), int(A), int(spc)
+    )
+    return dqe, dke, dve, dbp
+
+
+def edge_bwd_apply_bf16(
+    dkv: torch.Tensor,
+    keys: torch.Tensor,
+    widx: torch.Tensor,
+    dqe: torch.Tensor,
+    dke: torch.Tensor,
+    dve: torch.Tensor,
+    a: int,
+    n: int,
+) -> None:
+    dev = dkv.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    _edge_kernel("swa_edge_bwd_apply_sm90", dev_idx)(
+        (a * 8, 1, 1), (128, 1, 1), dkv, int(dkv.stride(0)), keys, widx, dqe, dke, dve, int(n)
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _row_bwd_kernel(name: str, device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    smem = _TR_BWD_SMEM if name.startswith("tr_bwd90t_v2") else _POST_BWD_SMEM
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_row_bwd_cubin(), name, smem, pdl=True)
+
+
+def tr_bwd_bf16(
+    dy: torch.Tensor,
+    t: torch.Tensor,
+    mod: torch.Tensor,
+    x2: torch.Tensor,
+    p: dict,
+    pb: dict,
+    *,
+    nmod: int,
+    shared: tuple[int, int, int] | None,
+):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    M = dy.shape[0]
+    dev = dy.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    dt = torch.empty(M, 128, device=dev, dtype=dy.dtype)
+    hh = torch.empty(M, 256, device=dev, dtype=dy.dtype)
+    dab = torch.empty(M, 512, device=dev, dtype=dy.dtype)
+    _, natoms, _ = shared or (0, 0, 1)
+    dmod = (
+        torch.empty(M // (4 * natoms), natoms, 768, device=dev, dtype=dy.dtype)
+        if shared
+        else torch.empty(M, 768, device=dev, dtype=dy.dtype)
+    )
+    maps = p.setdefault("_tr_t", {})
+    if "tr" not in maps:
+        tm = driver.TensorMap
+        maps["tr"] = (
+            tm(p["wab"], [128, 128, 4], [256, 256 * 128], [64, 128, 1]),
+            tm(pb["wdt"], [128, 64, 4], [256, 256 * 64], [64, 64, 1]),
+        )
+    ntile = (M + 31) // 32
+    ctas = min(ntile // 2 if shared else ntile, sms)
+    colpart = torch.empty(ctas, 128, device=dev, dtype=torch.float32)
+    kname = "tr_bwd90t_v2_32g" if shared else "tr_bwd90t_v2_32"
+    _row_bwd_kernel(kname, dev_idx)(
+        (ctas, 1, 1),
+        (512, 1, 1),
+        *maps["tr"],
+        dy,
+        t,
+        mod,
+        x2,
+        dt,
+        dmod,
+        hh,
+        dab,
+        colpart,
+        int(M),
+        int(nmod or M),
+        int(natoms),
+    )
+    return dt, hh, dab, dmod, colpart.sum(0)
+
+
+def post_bwd_bf16(
+    dab: torch.Tensor,
+    dy: torch.Tensor,
+    a2: torch.Tensor,
+    mod: torch.Tensor,
+    u: torch.Tensor,
+    sg: torch.Tensor,
+    o: torch.Tensor,
+    pb: dict,
+    dmod: torch.Tensor,
+    dp: torch.Tensor,
+    n: int,
+    *,
+    eps: float,
+    nmod: int,
+    shared: tuple[int, int, int],
+):
+    from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom as k90
+
+    M = dy.shape[0]
+    dev = dy.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    da2 = torch.empty(M, 128, device=dev, dtype=dy.dtype)
+    du = torch.empty(M, 128, device=dev, dtype=dy.dtype)
+    gated = torch.empty(M, 128, device=dev, dtype=dy.dtype)
+    do = torch.empty(M, 128, device=dev, dtype=dy.dtype)
+    dd = torch.empty(M // n, 4, n, device=dev, dtype=torch.float32)
+    _, natoms, _ = shared
+    ntile = (M + 31) // 32
+    ctas = min(ntile // 2, sms)
+    colpart = torch.empty(ctas, 256, device=dev, dtype=torch.float32)
+    _row_bwd_kernel("post_bwd90t_v2_32g", dev_idx)(
+        (ctas, 1, 1),
+        (512, 1, 1),
+        k90._bwd_t_map(pb, "wabt"),
+        k90._bwd_t_map(pb, "wot"),
+        dab,
+        dy,
+        a2,
+        mod,
+        u,
+        sg,
+        o,
+        da2,
+        du,
+        gated,
+        do,
+        dp,
+        dmod,
+        dd,
+        colpart,
+        int(M),
+        int(nmod or M),
+        int(n),
+        float(eps),
+        int(natoms),
+    )
+    cs = colpart.sum(0)
+    return da2, du, gated, do, dd, cs[:128], cs[128:]
+
+
+@functools.lru_cache(maxsize=None)
 def _kernel(name: str, device_index: int):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     smem = _WG_SMEM if name == "wgrad_bf16_sm90" else 0
     with torch.cuda.device(device_index):
         return driver.Kernel(_cubin(), name, smem, pdl=True)
+
+
+@functools.lru_cache(maxsize=None)
+def _attn_kernel(name: str, device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    smem = {
+        "swa_attn_fwd_sm90": _ATTN_FWD_SMEM,
+        "swa_attn_dq_sm90": _ATTN_DQ_SMEM,
+        "swa_attn_dkv_sm90": _ATTN_DKV_SMEM,
+        "swa_dbias_reduce_sm90": 0,
+    }[name]
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_attn_cubin(), name, smem, pdl=True)
+
+
+@functools.lru_cache(maxsize=None)
+def _cond_kernel(device_index: int):
+    from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
+
+    with torch.cuda.device(device_index):
+        return driver.Kernel(_cond_cubin(), "cond_bwd_sh90_v2", 0, pdl=True)
+
+
+_COND_W_IDXS = (1, 3, 15, 17, 24, 26, 12, 21)  # sc1_w, bi1_w, sc2_w, bi2_w, kv_sc_w, kv_bi_w, so_w, st_w
+_COND_G_IDXS = (0, 14, 23)  # g1, g2, gkv
+
+
+def cond_bwd_shared_bf16(
+    dmodp: torch.Tensor,
+    dmkvp: torch.Tensor,
+    c2: torch.Tensor,
+    weights: list[torch.Tensor],
+    *,
+    a: int,
+    n0: int,
+    eps: float = 1e-5,
+    ident: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared conditioning backward + fused vectorized dcond[A, 1, n0, 128] bf16 expand."""
+    P, N = dmodp.shape[0], dmodp.shape[1]
+    dev = c2.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    ds = torch.empty(N, 768, device=dev, dtype=torch.float32)
+    dk = torch.empty(N, 256, device=dev, dtype=torch.float32)
+    nrm = torch.empty(N, 128, device=dev, dtype=torch.float32)
+    dcond_exp = torch.empty(a, 1, n0, 128, device=dev, dtype=torch.bfloat16)
+
+    args = _CondBwdShArgs()
+    args.dmodp = dmodp.data_ptr()
+    args.dmkvp = dmkvp.data_ptr()
+    args.c = c2.data_ptr()
+    wbf = 0
+    for i, idx in enumerate(_COND_W_IDXS):
+        w = weights[idx]
+        args.w[i] = w.data_ptr()
+        wbf |= int(w.dtype == torch.bfloat16) << i
+    for i, idx in enumerate(_COND_G_IDXS):
+        g = weights[idx]
+        args.g[i] = g.data_ptr()
+        wbf |= int(g.dtype == torch.bfloat16) << (8 + i)
+    args.ds_out = ds.data_ptr()
+    args.dk_out = dk.data_ptr()
+    args.n_out = nrm.data_ptr()
+    args.dcond_exp = dcond_exp.data_ptr()
+    args.N = int(N)
+    args.n0 = int(n0)
+    args.P = int(P)
+    args.A = int(a)
+    args.eps = float(eps)
+    args.inv_a = float(1.0 / a)
+    args.wbf_mask = wbf
+    args.ident = int(ident)
+
+    _cond_kernel(dev_idx)((N // 16, 1, 1), (128, 1, 1), args)
+    return dcond_exp, nrm, ds, dk
+
+
+def _choose_attn_spc(A: int, base_ctas: int, target_ctas: int, min_spc: int = 2) -> int:
+    if A <= min_spc:
+        return A
+    # Pick spc so grid = base_ctas * ceil(A / spc) is close to a multiple of target_ctas (264 on H100)
+    sp = max(1, (target_ctas + base_ctas - 1) // base_ctas)
+    # Cap sp so each CTA gets at least min_spc samples (2 for 2-WG kernels)
+    max_sp = max(1, A // min_spc)
+    sp = min(sp, max_sp)
+    return (A + sp - 1) // sp
+
+
+def attn_fwd_bf16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias2: torch.Tensor,
+    *,
+    groups: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    A, N, _ = q.shape
+    dev = q.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    out = torch.empty_like(q)
+    lse = torch.empty(A, 4, N, device=dev, dtype=torch.float32)
+    Ag = A // groups
+    base_ctas = (N // 64) * 4 * groups
+    spc = _choose_attn_spc(Ag, base_ctas, 6 * sms, min_spc=4)
+    sp = (Ag + spc - 1) // spc
+    grid = (N // 64, 4, groups * sp)
+    _attn_kernel("swa_attn_fwd_sm90", dev_idx)(
+        grid, (256, 1, 1), q, k, v, bias2, out, lse, int(N), int(A), int(spc), int(groups)
+    )
+    return out, lse
+
+
+def attn_bwd_bf16(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    do: torch.Tensor,
+    bias2: torch.Tensor,
+    lse: torch.Tensor,
+    dd: torch.Tensor,
+    dkvq_out: torch.Tensor,
+) -> torch.Tensor:
+    A, N, _ = q.shape
+    dev = q.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _sm_count(dev_idx)
+    ldd = dkvq_out.stride(0)
+    nwin = N // 32
+    base_ctas = (N // 64) * 4
+
+    # dQ: 2-WG shared bias, 2 CTAs/SM -> wave-balanced (768 CTAs = 2.91 waves at N=3072)
+    spc_q = _choose_attn_spc(A, base_ctas, 6 * sms, min_spc=4)
+    sp_q = (A + spc_q - 1) // spc_q
+    _attn_kernel("swa_attn_dq_sm90", dev_idx)(
+        (N // 64, 4, sp_q), (256, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, int(ldd), int(N), int(A), int(spc_q)
+    )
+
+    # dKV + dbias: 1-WG double-buffered, 0B stack/spill, 2 CTAs/SM -> wave-balanced (768 CTAs = 2.91 waves at N=3072!)
+    spc_kv = _choose_attn_spc(A, base_ctas, 6 * sms, min_spc=4)
+    sp_kv = (A + spc_kv - 1) // spc_kv
+    if sp_kv == 1:
+        dbias = torch.zeros(4, nwin, 32, 128, device=dev, dtype=torch.float32)
+        _attn_kernel("swa_attn_dkv_sm90", dev_idx)(
+            (N // 64, 4, 1), (128, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, dbias, int(ldd), int(N), int(A), int(spc_kv)
+        )
+        return dbias
+    partial = torch.zeros(sp_kv, 4, nwin, 32, 128, device=dev, dtype=torch.float32)
+    _attn_kernel("swa_attn_dkv_sm90", dev_idx)(
+        (N // 64, 4, sp_kv), (128, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, partial, int(ldd), int(N), int(A), int(spc_kv)
+    )
+    dbias = torch.empty(4, nwin, 32, 128, device=dev, dtype=torch.float32)
+    total_f4 = (4 * nwin * 32 * 128) // 4
+    red_ctas = min((total_f4 + 255) // 256, 4 * sms)
+    _attn_kernel("swa_dbias_reduce_sm90", dev_idx)(
+        (red_ctas, 1, 1), (256, 1, 1), partial, dbias, int(sp_kv), int(total_f4)
+    )
+    return dbias
 
 
 @functools.lru_cache(maxsize=None)

@@ -196,10 +196,15 @@ def _slid_edges(o, q, k, v, tables, a, groups, n):
     depend on the real atom count only, which the G pairs of one input share; only the bias differs. ``tables``: one ``_edge_tables`` per
     pair."""
     idx, keys, _ = tables[0]
-    ext = _edge_ext()
     if groups == 1:
-        ext.edge_attn_fwd(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), keys, idx, tables[0][2], o.view(a, n, DS))
+        if q.dtype == BF and os.environ.get("FOLDJET_ATOM90_R2_EDGE", "1") != "0":
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            atom90_train.edge_attn_fwd_bf16(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), keys, idx, tables[0][2], o.view(a, n, DS))
+        else:
+            _edge_ext().edge_attn_fwd(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), keys, idx, tables[0][2], o.view(a, n, DS))
         return
+    ext = _edge_ext()
     ag = a // groups
     for g, t in enumerate(tables):
         qg, kg, vg = (x.view(ag, groups, n, DS)[:, g].contiguous() for x in (q, k, v))
@@ -213,6 +218,12 @@ def _slid_edges_bwd(do, dd, q, k, v, tables, a, n):
     buffers) and d bias (per sample) and zeroes their rows of ``do`` / ``dd``, so the kernels give them no dq / dk / dv / dbias (their
     forward output was replaced). A window chosen twice counts once. -> what ``_slid_edges_add`` adds once the kernels wrote dp and dz."""
     idx, keys, ebias = tables
+    if q.dtype == BF and os.environ.get("FOLDJET_ATOM90_R2_EDGE", "1") != "0":
+        from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+        return atom90_train.edge_bwd_compute_bf16(
+            q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), do.view(a, n, DS), dd, keys, idx, ebias
+        )
     dev = q.device
     dqe = torch.empty(a, 5, 32, DS, device=dev, dtype=F32)
     dke = torch.empty(a, 5, DS, DS, device=dev, dtype=F32)
@@ -231,7 +242,12 @@ def _slid_edges_add(edges, tables, dp, dz, z, gamma, wb, a, n):
     idx, keys, _ = tables
     dqe, dke, dve, dbp = edges
     ext = _edge_ext()
-    ext.edge_bwd_apply(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
+    if dqe.dtype == BF:
+        from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+        atom90_train.edge_bwd_apply_bf16(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
+    else:
+        ext.edge_bwd_apply(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
     dz_e, part = ext.edge_bias_bwd(z[idx].contiguous(), gamma.float().contiguous(), wb.float().contiguous(), dbp.sum(0), _ld.EPS)
     dz.index_add_(0, idx, dz_e.to(dz.dtype))
     tot = part.sum(0)
@@ -444,7 +460,13 @@ def _fwd(
                 "tuple[torch.Tensor, ...]",
                 k90.pre_fwd(s2, mod, mkv, p, tf32, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=sopts, kq=kq, kq_eps=kq_eps),
             )
-        o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
+        use_r2_attn = (not tf32) and (not sf32) and (a >= 2) and os.environ.get("FOLDJET_ATOM90_R2_ATTN", "1") != "0"
+        if use_r2_attn:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            o, lse = atom90_train.attn_fwd_bf16(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, groups=groups)
+        else:
+            o, lse = attn(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, **({"groups": groups} if groups > 1 else {}))
         e_idx = s2.new_empty(0, dtype=torch.int64)
         e_keys = s2.new_empty(0, DS, dtype=torch.int64)
         e_bias = s2.new_empty(0, NH, 32, DS, dtype=F32)
@@ -479,18 +501,31 @@ def _fwd(
             res = k90.post_fwd(s2, o, sg, mod, p, tf32, eps=eps, nmod=nmod, options=sopts, out16=out16)
             outs = res if out16 else (res,)
             return [_ld._unpadded(t.view(a // groups, groups, n, DS), single.shape) for t in outs]
-        if not save:
-            return [
-                _ld._unpadded(
-                    cast(torch.Tensor, k90.post_fwd(s2, o, sg, mod, p, tf32, eps=eps, nmod=nmod, options=opts)).view(
-                        a // groups, groups, n, DS
-                    ),
-                    single.shape,
-                )
-            ]
-        out, u, a2, x2, t = cast(
-            "tuple[torch.Tensor, ...]", k90.post_fwd(s2, o, sg, mod, p, tf32, save=True, eps=eps, nmod=nmod, options=opts)
+        use_r2_postfwd = (
+            (not tf32)
+            and (not sf32)
+            and (not up)
+            and (not noout)
+            and (not pars)
+            and (m >= 8192)
+            and os.environ.get("FOLDJET_ATOM90_R2_POSTFWD", "1") != "0"
         )
+        if not save:
+            if use_r2_postfwd:
+                from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+                pout = atom90_train.post_fwd_bf16(s2, o, sg, mod, p, save=False, eps=eps, nmod=nmod)
+            else:
+                pout = cast(torch.Tensor, k90.post_fwd(s2, o, sg, mod, p, tf32, eps=eps, nmod=nmod, options=opts))
+            return [_ld._unpadded(pout.view(a // groups, groups, n, DS), single.shape)]
+        if use_r2_postfwd:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            out, u, a2, x2, t = atom90_train.post_fwd_bf16(s2, o, sg, mod, p, save=True, eps=eps, nmod=nmod)
+        else:
+            out, u, a2, x2, t = cast(
+                "tuple[torch.Tensor, ...]", k90.post_fwd(s2, o, sg, mod, p, tf32, save=True, eps=eps, nmod=nmod, options=opts)
+            )
         if parallel_kv == 2:  # one AdaLN: xkv is x1 (custom-op outputs may not alias: an empty slot, the backward reads x1)
             xkv = x1.new_empty(0, DS)
     return cast(
@@ -607,11 +642,30 @@ def _bwd(
         p, pb = k90.pack(pw, tf32), k90.pack_bwd(pw, tf32)
         dyp = _ld._padded(dy.to(s2.dtype).contiguous(), n).reshape(m, DS).contiguous()
         sh = (4, n, 1) if (shared and a % 4 == 0 and n % 32 == 0) else None  # grouped-sample reduction (4 samples per CTA group)
-        dt, hh, dab, dmod, cs_st = k90.tr_bwd(dyp, t, mod, x2, p, pb, tf32, nmod=nmod, shared=sh, options=opts)
-        dp = torch.empty(m, 512, device=dev, dtype=s2.dtype)  # [dg | dq | dk | dv]
-        da2, du, gated, do, dd, cs_so, cs_sc2 = k90.post_bwd(
-            dab, dyp, s2 if pars else a2, mod, u, sg, o, pb, dmod, dp, n, tf32, eps=eps, nmod=nmod, shared=sh, options=opts
+        use_r2_rowbwd = (
+            (not tf32)
+            and (not up)
+            and (not ident)
+            and (not noout)
+            and (not pars)
+            and (m >= 4096)
+            and os.environ.get("FOLDJET_ATOM90_R2_ROWBWD", "1") != "0"
         )
+        if use_r2_rowbwd:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            dt, hh, dab, dmod, cs_st = atom90_train.tr_bwd_bf16(dyp, t, mod, x2, p, pb, nmod=nmod, shared=sh)
+        else:
+            dt, hh, dab, dmod, cs_st = k90.tr_bwd(dyp, t, mod, x2, p, pb, tf32, nmod=nmod, shared=sh, options=opts)
+        dp = torch.empty(m, 512, device=dev, dtype=s2.dtype)  # [dg | dq | dk | dv]
+        if use_r2_rowbwd and sh is not None:
+            da2, du, gated, do, dd, cs_so, cs_sc2 = atom90_train.post_bwd_bf16(
+                dab, dyp, a2, mod, u, sg, o, pb, dmod, dp, n, eps=eps, nmod=nmod, shared=sh
+            )
+        else:
+            da2, du, gated, do, dd, cs_so, cs_sc2 = k90.post_bwd(
+                dab, dyp, s2 if pars else a2, mod, u, sg, o, pb, dmod, dp, n, tf32, eps=eps, nmod=nmod, shared=sh, options=opts
+            )
         opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
         has_tail = slide and ((t_info.numel() > 0) or (not opt_on))
         if (
@@ -630,17 +684,32 @@ def _bwd(
                     else _tail_tables([z], weights[_ld._GAMMA], weights[_ld._WBIAS], kmask, _n0, qblock)
                 )
                 tails = _slid_tail_bwd(do, dd, q, k, v, ttab, a, n)
-        dbias = local.attn_bwd_mma(
-            q.view(a, n, DS),
-            k.view(a, n, DS),
-            v.view(a, n, DS),
-            do.view(a, n, DS),
-            bias2,
-            lse,
-            dd,
-            dp[:, DS:],
-            tf32,
-        )
+        use_r2_attn = (not tf32) and (a >= 2) and os.environ.get("FOLDJET_ATOM90_R2_ATTN", "1") != "0"
+        if use_r2_attn:
+            from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+            dbias = atom90_train.attn_bwd_bf16(
+                q.view(a, n, DS),
+                k.view(a, n, DS),
+                v.view(a, n, DS),
+                do.view(a, n, DS),
+                bias2,
+                lse,
+                dd,
+                dp[:, DS:],
+            )
+        else:
+            dbias = local.attn_bwd_mma(
+                q.view(a, n, DS),
+                k.view(a, n, DS),
+                v.view(a, n, DS),
+                do.view(a, n, DS),
+                bias2,
+                lse,
+                dd,
+                dp[:, DS:],
+                tf32,
+            )
         dzk, dgamma_pair, dwb = local.pair_bias_bwd_mma(z, p["gamma"], p["wbias"], dbias)
         if slide:  # after the kernels wrote dp and dz: add the edge windows' dq / dk / dv / d z, then the tail windows'
             dz, dg_e, dwb_e = _slid_edges_add(edges, etab, dp, dzk, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n)
@@ -656,8 +725,29 @@ def _bwd(
         dx, dmkv, cs_sc1, cs_bs, cs_bq = k90.pre_bwd(
             dp, x1, s2, mod, mkv, da2, pb, p, dmod, tf32, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv, options=opts
         )
+        dcond_fused = None
         if shared:
-            if n % k90.ROWS == 0:  # one kernel: partial sums, the six products, LN backward
+            use_r2_cond = (
+                (not tf32)
+                and (cond.dtype == BF)
+                and (n % 16 == 0)
+                and os.environ.get("FOLDJET_ATOM90_R2_COND", "1") != "0"
+            )
+            if use_r2_cond:
+                from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+                dcond_fused, nc, dmod, dmkv = atom90_train.cond_bwd_shared_bf16(
+                    dmod.view(-1, n, 768),
+                    dmkv.view(-1, n, 256),
+                    c2,
+                    weights,
+                    a=a,
+                    n0=_n0,
+                    eps=_ld.EPS,
+                    ident=ident,
+                )
+                c2g = c2.float()
+            elif n % k90.ROWS == 0:  # one kernel: partial sums, the six products, LN backward
                 dc, nc, dmod, dmkv = k90.cond_bwd_shared(dmod.view(-1, n, 768), dmkv.view(-1, n, 256), c2, pb, tf32, a, options=opts)
                 c2g = c2.float()
             else:  # (unreached: n is a multiple of 128; the default block's conditioning only)
@@ -741,7 +831,9 @@ def _bwd(
                 dev_idx,
             )
     dsingle = _ld._unpadded(dx.view(a, 1, n, DS), single.shape)
-    if shared:  # the gradient of the one shared row set, split evenly over the expanded view's A copies (autograd sums them back)
+    if dcond_fused is not None:
+        dcond = dcond_fused
+    elif shared:  # the gradient of the one shared row set, split evenly over the expanded view's A copies (autograd sums them back)
         dcond = _ld._unpadded(
             dc.view(1, 1, n, DC).to(cond.dtype).expand(a, 1, n, DC).contiguous(),
             cond.shape,
