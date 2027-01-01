@@ -126,6 +126,24 @@ class _GammaFinArgs(ctypes.Structure):
     ]
 
 
+class _DkvArgs(ctypes.Structure):
+    _fields_ = [
+        ("q", ctypes.c_void_p),
+        ("k", ctypes.c_void_p),
+        ("v", ctypes.c_void_p),
+        ("dout", ctypes.c_void_p),
+        ("bias", ctypes.c_void_p),
+        ("lse", ctypes.c_void_p),
+        ("dd", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("partial", ctypes.c_void_p),
+        ("ldd", ctypes.c_int),
+        ("N", ctypes.c_int),
+        ("A", ctypes.c_int),
+        ("spc", ctypes.c_int),
+    ]
+
+
 class _CondBwdShArgs(ctypes.Structure):
     _fields_ = [
         ("dmodp", ctypes.c_void_p),
@@ -161,7 +179,7 @@ def _attn_cubin() -> str:
     from foldjet_engine.kernels import _nvcc
 
     flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
-    return str(_nvcc.cubin("atom90_train/attn_sm90_v3", flags, source=_DIR / "attn_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/attn_sm90_v4", flags, source=_DIR / "attn_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -169,7 +187,7 @@ def _cond_cubin() -> str:
     from foldjet_engine.kernels import _nvcc
 
     flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
-    return str(_nvcc.cubin("atom90_train/cond_bwd_sm90_v1", flags, source=_DIR / "cond_bwd_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/cond_bwd_sm90_v2", flags, source=_DIR / "cond_bwd_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -187,7 +205,7 @@ def _row_bwd_cubin() -> str:
         f"-I{_DIR}",
         f"-I{_SM90_ATOM_DIR}",
     )
-    return str(_nvcc.cubin("atom90_train/row_bwd_sm90_v1", flags, source=_DIR / "row_bwd_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/row_bwd_sm90_v2", flags, source=_DIR / "row_bwd_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -355,11 +373,26 @@ def edge_bwd_apply_bf16(
     )
 
 
+def reduce_f32_dim0(partial: torch.Tensor) -> torch.Tensor:
+    """Fast vectorized float4 dim-0 reduction [sp, ...] -> [...] fp32 (replaces 14 us PyTorch sum(0))."""
+    sp = partial.shape[0]
+    if sp == 1:
+        return partial[0]
+    out = torch.empty(partial.shape[1:], device=partial.device, dtype=torch.float32)
+    total_f4 = out.numel() // 4
+    dev_idx = partial.device.index if partial.device.index is not None else torch.cuda.current_device()
+    red_ctas = min((total_f4 + 255) // 256, 4 * _sm_count(dev_idx))
+    _attn_kernel("swa_dbias_reduce_sm90", dev_idx)(
+        (red_ctas, 1, 1), (256, 1, 1), partial, out, int(sp), int(total_f4), 0, 0
+    )
+    return out
+
+
 @functools.lru_cache(maxsize=None)
 def _row_bwd_kernel(name: str, device_index: int):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
-    smem = _TR_BWD_SMEM if name.startswith("tr_bwd90t_v2") else _POST_BWD_SMEM
+    smem = 0 if name == "colpart_sum_sm90" else (_TR_BWD_SMEM if name.startswith("tr_bwd90t_v2") else _POST_BWD_SMEM)
     with torch.cuda.device(device_index):
         return driver.Kernel(_row_bwd_cubin(), name, smem, pdl=True)
 
@@ -418,7 +451,9 @@ def tr_bwd_bf16(
         int(nmod or M),
         int(natoms),
     )
-    return dt, hh, dab, dmod, colpart.sum(0)
+    cs_st = torch.empty(128, device=dev, dtype=torch.float32)
+    _row_bwd_kernel("colpart_sum_sm90", dev_idx)((4, 1, 1), (256, 1, 1), colpart, cs_st, int(ctas), 128)
+    return dt, hh, dab, dmod, cs_st
 
 
 def post_bwd_bf16(
@@ -479,7 +514,8 @@ def post_bwd_bf16(
         float(eps),
         int(natoms),
     )
-    cs = colpart.sum(0)
+    cs = torch.empty(256, device=dev, dtype=torch.float32)
+    _row_bwd_kernel("colpart_sum_sm90", dev_idx)((8, 1, 1), (256, 1, 1), colpart, cs, int(ctas), 256)
     return da2, du, gated, do, dd, cs[:128], cs[128:]
 
 
@@ -564,18 +600,19 @@ def cond_bwd_shared_bf16(
     args.wbf_mask = wbf
     args.ident = int(ident)
 
-    _cond_kernel(dev_idx)((N // 16, 1, 1), (128, 1, 1), args)
+    _cond_kernel(dev_idx)((N // 16, 1, 1), (256, 1, 1), args)
     return dcond_exp, nrm, ds, dk
 
 
 def _choose_attn_spc(A: int, base_ctas: int, target_ctas: int, min_spc: int = 2) -> int:
     if A <= min_spc:
         return A
-    # Pick spc so grid = base_ctas * ceil(A / spc) is close to a multiple of target_ctas (264 on H100)
-    sp = max(1, (target_ctas + base_ctas - 1) // base_ctas)
-    # Cap sp so each CTA gets at least min_spc samples (2 for 2-WG kernels)
+    # Pick sp so grid = base_ctas * sp is close to target_ctas (e.g. 6*132 = 792 -> 3 full waves of 264)
+    # without overshooting into a partial 4th wave or creating uneven sample splits.
     max_sp = max(1, A // min_spc)
-    sp = min(sp, max_sp)
+    sp = max(1, min(max_sp, target_ctas // max(base_ctas, 1)))
+    if sp < max_sp and base_ctas * (sp + 1) <= target_ctas + base_ctas // 4:
+        sp += 1
     return (A + sp - 1) // sp
 
 
@@ -629,24 +666,37 @@ def attn_bwd_bf16(
         (N // 64, 4, sp_q), (256, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, int(ldd), int(N), int(A), int(spc_q)
     )
 
-    # dKV + dbias: 1-WG double-buffered, 0B stack/spill, 2 CTAs/SM -> wave-balanced (768 CTAs = 2.91 waves at N=3072!)
+    # dKV + dbias: 2-WG Split-Q double-buffered, 0B stack/spill, 2 CTAs/SM = 25% Occ -> wave-balanced (768 CTAs at N=3072!)
     spc_kv = _choose_attn_spc(A, base_ctas, 6 * sms, min_spc=4)
     sp_kv = (A + spc_kv - 1) // spc_kv
+    dkv_args = _DkvArgs(
+        q.data_ptr(),
+        k.data_ptr(),
+        v.data_ptr(),
+        do.data_ptr(),
+        bias2.data_ptr(),
+        lse.data_ptr(),
+        dd.data_ptr(),
+        dkvq_out.data_ptr(),
+        0,
+        int(ldd),
+        int(N),
+        int(A),
+        int(spc_kv),
+    )
     if sp_kv == 1:
         dbias = torch.zeros(4, nwin, 32, 128, device=dev, dtype=torch.float32)
-        _attn_kernel("swa_attn_dkv_sm90", dev_idx)(
-            (N // 64, 4, 1), (128, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, dbias, int(ldd), int(N), int(A), int(spc_kv)
-        )
+        dkv_args.partial = dbias.data_ptr()
+        _attn_kernel("swa_attn_dkv_sm90", dev_idx)((N // 64, 4, 1), (256, 1, 1), dkv_args)
         return dbias
-    partial = torch.zeros(sp_kv, 4, nwin, 32, 128, device=dev, dtype=torch.float32)
-    _attn_kernel("swa_attn_dkv_sm90", dev_idx)(
-        (N // 64, 4, sp_kv), (128, 1, 1), q, k, v, do, bias2, lse, dd, dkvq_out, partial, int(ldd), int(N), int(A), int(spc_kv)
-    )
+    partial = torch.empty(sp_kv, 4, nwin, 32, 128, device=dev, dtype=torch.float32)
+    dkv_args.partial = partial.data_ptr()
+    _attn_kernel("swa_attn_dkv_sm90", dev_idx)((N // 64, 4, sp_kv), (256, 1, 1), dkv_args)
     dbias = torch.empty(4, nwin, 32, 128, device=dev, dtype=torch.float32)
     total_f4 = (4 * nwin * 32 * 128) // 4
     red_ctas = min((total_f4 + 255) // 256, 4 * sms)
     _attn_kernel("swa_dbias_reduce_sm90", dev_idx)(
-        (red_ctas, 1, 1), (256, 1, 1), partial, dbias, int(sp_kv), int(total_f4)
+        (red_ctas, 1, 1), (256, 1, 1), partial, dbias, int(sp_kv), int(total_f4), int(nwin), int(N)
     )
     return dbias
 

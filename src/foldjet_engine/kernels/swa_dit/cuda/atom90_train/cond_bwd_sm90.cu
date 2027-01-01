@@ -58,41 +58,47 @@ DEVI float ld_scalar(const void* ptr, int idx, bool is_bf16) {
   return reinterpret_cast<const float*>(ptr)[idx];
 }
 
-// Load a [16, 128] bf16 slice from W[k0..k0+15, 0..127] (fp32 or bf16) into smem [16][136] bf16
-DEVI void load_w_k16(bf16* dst, const void* wptr, int k0, bool is_bf16, int tid) {
+// Load a [16, 128] bf16 slice from W[k0..k0+15, 0..127] (fp32 or bf16) into smem [16][136] bf16 using 256 threads
+DEVI void load_w_k16_256(bf16* dst, const void* wptr, int k0, bool is_bf16, int tid) {
   if (is_bf16) {
     const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const bf16*>(wptr) + (size_t)k0 * 128);
-    // 16 * 16 = 256 uint4s -> 2 per thread
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const int idx = tid + i * 128;
-      const int r = idx >> 4, c = idx & 15;
-      *reinterpret_cast<uint4*>(dst + r * 136 + c * 8) = src[idx];
-    }
+    // 16 * 16 = 256 uint4s -> 1 per thread
+    const int r = tid >> 4, c = tid & 15;
+    *reinterpret_cast<uint4*>(dst + r * 136 + c * 8) = src[tid];
   } else {
     const float4* src = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(wptr) + (size_t)k0 * 128);
-    // 16 * 32 = 512 float4s -> 4 per thread -> 2 uint2s
+    // 16 * 32 = 512 float4s -> 2 per thread
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int idx = tid + i * 128;
+    for (int i = 0; i < 2; ++i) {
+      const int idx = tid + i * 256;
       const int r = idx >> 5, c = idx & 31;
       const float4 v = src[idx];
       *reinterpret_cast<uint2*>(dst + r * 136 + c * 4) = make_uint2(pk(v.x, v.y), pk(v.z, v.w));
     }
   }
 }
+
+DEVI void add_u4(float (&sum)[8], uint4 u) {
+  const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    sum[2 * e] += __uint_as_float(w[e] << 16);
+    sum[2 * e + 1] += __uint_as_float(w[e] & 0xffff0000u);
+  }
+}
 }  // namespace
 
-// SMEM layout (dynamic or static):
+// SMEM layout:
 //   sA[16][136] bf16 = 4,352 B
-//   sW[16][136] bf16 = 4,352 B
+//   sW[2][16][136] bf16 = 8,704 B (double-buffered for 2x fewer barriers!)
 //   sF[16][132] fp32 = 8,448 B (for dn / LN / dc staging)
-// Total static SMEM = ~17.2 KB -> 4+ CTAs/SM!
-extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __grid_constant__ CondBwdShArgs args) {
+//   sG[128] fp32 = 512 B
+// Total static SMEM = ~22.0 KB; 256 threads (8 warps) -> 2x occupancy, 4x MLP on P-reduction!
+extern "C" __global__ __launch_bounds__(256, 4) void cond_bwd_sh90_v2(const __grid_constant__ CondBwdShArgs args) {
   pdl_wait();
   pdl_trigger();
   __shared__ __align__(16) bf16 sA[16 * 136];
-  __shared__ __align__(16) bf16 sW[16 * 136];
+  __shared__ __align__(16) bf16 sW[2][16 * 136];
   __shared__ __align__(16) float sF[16 * 132];
   __shared__ __align__(16) float sG[128];
 
@@ -101,23 +107,19 @@ extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __gr
   if (row0 >= args.N) return;
 
   // dn accumulator in sF[16][132]: zero-init
-  for (int i = tid; i < 16 * 128; i += 128) {
+  for (int i = tid; i < 16 * 128; i += 256) {
     sF[(i >> 7) * 132 + (i & 127)] = 0.f;
   }
 
-  float acc[4][4];  // each warp computes 32 output cols [warp*32 .. warp*32+31] for all 16 rows
+  float acc[2][4];  // each of 8 warps computes 16 output cols [warp*16 .. warp*16+15] for all 16 rows
   auto zero_acc = [&]() {
 #pragma unroll
-    for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+    for (int n = 0; n < 2; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
   };
 
-  // Run 8 matmuls:
-  //   pair 0 (kb 0,1): g1 * (ds[:,0:128]@sc1_w + ds[:,128:256]@bi1_w) -> add to sF
-  //   pair 1 (kb 2,3): g2 * (ds[:,384:512]@sc2_w + ds[:,512:640]@bi2_w) -> add to sF
-  //   pair 2 (kb 4,5): gkv * (dk[:,0:128]@kv_sc_w + dk[:,128:256]@kv_bi_w) -> add to sF
-  //   then LN backward on sF using c -> overwrite sF with d_ln, write n_out
-  //   pair 3 (kb 6,7): ds[:,256:384]@so_w + ds[:,640:768]@st_w -> add to sF
   const int cols[8] = {0, 128, 384, 512, 0, 128, 256, 640};
+  const int r_t = tid >> 4;        // 0..15
+  const int c8_t = (tid & 15) * 8; // 0..120 step 8
 
 #pragma unroll 1
   for (int kb = 0; kb < 8; ++kb) {
@@ -129,64 +131,62 @@ extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __gr
     const int ld = kv ? 256 : 768;
     const int col = cols[kb];
 
-    // Reduce src[0..P-1, row0..row0+15, col..col+127] in fp32 using 128-bit uint4 loads (2 uint4s/thread)
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const int idx = tid + i * 128;  // 0..255
-      const int r = idx >> 4;         // 0..15
-      const int c8 = (idx & 15) * 8;  // 0..120 step 8
-      float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      const bf16* base_p = src + (size_t)(row0 + r) * ld + col + c8;
-      const size_t p_stride = (size_t)args.N * ld;
-      for (int p = 0; p < args.P; ++p) {
-        const uint4 u = *reinterpret_cast<const uint4*>(base_p + (size_t)p * p_stride);
-        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          sum[2 * e] += __uint_as_float(w[e] << 16);
-          sum[2 * e + 1] += __uint_as_float(w[e] & 0xffff0000u);
-        }
-      }
-      float4* out4 = reinterpret_cast<float4*>(dst_f32 + (size_t)(row0 + r) * ld + col + c8);
-      out4[0] = make_float4(sum[0], sum[1], sum[2], sum[3]);
-      out4[1] = make_float4(sum[4], sum[5], sum[6], sum[7]);
-      *reinterpret_cast<uint4*>(sA + r * 136 + c8) = make_uint4(
-          pk(sum[0], sum[1]), pk(sum[2], sum[3]), pk(sum[4], sum[5]), pk(sum[6], sum[7]));
+    // Reduce src[0..P-1, row0..row0+15, col..col+127] in fp32 (1 uint4/thread, 4x unrolled for HBM MLP!)
+    float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const bf16* base_p = src + (size_t)(row0 + r_t) * ld + col + c8_t;
+    const size_t p_stride = (size_t)args.N * ld;
+    int p = 0;
+    for (; p + 3 < args.P; p += 4) {
+      const uint4 u0 = *reinterpret_cast<const uint4*>(base_p + (size_t)(p + 0) * p_stride);
+      const uint4 u1 = *reinterpret_cast<const uint4*>(base_p + (size_t)(p + 1) * p_stride);
+      const uint4 u2 = *reinterpret_cast<const uint4*>(base_p + (size_t)(p + 2) * p_stride);
+      const uint4 u3 = *reinterpret_cast<const uint4*>(base_p + (size_t)(p + 3) * p_stride);
+      add_u4(sum, u0);
+      add_u4(sum, u1);
+      add_u4(sum, u2);
+      add_u4(sum, u3);
     }
+    for (; p < args.P; ++p) {
+      add_u4(sum, *reinterpret_cast<const uint4*>(base_p + (size_t)p * p_stride));
+    }
+    float4* out4 = reinterpret_cast<float4*>(dst_f32 + (size_t)(row0 + r_t) * ld + col + c8_t);
+    out4[0] = make_float4(sum[0], sum[1], sum[2], sum[3]);
+    out4[1] = make_float4(sum[4], sum[5], sum[6], sum[7]);
+    *reinterpret_cast<uint4*>(sA + r_t * 136 + c8_t) = make_uint4(
+        pk(sum[0], sum[1]), pk(sum[2], sum[3]), pk(sum[4], sum[5]), pk(sum[6], sum[7]));
+
+    // Overlap ks=0 weight load before the first syncthreads!
+    const bool w_bf16 = ((args.wbf_mask >> kb) & 1u) != 0u;
+    load_w_k16_256(sW[0], args.w[kb], 0, w_bf16, tid);
     __syncthreads();
 
-    // Matmul: acc += sA[16, 128] @ W_kb[128, 128] (8 K-steps of 16)
-    const bool w_bf16 = ((args.wbf_mask >> kb) & 1u) != 0u;
-    const uint32_t uA = su(sA), uW = su(sW);
-#pragma unroll 1
-    for (int ks = 0; ks < 8; ++ks) {
-      load_w_k16(sW, args.w[kb], ks * 16, w_bf16, tid);
-      __syncthreads();
-      uint32_t a_reg[4];
-      const int ar = (lane & 7) + ((lane >> 3) & 1) * 8;
-      ldsm(a_reg, uA + (ar * 136 + ks * 16 + (lane >> 4) * 8) * 2);
+    // Matmul: acc += sA[16, 128] @ W_kb[128, 128] (8 K-steps of 16, double-buffered sW -> 1 syncthreads/step!)
+    const uint32_t uA = su(sA);
+    const int ar = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int br = ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int bc = warp * 16 + (lane >> 4) * 8;
 #pragma unroll
-      for (int np = 0; np < 2; ++np) {
-        uint32_t b_reg[4];
-        const int br = ((lane >> 3) & 1) * 8 + (lane & 7);
-        const int bc = warp * 32 + 16 * np + (lane >> 4) * 8;
-        ldsmt(b_reg, uW + (br * 136 + bc) * 2);
-        mma(acc[2 * np], a_reg, b_reg[0], b_reg[1]);
-        mma(acc[2 * np + 1], a_reg, b_reg[2], b_reg[3]);
-      }
-      __syncthreads();
+    for (int ks = 0; ks < 8; ++ks) {
+      if (ks + 1 < 8) load_w_k16_256(sW[(ks + 1) & 1], args.w[kb], (ks + 1) * 16, w_bf16, tid);
+      uint32_t a_reg[4], b_reg[4];
+      ldsm(a_reg, uA + (ar * 136 + ks * 16 + (lane >> 4) * 8) * 2);
+      ldsmt(b_reg, su(sW[ks & 1]) + (br * 136 + bc) * 2);
+      mma(acc[0], a_reg, b_reg[0], b_reg[1]);
+      mma(acc[1], a_reg, b_reg[2], b_reg[3]);
+      if (ks + 1 < 8) __syncthreads();
     }
+    if ((kb & 1) == 0) __syncthreads();
 
     // At end of each pair (kb = 1, 3, 5, 7): flush acc into sF (scaled by g[kb/2] for kb < 6)
     if ((kb & 1) == 1) {
       if (kb < 6) {
         const int gi = kb >> 1;
         const bool g_bf16 = ((args.wbf_mask >> (8 + gi)) & 1u) != 0u;
-        sG[tid] = ld_scalar(args.g[gi], tid, g_bf16);
+        if (tid < 128) sG[tid] = ld_scalar(args.g[gi], tid, g_bf16);
         __syncthreads();
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-          const int c0 = warp * 32 + n * 8 + 2 * t;
+        for (int n = 0; n < 2; ++n) {
+          const int c0 = warp * 16 + n * 8 + 2 * t;
           const float g0 = sG[c0], g1 = sG[c0 + 1];
           sF[g * 132 + c0] += acc[n][0] * g0;
           sF[g * 132 + c0 + 1] += acc[n][1] * g1;
@@ -195,8 +195,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __gr
         }
       } else {
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
-          const int c0 = warp * 32 + n * 8 + 2 * t;
+        for (int n = 0; n < 2; ++n) {
+          const int c0 = warp * 16 + n * 8 + 2 * t;
           sF[g * 132 + c0] += acc[n][0];
           sF[g * 132 + c0 + 1] += acc[n][1];
           sF[(g + 8) * 132 + c0] += acc[n][2];
@@ -208,10 +208,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __gr
 
     // After kb == 5: LayerNorm backward on sF[16][128] using c[row0..row0+15, 0..127], write n_out
     if (kb == 5) {
-      // 4 warps, 4 rows per warp, 32 lanes per row (4 cols/lane)
+      // 8 warps, 2 rows per warp, 32 lanes per row (4 cols/lane)
 #pragma unroll
-      for (int r = 0; r < 4; ++r) {
-        const int lr = warp * 4 + r;
+      for (int r = 0; r < 2; ++r) {
+        const int lr = warp * 2 + r;
         const uint2 cu = reinterpret_cast<const uint2*>(args.c + (size_t)(row0 + lr) * 128)[lane];
         float4 cv = make_float4(
             __uint_as_float(cu.x << 16), __uint_as_float(cu.x & 0xffff0000u),
@@ -252,32 +252,21 @@ extern "C" __global__ __launch_bounds__(128, 4) void cond_bwd_sh90_v2(const __gr
     }
   }
 
-  // Final epilogue: scale sF by inv_a, pack to bf16 uint4 (2 uint4s/thread), and write dcond_exp[0..A-1, row0..row0+15, 0..127]!
-  uint4 out_v[2];
-  int out_r[2], out_c8[2];
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    const int idx = tid + i * 128;
-    const int r = idx >> 4;
-    const int c8 = (idx & 15) * 8;
-    out_r[i] = row0 + r;
-    out_c8[i] = c8;
-    const float4 v0 = *reinterpret_cast<const float4*>(sF + r * 132 + c8);
-    const float4 v1 = *reinterpret_cast<const float4*>(sF + r * 132 + c8 + 4);
-    out_v[i] = make_uint4(
+  // Final epilogue: scale sF by inv_a, pack to bf16 uint4 (1 uint4/thread), and write dcond_exp[0..A-1, row0..row0+15, 0..127]!
+  const int out_r = row0 + r_t;
+  if (out_r < args.n0) {
+    const float4 v0 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t);
+    const float4 v1 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t + 4);
+    const uint4 out_v = make_uint4(
         pk(v0.x * args.inv_a, v0.y * args.inv_a),
         pk(v0.z * args.inv_a, v0.w * args.inv_a),
         pk(v1.x * args.inv_a, v1.y * args.inv_a),
         pk(v1.z * args.inv_a, v1.w * args.inv_a));
-  }
-  const size_t a_stride = (size_t)args.n0 * 128;
-  for (int a = 0; a < args.A; ++a) {
-    bf16* base = args.dcond_exp + (size_t)a * a_stride;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      if (out_r[i] < args.n0) {
-        *reinterpret_cast<uint4*>(base + (size_t)out_r[i] * 128 + out_c8[i]) = out_v[i];
-      }
+    const size_t a_stride = (size_t)args.n0 * 128;
+    bf16* dst = args.dcond_exp + (size_t)out_r * 128 + c8_t;
+#pragma unroll 4
+    for (int a = 0; a < args.A; ++a) {
+      *reinterpret_cast<uint4*>(dst + (size_t)a * a_stride) = out_v;
     }
   }
 }

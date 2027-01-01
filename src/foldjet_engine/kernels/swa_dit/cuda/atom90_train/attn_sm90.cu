@@ -69,18 +69,20 @@ DEVI float quad_sum(float v) {
 // XOR-swizzled byte offset in a [rows][32] bf16 tile (64 B/row): chunk c in 0..3 -> c ^ ((r >> 1) & 3)
 DEVI uint32_t swz_off(int r, int c) { return (uint32_t)(r * 64 + ((c ^ ((r >> 1) & 3)) << 4)); }
 
-// Load rows [r0, r0 + n) of head h of x[a] ([A, N, 128] bf16) into swizzled [n][32] tile using 128 threads (tid in 0..127)
+// Load rows [r0, r0 + n) of head h of x[a] ([A, N, 128] bf16) into swizzled [n][32] tile using NT threads
+template <int NT = 128>
 DEVI void load_rows_swz(uint32_t dst, const bf16* x, int a, int h, int r0, int n, int N, int tid) {
-  for (int i = tid; i < n * 4; i += 128) {
+  for (int i = tid; i < n * 4; i += NT) {
     const int r = i >> 2, c = i & 3, gr = r0 + r;
     const bool ok = gr >= 0 && gr < N;
     cp16(dst + swz_off(r, c), x + ((size_t)a * N + (ok ? gr : 0)) * 128 + h * 32 + c * 8, ok);
   }
 }
 
-// Load vec[a, h, r0 .. r0 + n) fp32 (LSE / D) into shared floats using 128 threads (tid in 0..127)
+// Load vec[a, h, r0 .. r0 + n) fp32 (LSE / D) into shared floats using NT threads
+template <int NT = 128>
 DEVI void load_vec_128(float* dst, const float* v, int a, int h, int r0, int n, int N, int tid) {
-  for (int i = tid; i < n / 4; i += 128) {
+  for (int i = tid; i < n / 4; i += NT) {
     const int gr = r0 + 4 * i;
     const bool ok = gr >= 0 && gr < N;
     cp16(su(dst + 4 * i), v + ((size_t)a * 4 + h) * N + (ok ? gr : 0), ok);
@@ -253,6 +255,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void swa_attn_fwd_sm90(
     const float n0 = m0 == -INFINITY ? 0.f : m0, n1 = m1 == -INFINITY ? 0.f : m1;
     const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
     const int r0 = q0 + 16 * warp + g, r1 = r0 + 8;
+    wg_bar(wg);
     {
       float on[4][4];
 #pragma unroll
@@ -369,37 +372,55 @@ extern "C" __global__ __launch_bounds__(256, 2) void swa_attn_dq_sm90(
         mma(dq[2 * np + 1], ap, b[2], b[3]);
       }
     }
+    wg_bar(wg);
     store16x32_swz(st + warp * 16 * ST * 2, dq, SCALE, out + ((size_t)a * N + q0 + 16 * warp) * ldd + h * 32, ldd, lane);
     wg_bar(wg);
   }
 }
 
 // ------------------------------------------------------------------------------------------------------------------ dK, dV, dbias
-// 128 threads, __launch_bounds__(128, 2) (255 regs/thread -> 0B stack, 0B spill!), double-buffered cp.async (2 stages)
-// Total SMEM = 4*16*132*4 + 2*((192*2+64*2)*32*2 + 2*192*4) = 33792 + 68608 = 102400 B -> 2 CTAs/SM (204.8 KB <= 228 KB)
+// 256 threads (2-WG Split-Q), __launch_bounds__(256, 2) (<=128 regs/thread -> 0B stack, 0B spill, 2 CTAs/SM = 25% Occ!).
+// WG 0 handles queries 0..63, WG 1 handles queries 64..127 -> cuts dba[16][4] in half to dba[8][4] (32 regs) with zero SMEM atomics,
+// double-buffered cp.async (2 stages @ 102.4 KB, 2 CTAs/SM), and parallel dK (WG0) + dV (WG1) reduction & store.
 constexpr int K_BIAS = 4 * 16 * BSW * 4;
 constexpr int K_STAGE = (192 * 2 + 64 * 2) * ST * 2 + 2 * 192 * 4;
 
-extern "C" __global__ __launch_bounds__(128, 2) void swa_attn_dkv_sm90(
-    const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v,
-    const bf16* __restrict__ dout, const float* __restrict__ bias,
-    const float* __restrict__ lse, const float* __restrict__ dd, bf16* __restrict__ out,
-    float* __restrict__ partial, int ldd, int N, int A, int spc) {
+struct DkvArgs {
+  const bf16* q;
+  const bf16* k;
+  const bf16* v;
+  const bf16* dout;
+  const float* bias;
+  const float* lse;
+  const float* dd;
+  bf16* out;
+  float* partial;
+  int ldd;
+  int N;
+  int A;
+  int spc;
+};
+
+extern "C" __global__ __launch_bounds__(256, 2) void swa_attn_dkv_sm90(const __grid_constant__ DkvArgs args) {
   pdl_wait();
   extern __shared__ __align__(16) uint8_t sm[];
   float* sb = reinterpret_cast<float*>(sm);
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int m = blockIdx.x, k0 = 64 * m, qs = k0 - 64, h = blockIdx.y, a0 = blockIdx.z * spc, a1 = min(A, a0 + spc), nwin = N / 32;
+  const int tid = threadIdx.x;
+  const int wg = tid >> 7;
+  const int ltid = tid & 127;
+  const int warp = ltid >> 5, lane = ltid & 31, g = lane >> 2, t = lane & 3;
+  const int k0 = 64 * blockIdx.x, qs = k0 - 64, h = blockIdx.y;
+  const int a0 = blockIdx.z * args.spc, a1 = min(args.A, a0 + args.spc), nwin = args.N / 32;
   const int kr = 16 * warp, qoff = 32 * (((warp - 3) >> 1) + 2);
 
-  for (int i = tid; i < 4 * 16 * BSW; i += 128) sb[i] = -INFINITY;
+  for (int i = tid; i < 4 * 16 * BSW; i += 256) sb[i] = -INFINITY;
   __syncthreads();
-  for (int i = tid; i < 64 * 128; i += 128) {
+  for (int i = tid; i < 64 * 128; i += 256) {
     const int kk = i >> 7, qc = i & 127, w = kk >> 4;
     const int qq = qs + 32 * (((w - 3) >> 1) + 2) + qc;
-    if (qq < 0 || qq >= N) continue;
+    if (qq < 0 || qq >= args.N) continue;
     const int win = qq >> 5, j = k0 + kk - (32 * win - 48);
-    if (j >= 0 && j < 128) sb[(w * 16 + (kk & 15)) * BSW + qc] = bias[((size_t)(h * nwin + win) * 32 + (qq & 31)) * 128 + j];
+    if (j >= 0 && j < 128) sb[(w * 16 + (kk & 15)) * BSW + qc] = args.bias[((size_t)(h * nwin + win) * 32 + (qq & 31)) * 128 + j];
   }
 
   auto stage_ptr = [&](int s) { return sm + K_BIAS + (s & 1) * K_STAGE; };
@@ -407,18 +428,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void swa_attn_dkv_sm90(
     uint8_t* st = stage_ptr(s);
     const uint32_t sQ = su(st), sD = sQ + 192 * ST * 2, sK = sD + 192 * ST * 2, sV = sK + 64 * ST * 2;
     float* sl = reinterpret_cast<float*>(st + (192 * 2 + 64 * 2) * ST * 2);
-    load_rows_swz(sQ, q, a, h, qs, 192, N, tid);
-    load_rows_swz(sD, dout, a, h, qs, 192, N, tid);
-    load_rows_swz(sK, k, a, h, k0, 64, N, tid);
-    load_rows_swz(sV, v, a, h, k0, 64, N, tid);
-    load_vec_128(sl, lse, a, h, qs, 192, N, tid);
-    load_vec_128(sl + 192, dd, a, h, qs, 192, N, tid);
+    load_rows_swz<256>(sQ, args.q, a, h, qs, 192, args.N, tid);
+    load_rows_swz<256>(sD, args.dout, a, h, qs, 192, args.N, tid);
+    load_rows_swz<256>(sK, args.k, a, h, k0, 64, args.N, tid);
+    load_rows_swz<256>(sV, args.v, a, h, k0, 64, args.N, tid);
+    load_vec_128<256>(sl, args.lse, a, h, qs, 192, args.N, tid);
+    load_vec_128<256>(sl + 192, args.dd, a, h, qs, 192, args.N, tid);
     cp_commit();
   };
 
-  float dba[16][4];
+  float dba[8][4];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) dba[i][0] = dba[i][1] = dba[i][2] = dba[i][3] = 0.f;
+  for (int i = 0; i < 8; ++i) dba[i][0] = dba[i][1] = dba[i][2] = dba[i][3] = 0.f;
 
   if (a0 < a1) load_sample(0, a0);
   for (int a = a0; a < a1; ++a) {
@@ -447,76 +468,114 @@ extern "C" __global__ __launch_bounds__(128, 2) void swa_attn_dkv_sm90(
 #pragma unroll
     for (int n = 0; n < 4; ++n) dk[n][0] = dk[n][1] = dk[n][2] = dk[n][3] = dv[n][0] = dv[n][1] = dv[n][2] = dv[n][3] = 0.f;
 
-    // 4 chunks of 32 queries (unrolled so dba stays in registers: 0B stack, 0B spill!)
+    // 4 chunks of 16 queries per WG (64 queries/WG -> dba[8][4] = 32 regs, <=128 regs, 0B spill!)
+    // Schedule: sc -> p -> pt (4 regs) -> dV MMA -> dp -> unpack p from pt -> dst + dba -> dK MMA
 #pragma unroll
     for (int qblk = 0; qblk < 4; ++qblk) {
-      float sc[4][4], dp[4][4];
+      uint32_t pt[2][2];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int qr = qoff + 32 * qblk + 8 * i + (lane & 7);
-        const uint32_t qoff_swz = swz_off(qr, lane >> 3);
+      for (int i = 0; i < 2; ++i) {
+        const int qr = qoff + 64 * wg + 16 * qblk + 8 * i + (lane & 7);
         uint32_t b[4];
-        ldsm(b, sQ + qoff_swz);
-        sc[i][0] = sc[i][1] = sc[i][2] = sc[i][3] = 0.f;
-        mma(sc[i], ak[0], b[0], b[1]);
-        mma(sc[i], ak[1], b[2], b[3]);
-        ldsm(b, sD + qoff_swz);
-        dp[i][0] = dp[i][1] = dp[i][2] = dp[i][3] = 0.f;
-        mma(dp[i], av[0], b[0], b[1]);
-        mma(dp[i], av[1], b[2], b[3]);
-      }
-      uint32_t pt[4][2], dst[4][2];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int c0 = qoff + 32 * qblk + 8 * i + 2 * t;
+        ldsm(b, sQ + swz_off(qr, lane >> 3));
+        float sc[4] = {0.f, 0.f, 0.f, 0.f};
+        mma(sc, ak[0], b[0], b[1]);
+        mma(sc, ak[1], b[2], b[3]);
+        const int qrel = 64 * wg + 16 * qblk + 8 * i + 2 * t;
+        const int c0 = qoff + qrel;
         const float2 lq = *reinterpret_cast<const float2*>(sl + c0);
-        const float2 dq2 = *reinterpret_cast<const float2*>(sl + 192 + c0);
-        const float* bk0 = sb + (warp * 16 + g) * BSW + (c0 - qoff);
+        const float* bk0 = sb + (warp * 16 + g) * BSW + qrel;
         const float* bk1 = bk0 + 8 * BSW;
-        const float p0 = ex2(fmaf(sc[i][0], C1, bk0[0]) - lq.x), p1 = ex2(fmaf(sc[i][1], C1, bk0[1]) - lq.y);
-        const float p2 = ex2(fmaf(sc[i][2], C1, bk1[0]) - lq.x), p3 = ex2(fmaf(sc[i][3], C1, bk1[1]) - lq.y);
-        const float s0 = p0 * (dp[i][0] - dq2.x), s1 = p1 * (dp[i][1] - dq2.y);
-        const float s2 = p2 * (dp[i][2] - dq2.x), s3 = p3 * (dp[i][3] - dq2.y);
+        const float p0 = ex2(fmaf(sc[0], C1, bk0[0]) - lq.x);
+        const float p1 = ex2(fmaf(sc[1], C1, bk0[1]) - lq.y);
+        const float p2 = ex2(fmaf(sc[2], C1, bk1[0]) - lq.x);
+        const float p3 = ex2(fmaf(sc[3], C1, bk1[1]) - lq.y);
         pt[i][0] = pk(p0, p1);
         pt[i][1] = pk(p2, p3);
-        dst[i][0] = pk(s0, s1);
-        dst[i][1] = pk(s2, s3);
-        float* d = dba[4 * qblk + i];
-        d[0] += s0; d[1] += s1; d[2] += s2; d[3] += s3;
       }
-#pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        const uint32_t ap[4] = {pt[2 * ks][0], pt[2 * ks][1], pt[2 * ks + 1][0], pt[2 * ks + 1][1]};
-        const uint32_t as[4] = {dst[2 * ks][0], dst[2 * ks][1], dst[2 * ks + 1][0], dst[2 * ks + 1][1]};
-        const int qr = qoff + 32 * qblk + 16 * ks + ((lane >> 3) & 1) * 8 + (lane & 7);
+      const int qr_t = qoff + 64 * wg + 16 * qblk + ((lane >> 3) & 1) * 8 + (lane & 7);
+      {
+        const uint32_t ap[4] = {pt[0][0], pt[0][1], pt[1][0], pt[1][1]};
 #pragma unroll
         for (int np = 0; np < 2; ++np) {
           uint32_t b[4];
-          const uint32_t qoff_t = swz_off(qr, 2 * np + (lane >> 4));
-          ldsmt(b, sD + qoff_t);
+          ldsmt(b, sD + swz_off(qr_t, 2 * np + (lane >> 4)));
           mma(dv[2 * np], ap, b[0], b[1]);
           mma(dv[2 * np + 1], ap, b[2], b[3]);
-          ldsmt(b, sQ + qoff_t);
+        }
+      }
+      uint32_t dst[2][2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int qr = qoff + 64 * wg + 16 * qblk + 8 * i + (lane & 7);
+        uint32_t b[4];
+        ldsm(b, sD + swz_off(qr, lane >> 3));
+        float dp[4] = {0.f, 0.f, 0.f, 0.f};
+        mma(dp, av[0], b[0], b[1]);
+        mma(dp, av[1], b[2], b[3]);
+        const int c0 = qoff + 64 * wg + 16 * qblk + 8 * i + 2 * t;
+        const float2 dq2 = *reinterpret_cast<const float2*>(sl + 192 + c0);
+        const float p0 = __uint_as_float(pt[i][0] << 16);
+        const float p1 = __uint_as_float(pt[i][0] & 0xffff0000u);
+        const float p2 = __uint_as_float(pt[i][1] << 16);
+        const float p3 = __uint_as_float(pt[i][1] & 0xffff0000u);
+        const float s0 = p0 * (dp[0] - dq2.x), s1 = p1 * (dp[1] - dq2.y);
+        const float s2 = p2 * (dp[2] - dq2.x), s3 = p3 * (dp[3] - dq2.y);
+        dst[i][0] = pk(s0, s1);
+        dst[i][1] = pk(s2, s3);
+        float* d = dba[2 * qblk + i];
+        d[0] += s0; d[1] += s1; d[2] += s2; d[3] += s3;
+      }
+      {
+        const uint32_t as[4] = {dst[0][0], dst[0][1], dst[1][0], dst[1][1]};
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+          uint32_t b[4];
+          ldsmt(b, sQ + swz_off(qr_t, 2 * np + (lane >> 4)));
           mma(dk[2 * np], as, b[0], b[1]);
           mma(dk[2 * np + 1], as, b[2], b[3]);
         }
       }
     }
-    {
-      uint8_t* kstg = st + (192 * 2) * ST * 2 + kr * ST * 2;
-      store16x32_swz(kstg, dk, SCALE, out + ((size_t)a * N + k0 + kr) * ldd + h * 32 + 128, ldd, lane);
-      store16x32_swz(kstg + 64 * ST * 2, dv, 1.f, out + ((size_t)a * N + k0 + kr) * ldd + h * 32 + 256, ldd, lane);
+
+    // Parallel cross-WG dK (WG0) and dV (WG1) reduction & store over dead stage s (32 KB)
+    __syncthreads();
+    float4* red_dk = reinterpret_cast<float4*>(st);
+    float4* red_dv = reinterpret_cast<float4*>(st + 8192);
+    if (wg == 1) {
+#pragma unroll
+      for (int n = 0; n < 4; ++n) red_dk[n * 128 + ltid] = make_float4(dk[n][0], dk[n][1], dk[n][2], dk[n][3]);
+    } else {
+#pragma unroll
+      for (int n = 0; n < 4; ++n) red_dv[n * 128 + ltid] = make_float4(dv[n][0], dv[n][1], dv[n][2], dv[n][3]);
     }
     __syncthreads();
+    if (wg == 0) {
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        const float4 v = red_dk[n * 128 + ltid];
+        dk[n][0] += v.x; dk[n][1] += v.y; dk[n][2] += v.z; dk[n][3] += v.w;
+      }
+      store16x32_swz(st + 16384 + kr * ST * 2, dk, SCALE, args.out + ((size_t)a * args.N + k0 + kr) * args.ldd + h * 32 + 128, args.ldd, lane);
+    } else {
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        const float4 v = red_dv[n * 128 + ltid];
+        dv[n][0] += v.x; dv[n][1] += v.y; dv[n][2] += v.z; dv[n][3] += v.w;
+      }
+      store16x32_swz(st + 20480 + kr * ST * 2, dv, 1.f, args.out + ((size_t)a * args.N + k0 + kr) * args.ldd + h * 32 + 256, args.ldd, lane);
+    }
+    if (a + 1 < a1) __syncthreads();
   }
 
-  float* pz = partial + (size_t)blockIdx.z * 4 * nwin * 32 * 128;
+  float* pz = args.partial + (size_t)blockIdx.z * 4 * nwin * 32 * 128;
 #pragma unroll
-  for (int i = 0; i < 16; ++i) {
+  for (int i = 0; i < 8; ++i) {
+    const int qi = 8 * wg + i;
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
-      const int qq = qs + qoff + 8 * i + 2 * t + e;
-      if (qq < 0 || qq >= N) continue;
+      const int qq = qs + qoff + 8 * qi + 2 * t + e;
+      if (qq < 0 || qq >= args.N) continue;
       const int w = qq >> 5;
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
@@ -528,14 +587,24 @@ extern "C" __global__ __launch_bounds__(128, 2) void swa_attn_dkv_sm90(
 }
 
 // Vectorized float4 reduction of dbias partials: [sp, total_elems] -> [total_elems]
+// Zeroes out-of-bounds key slots directly so partial can be allocated with torch.empty() (no 24MB memset!).
 extern "C" __global__ __launch_bounds__(256) void swa_dbias_reduce_sm90(
-    const float* __restrict__ partial, float* __restrict__ out, int sp, int total_f4) {
+    const float* __restrict__ partial, float* __restrict__ out, int sp, int total_f4, int nwin, int N) {
   pdl_wait();
   pdl_trigger();
   const int stride = total_f4;
   const float4* p4 = reinterpret_cast<const float4*>(partial);
   float4* o4 = reinterpret_cast<float4*>(out);
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += gridDim.x * blockDim.x) {
+    if (nwin > 0) {
+      const int j4 = i & 31;
+      const int w = (i >> 10) % nwin;
+      const int k_start = 32 * w - 48 + 4 * j4;
+      if (k_start < 0 || k_start >= N) {
+        o4[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        continue;
+      }
+    }
     float4 acc = p4[i];
     for (int s = 1; s < sp; ++s) {
       const float4 v = p4[(size_t)s * stride + i];

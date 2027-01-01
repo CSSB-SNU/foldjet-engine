@@ -179,10 +179,13 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
                     float* __restrict__ colpart, int M, int nmod, int N, float eps, int natoms) {
   constexpr int XS = NA * 128, RP = NA / 16;
   constexpr int GRP_BYTES = SH ? 3 * 8192 : 0;
-  constexpr int O_SX = 8 * XS + 16 + GRP_BYTES;
+  // Keep sX at O_SX = 8 * XS (1024B aligned for wgmma 128B swizzle!), followed by grp, then mbarrier at the end.
+  constexpr int O_SX = 8 * XS;
+  constexpr int O_GRP = O_SX + 2 * XS;
+  constexpr int O_BAR = O_GRP + GRP_BYTES;
   extern __shared__ __align__(1024) uint8_t sm[];
-  const uint32_t base = su(sm), ua = base + PB_WB, full = ua + 8 * XS;
-  static_assert(PB_WB + O_SX + 2 * XS <= 232448, "post_bwd90t_v2 tile");
+  const uint32_t base = su(sm), ua = base + PB_WB, full = ua + O_BAR;
+  static_assert(PB_WB + O_BAR + 16 <= 232448, "post_bwd90t_v2 tile");
   uint8_t* act = sm + PB_WB;
   // Parallel sf0 (16KB) and sf1 (16KB) over dead 32KB act; disjoint sX (8KB) after grp!
   const int tid = threadIdx.x, lane = tid & 31, wall = tid >> 5, wg = tid >> 7, warp = wall & 3;
@@ -204,7 +207,7 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
   }
   const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
   float4 co = zero, c2 = zero;
-  float4* grp = reinterpret_cast<float4*>(act + 8 * XS + 16) + tid;
+  float4* grp = reinterpret_cast<float4*>(act + O_GRP) + tid;
   Rows<NA, SH> R;
   uint2 v[4 * RP];
   auto load = [&](int b) {
@@ -373,4 +376,24 @@ extern "C" __global__ __launch_bounds__(512, 1) void post_bwd90t_v2_32g(
     T* __restrict__ do_, T* __restrict__ dp, T* __restrict__ dmod, float* __restrict__ dd, float* __restrict__ colpart,
     int M, int nmod, int N, float eps, int natoms) {
   post_body<32, true>(&mw, &mo, dab, dy, a2, mod, u, sg, o, da2, du, gated, do_, dp, dmod, dd, colpart, M, nmod, N, eps, natoms);
+}
+
+// Fast multi-CTA row-parallel PDL column-partial reduction: [ctas, cols] fp32 -> [cols] fp32 (32 cols/CTA, 8 warps/CTA!)
+extern "C" __global__ __launch_bounds__(256) void colpart_sum_sm90(
+    const float* __restrict__ part, float* __restrict__ out, int ctas, int cols) {
+  pdl_wait();
+  pdl_trigger();
+  __shared__ float sm[8 * 32];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int c = blockIdx.x * 32 + lane;
+  float s = 0.f;
+  for (int i = warp; i < ctas; i += 8) s += part[i * cols + c];
+  sm[warp * 32 + lane] = s;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (sm[lane] + sm[32 + lane]) + (sm[64 + lane] + sm[96 + lane]) +
+                (sm[128 + lane] + sm[160 + lane]) + (sm[192 + lane] + sm[224 + lane]);
+    out[c] = tot;
+  }
 }

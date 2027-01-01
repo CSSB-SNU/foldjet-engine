@@ -246,9 +246,11 @@ def _slid_edges_add(edges, tables, dp, dz, z, gamma, wb, a, n):
         from foldjet_engine.kernels.swa_dit.cuda import atom90_train
 
         atom90_train.edge_bwd_apply_bf16(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
+        dbp_sum = atom90_train.reduce_f32_dim0(dbp)
     else:
         ext.edge_bwd_apply(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
-    dz_e, part = ext.edge_bias_bwd(z[idx].contiguous(), gamma.float().contiguous(), wb.float().contiguous(), dbp.sum(0), _ld.EPS)
+        dbp_sum = dbp.sum(0)
+    dz_e, part = ext.edge_bias_bwd(z[idx].contiguous(), gamma.float().contiguous(), wb.float().contiguous(), dbp_sum, _ld.EPS)
     dz.index_add_(0, idx, dz_e.to(dz.dtype))
     tot = part.sum(0)
     return dz, tot[:DP], tot[DP:].view(NH, DP)
