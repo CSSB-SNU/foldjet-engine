@@ -812,3 +812,84 @@ def forward_trimul_transition_train(tri_multi, trans, pair: torch.Tensor, mask: 
         *tm_params,
         *tr_params,
     )
+
+
+INFER_TRIMUL_TRANS_FUSE = os.environ.get("FJE_PAIR_BLOCK_INFER_TRIMUL_TRANS_FUSE", "1") != "0"
+
+
+def infer_trimul_transition_refusal(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
+    """None when MiniWorld inference fusion serves ``trans(tri_multi(pair, mask))`` via ``trimul_k3_trans_infer``."""
+    if not INFER_TRIMUL_TRANS_FUSE:
+        return "disabled"
+    if torch.is_grad_enabled():
+        return "training mode"
+    if (why := _pair_refusal(pair)) is not None:
+        return why
+    if not pair.is_contiguous() or pair.shape[1] != pair.shape[2] or pair.shape[1] % 64 != 0 or pair.shape[1] < 256:
+        return "pair must be contiguous square [B, L, L, 128] with L >= 256 and L % 64 == 0"
+    if getattr(tri_multi, "dead", False) or getattr(tri_multi, "backend", "pytorch") != "cuda":
+        return "not a live cuda BidirectionalTriangleMultiplication"
+    if tri_multi.training and tri_multi.p_drop > 0.0:
+        return "live dropout"
+    if tri_multi.d_hidden != 128 or tri_multi.ln_pair.eps != 1e-5 or tri_multi.ln_out.eps != 1e-5:
+        return "d_hidden 128 and LayerNorm eps 1e-5 required"
+    if mask is not None and mask.ndim != 2:
+        return "only 2D token mask supported"
+    if trans.dead or trans.d_hidden != 128 or trans.n != 4 or getattr(trans, "backend", "pytorch") != "cuda":
+        return "pair Transition must be live d 128 / n 4 on cuda backend"
+    if trans.ln_in.weight is None or trans.ln_in.bias is None:
+        return "Transition LayerNorm has no affine"
+    mats = (trans.expand_a.weight, trans.expand_b.weight, trans.squeeze.weight)
+    if any(p.dtype not in (torch.bfloat16, torch.float32) for p in mats) or len({p.dtype for p in mats}) != 1:
+        return "Transition projections must share one dtype, bfloat16 or float32"
+    from foldjet_engine.kernels.transition.cuda import fp8_sm90a, fused_sm90a
+
+    if fp8_sm90a.POLICY is not None:
+        return "opt-in FP8 Transition route is armed"
+    if not fused_sm90a.supported(pair, mats[0], mats[2]):
+        return "fused sm90a Transition does not support this call"
+    return None
+
+
+def forward_trimul_transition_infer(tri_multi, trans, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Inference ``trans(tri_multi(pair, mask))`` via ``k1self_bidir`` + ``LT_BIDIR`` + ``trimul_k3_trans_infer``."""
+    from foldjet_engine.kernels.pair_block.cuda import trimul_k3_trans_k1_infer as K3TI
+    from foldjet_engine.kernels.transition.cuda import fused_sm90a
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_front_v2 as K1V2
+    from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_bidir import LT_BIDIR
+
+    x = pair.contiguous()
+    B, n, _, _C = x.shape
+    rows = B * n
+    pair_mask = None if mask is None else (mask.reshape(-1).contiguous() if mask.dtype == torch.bool else (mask.reshape(-1) != 0).contiguous())
+
+    wl, wlg, wr, wrg, wg, wp = [
+        w.to(torch.bfloat16).contiguous() if w.dtype != torch.bfloat16 or not w.is_contiguous() else w
+        for w in (
+            tri_multi.to_left.weight,
+            tri_multi.to_left_gate.weight,
+            tri_multi.to_right.weight,
+            tri_multi.to_right_gate.weight,
+            tri_multi.to_gate.weight,
+            tri_multi.to_out.weight,
+        )
+    ]
+    gi = tri_multi.ln_pair.weight.float().contiguous()
+    bi = tri_multi.ln_pair.bias.float().contiguous()
+    go = tri_multi.ln_out.weight.float().contiguous()
+    bo = tri_multi.ln_out.bias.float().contiguous()
+
+    ab = K1V2.front_bidir(x, pair_mask, gi, bi, wq=(wl, wlg, wr, wrg), save_xn=False)
+    tri = ab.new_empty((256, rows, n))
+    _H100_BMM.contract(ab[:128].view(-1, n, n), ab[256:384].view(-1, n, n).transpose(-1, -2), tri[:128].view(-1, n, n), table=LT_BIDIR)
+    _H100_BMM.contract(ab[128:256].view(-1, n, n).transpose(-1, -2), ab[384:].view(-1, n, n), tri[128:].view(-1, n, n), table=LT_BIDIR)
+
+    wa, wb, _ws, wst = fused_sm90a._cuda_prepare(trans.expand_a.weight, trans.expand_b.weight, trans.squeeze.weight)
+    tgw_f = trans.ln_in.weight.float().contiguous()
+    tgb_f = trans.ln_in.bias.float().contiguous()
+    return K3TI.trimul_k3_trans_infer(
+        x, tri, wg, wp, gi, bi, go, bo,
+        wa.contiguous(), wb.contiguous(), wst.contiguous(),
+        tgw_f, tgb_f, tri_multi.ln_pair.eps, trans.ln_in.eps,
+    )

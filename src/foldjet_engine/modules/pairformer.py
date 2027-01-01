@@ -369,9 +369,11 @@ class PairformerBlock(BackendModule, MasterWeights):
             return None
         from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
 
-        if fused.train_trimul_transition_refusal(tri_multi, trans, pair, mask) is not None:
-            return None
-        return fused.forward_trimul_transition_train(tri_multi, trans, pair, mask)
+        if fused.train_trimul_transition_refusal(tri_multi, trans, pair, mask) is None:
+            return fused.forward_trimul_transition_train(tri_multi, trans, pair, mask)
+        if fused.infer_trimul_transition_refusal(tri_multi, trans, pair, mask) is None:
+            return fused.forward_trimul_transition_infer(tri_multi, trans, pair, mask)
+        return None
 
     def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None, incoming=None) -> torch.Tensor | None:
         """Both triangle attentions and the pair transition with their boundaries fused (``kernels/pair_block``: the starting node's tail +
