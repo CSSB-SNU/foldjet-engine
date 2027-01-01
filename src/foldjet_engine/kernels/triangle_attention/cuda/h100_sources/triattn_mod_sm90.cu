@@ -584,6 +584,7 @@ constexpr int SMEM = 1024 + (C * C + NX * 3 * XT) * 2 + 256;
 static_assert(SMEM <= 232448, "smem");
 }  // namespace gb
 
+template <bool H16_DO = false>
 __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
     int L, int ntiles, const __nv_bfloat16* __restrict__ DROP, int tr,
     const __grid_constant__ CUtensorMap dymap,            // dy / g / o [R][128] bf16, box (64, 128), 128B swizzle
@@ -707,10 +708,16 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
         const float2 gv = bf2f(gg[e]), ov = bf2f(oo[e]);
         const float s0 = sigmoid_t(gv.x), s1 = sigmoid_t(gv.y);
         const float u0 = du[4 * i + 2 * hf], u1 = du[4 * i + 2 * hf + 1];
-        da[e] = pack2(u0 * s0, u1 * s1);
         dga[kb][e] = pack2(u0 * ov.x * s0 * (1.f - s0), u1 * ov.y * s1 * (1.f - s1));
         ua[e] = pack2(s0 * ov.x, s1 * ov.y);
-        const float2 dr_ = bf2f(da[e]);
+        float2 dr_;
+        if constexpr (H16_DO) {
+          da[e] = pack2h(u0 * s0, u1 * s1);
+          dr_ = __half22float2(*reinterpret_cast<const __half2*>(&da[e]));
+        } else {
+          da[e] = pack2(u0 * s0, u1 * s1);
+          dr_ = bf2f(da[e]);
+        }
         dl[hf][i >> 2] = fmaf(dr_.x, ov.x, fmaf(dr_.y, ov.y, dl[hf][i >> 2]));   // head = block / 4
       }
       stsm_x4(chunk(gs, 2 * kb + lcol8), da[0], da[1], da[2], da[3]);   // do over g (this warp's rows only)
@@ -2111,7 +2118,7 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
 // dy, g, o [R, 128] bf16 (rows (b, i, j)), wo [128, 128] bf16, drop [B, L, 128] bf16 or empty
 // -> (do, dg [R, 128] bf16, delta fp32 [B, L, 4, L], seed [R, 128] bf16 = dy, dWo partials fp32 [grid, 128 * 128] for tri_wgrad)
 std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch::Tensor o, torch::Tensor wo, torch::Tensor drop,
-                                        int64_t B, int64_t L, bool trans, bool want_seed) {
+                                        int64_t B, int64_t L, bool trans, bool want_seed, bool h16_do = false) {
   for (const auto* t : {&dy, &g, &o}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == B * L * L * C, "dy / g / o: [R, 128] bf16");
   const long R = B * L * L;
   TORCH_CHECK(L % gb::BM == 0, "L % 128");
@@ -2119,7 +2126,7 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
   const bool dr = drop.defined() && drop.numel() > 0;
   if (dr) TORCH_CHECK(drop.scalar_type() == torch::kBFloat16 && drop.is_contiguous() && drop.numel() == B * L * C, "drop: [B, L, 128] bf16");
   auto opt = dy.options();
-  auto dO = torch::empty({R, C}, opt), dG = torch::empty({R, C}, opt), seed = want_seed ? torch::empty({R, C}, opt) : dy;
+  auto dO = torch::empty({R, C}, h16_do ? opt.dtype(torch::kHalf) : opt), dG = torch::empty({R, C}, opt), seed = want_seed ? torch::empty({R, C}, opt) : dy;
   auto delta = torch::empty({B, L, 4, L}, opt.dtype(torch::kFloat32));
   auto m2 = [&](const torch::Tensor& t, uint64_t rows, uint32_t br, const char* what) {
     return make_map<2>(t.data_ptr(), {(uint64_t)C, rows}, {(uint64_t)C}, {64, br}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
@@ -2128,13 +2135,20 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
     return make_map<4>(t.data_ptr(), {(uint64_t)C, (uint64_t)L, (uint64_t)L, (uint64_t)(rows / ((uint64_t)L * L))},
                        {(uint64_t)L * C, (uint64_t)C, (uint64_t)L * L * C}, {64, br, 1, 1}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
   CUtensorMap ym = pm(dy, R, 128, "dy"), gm = m2(g, R, 128, "g"), om = m2(o, R, 128, "o"), wm = m2(wo, C, 128, "wo");
-  CUtensorMap dom = m2(dO, R, 64, "do"), dgm = m2(dG, R, 64, "dg"), sm_ = pm(seed, R, 64, "seed");
+  CUtensorMap dom = h16_do ? make_map<2>(dO.data_ptr(), {(uint64_t)C, (uint64_t)R}, {(uint64_t)C}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "do", CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2)
+                           : m2(dO, R, 64, "do");
+  CUtensorMap dgm = m2(dG, R, 64, "dg"), sm_ = pm(seed, R, 64, "seed");
   static bool attr = false;
-  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM)); attr = true; }
+  if (!attr) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM));
+    attr = true;
+  }
   const int ntiles = (int)(R / gb::BM);
   const int jb = (int)(L / gb::BM), grid = std::max(jb, std::min(ntiles, num_sms(dy.device().index())) / jb * jb);
   auto dwo = torch::empty({grid, C * C}, opt.dtype(torch::kFloat32));
-  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tri_gate_bwd_sm90, dim3(grid), dim3(gb::THREADS), gb::SMEM, at::cuda::getCurrentCUDAStream(),
+  auto kern = h16_do ? tri_gate_bwd_sm90<true> : tri_gate_bwd_sm90<false>;
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), kern, dim3(grid), dim3(gb::THREADS), gb::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, (int)trans, ym, gm, om, wm, dom, dgm, sm_,
       delta.data_ptr<float>(), dwo.data_ptr<float>(), (int)want_seed));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2490,7 +2504,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("tri_head_bwd", &tri_head_bwd, "sm90 TriangleAttention head backward: projection dgrad + LN backward, dx added into dpair",
         py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("w4"), py::arg("wb"), py::arg("lnw"),
         py::arg("eps"), py::arg("dpair"), py::arg("B"), py::arg("L"), py::arg("trans") = false, py::arg("flip") = false);
-  m.def("tri_gate_bwd", &tri_gate_bwd, "sm90 TriangleAttention gate backward: (do, dg, delta, seed); dWo added into a fp32 accumulator");
+  m.def("tri_gate_bwd", &tri_gate_bwd, "sm90 TriangleAttention gate backward: (do, dg, delta, seed); dWo added into a fp32 accumulator",
+        py::arg("dy"), py::arg("g"), py::arg("o"), py::arg("wo"), py::arg("drop"), py::arg("B"), py::arg("L"), py::arg("trans") = false,
+        py::arg("want_seed") = true, py::arg("h16_do") = false);
   m.def("tri_tail", &tri_tail, "sm90 TriangleAttention tail: x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo])", py::arg("g"),
         py::arg("o"), py::arg("x"), py::arg("wo"), py::arg("drop"), py::arg("L"), py::arg("trans") = false, py::arg("out") = py::none(),
         py::arg("bo") = py::none(), py::arg("gb") = py::none(), py::arg("wg") = py::none(), py::arg("lnw") = py::none(),

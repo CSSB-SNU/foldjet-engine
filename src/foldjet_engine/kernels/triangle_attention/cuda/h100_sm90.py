@@ -831,6 +831,25 @@ def _bwd(defs: tuple[str, ...] = ()):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _bwd_h16(defs: tuple[str, ...] = ()):
+    """FP16-operand triangle-attention core backward (FP16 score + ex2.f16x2, FP32 dK/dV/dQ/dbias, BF16 dK/dV/dQ)."""
+    ensure_cuda_home()
+    tag = "".join(f"_{d.replace('=', '').lower()}" for d in defs)
+    return load_extension(
+        name=f"triattn_h100_bwd_h16{tag}_v11",
+        sources=[str(_SRC / "triattn_bwd_h16_sm90.cu")],
+        extra_cuda_cflags=[*_flags(), *(f"-D{d}" for d in defs)],
+        verbose=True,
+    )
+
+
+#: Route H100 d128 training attention core (L >= 384, L % 128 == 0) through FP16-operand cores (tri_front h16 -> triattn_fwd_h16 ->
+#: tri_gate_bwd h16_do -> triattn_bwd_kv_h16 + triattn_bwd_q_h16); external I/O and weights stay exact BF16/FP32.
+#: FJE_TRIATTN_TRAIN_H16=0 disables for A/B.
+TRAIN_H16 = os.environ.get("FJE_TRIATTN_TRAIN_H16", "1") != "0"
+
+
 def _pack_params(wq, wk, wv, wg, wb, wo, lnw=None, lnb=None):
     """(w4, wb16, wo16) in one launch when the six parameters share a dtype (fp32 master or bf16); the torch pack otherwise.
     At a ``WIDE`` width: (wpk, wb8, wo16, fold) of ``tri_pack_wide`` with the LayerNorm (``lnw`` / ``lnb``) folded in (parameters of
@@ -868,6 +887,13 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
     lw, lb = lnw.float().contiguous(), lnb.float().contiguous()
     empty = torch.empty(0, device=pair.device)
     front_flip = flip and L <= 384
+    use_h16 = (
+        TRAIN_H16
+        and L >= 384
+        and L % 128 == 0
+        and not (SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64)
+        and not (BWD_QKV_WIN and L in (256, 512))
+    )
     q, k, v, g, sbias = m.tri_front(
         x,
         lw,
@@ -880,12 +906,16 @@ def train_forward(pair, lnw, lnb, wq, wk, wv, wg, wb, wo, mask, eps, drop, need=
         L,
         D**-0.5,
         trans,
-        flip=front_flip,
+        use_h16,
+        True,
+        front_flip,
     )
     if flip and not front_flip:
         sbias = flip_bias(sbias, mask)
     shp = (B, L, L, H, D)
-    if SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64 and q.dtype == torch.bfloat16:
+    if use_h16:
+        o, lse = _core_h16().triattn_fwd_h16(q.view(shp), k.view(shp), v.view(shp), sbias, D**-0.5, need)[:2]
+    elif SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64 and q.dtype == torch.bfloat16:
         sp = _bwd_qkv_sparse()
         ak, nak, aq, naq = sp.select_sparse_tiles(sbias, min(SPARSE_TOPK, 6))
         if need:
@@ -970,10 +1000,15 @@ def train_backward(dy, pair, lnw, lnb, wq, wk, wv, wg, wb, wo, eps, drop, saved,
     # parameter gradients; frozen weights take the separate head backward, which
     # writes the dpair the gate backward allocates for it
     hw = TRAIN_HW and wgrad
-    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not hw)
+    use_h16 = q.dtype == torch.float16
+    do, dg, delta, dpair, dwo_part = m.tri_gate_bwd(dy, g, o.view(-1, C), wo16, drop, B, L, trans, not hw, use_h16)
     shp = (B, L, L, H, D)
     q5, k5, v5, do5 = q.view(shp), k.view(shp), v.view(shp), do.view(shp)
-    if SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64:
+    if use_h16:
+        bw16 = _bwd_h16()
+        dk, dv = bw16.triattn_bwd_kv_h16(q5, k5, v5, sbias, do5, lse, delta, D**-0.5)
+        dq = bwd_q_h16(bw16, q5, k5, v5, sbias, do5, lse, delta, D**-0.5, dbias, fresh=FRESH_DBIAS, flip=flip)
+    elif SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and SPARSE_TOPK < L // 64:
         sp = _bwd_qkv_sparse()
         cached = _SPARSE_BWD_TILE_CACHE.get((sbias.data_ptr(), tuple(sbias.shape), SPARSE_TOPK))
         if cached is not None:
@@ -1109,4 +1144,18 @@ def bwd_q(bw, q, k, v, sbias, do, lse, delta, scale, dbias, dq=None, fresh=False
     for i in range(0, B, g):
         s = slice(i, min(B, i + g))
         bw.triattn_bwd_q(q[s], k[s], v[s], sbias[s], do[s], lse[s], delta[s], scale, dbias[s], dq[s], BWD_Q_SLABS, fresh, BWD_L2H, flip)
+    return dq
+
+
+def bwd_q_h16(bw16, q, k, v, sbias, do, lse, delta, scale, dbias, dq=None, fresh=False, flip=False):
+    """FP16-operand query-side backward with wave batching (returns bf16 dq)."""
+    B, _, S, H, _ = q.shape
+    g = max(1, BWD_Q_WAVE // (H * (S // TOK)))
+    if g >= B:
+        return bw16.triattn_bwd_q_h16(q, k, v, sbias, do, lse, delta, scale, dbias, dq, BWD_Q_SLABS, fresh, BWD_L2H, flip)
+    if dq is None:
+        dq = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
+    for i in range(0, B, g):
+        s = slice(i, min(B, i + g))
+        bw16.triattn_bwd_q_h16(q[s], k[s], v[s], sbias[s], do[s], lse[s], delta[s], scale, dbias[s], dq[s], BWD_Q_SLABS, fresh, BWD_L2H, flip)
     return dq
