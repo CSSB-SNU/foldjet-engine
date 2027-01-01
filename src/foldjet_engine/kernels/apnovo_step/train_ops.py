@@ -23,7 +23,7 @@ def _ext():
     return load_extension(
         name="apnovo_train_v1",
         sources=[str(Path(__file__).with_name("train.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "86", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -265,7 +265,7 @@ def attention(q: Tensor, k: Tensor, v: Tensor, bias: Tensor | None, mask: Tensor
 
 def prebuild(target):
     """The build of the training kernels (kernels/_prebuild.py, family ``apnovo_train``): one multi-arch extension; fixed list (``_prebuild.FIXED_LISTS``)."""
-    if target.arch in ("sm80", "sm90", "sm100"):
+    if target.arch in ("sm80", "sm86", "sm90", "sm100"):
         yield _ext
 
 

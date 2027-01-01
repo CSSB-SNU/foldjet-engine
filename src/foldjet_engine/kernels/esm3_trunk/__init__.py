@@ -22,7 +22,7 @@ def _ext():
     return load_extension(
         name="esm3_trunk_v1",
         sources=[str(Path(__file__).with_name("esm3_trunk.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "86", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -37,7 +37,7 @@ def _fused_ext():
     return load_extension(
         name="esm3_fused_v1",
         sources=[str(Path(__file__).with_name("esm3_fused.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "90", "100")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes("80", "86", "90", "100")],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -90,6 +90,6 @@ def geometric_attention(
 def prebuild(target, rows):
     """The build of the ESM3 trunk family (kernels/_prebuild.py): one shape-independent multi-arch extension, built when some row of
     ``RotaryQK`` / ``SwiGLUGate`` / ``GeometricAttentionCore`` (the modules that launch it) needs the family."""
-    if rows and target.arch in ("sm80", "sm90", "sm100"):
+    if rows and target.arch in ("sm80", "sm86", "sm90", "sm100"):
         yield _ext
         yield _fused_ext

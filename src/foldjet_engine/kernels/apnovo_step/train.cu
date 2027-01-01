@@ -616,16 +616,15 @@ __device__ __forceinline__ void load_tile(float* s, const float* g, long strideT
 template <int LQ, int LK, bool HB, int NT>
 __global__ void __launch_bounds__(NT) attn_t_fwd_k(AttnTArgs a) {
   extern __shared__ float sm[];
-  float *sQ = sm, *sK = sQ + LQ * kAP, *sV = sK + LK * kAP, *sP = sV + LK * kAP;
+  float *sQ = sm, *sKV = sQ + LQ * kAP, *sP = sKV + LK * kAP;
   constexpr int LP = LK + 1;
   const int bh = blockIdx.x, b = bh / a.H, h = bh % a.H, tid = threadIdx.x;
   load_tile<LQ>(sQ, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
-  load_tile<LK>(sK, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
-  load_tile<LK>(sV, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
+  load_tile<LK>(sKV, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
   __syncthreads();
   const float* mk = a.mask + (long)b * LK;
   mm_tile<LQ, LK, 32, NT / 16, 16>(
-      tid, [&](int i, int k) { return sQ[i * kAP + k]; }, [&](int k, int j) { return sK[j * kAP + k]; },
+      tid, [&](int i, int k) { return sQ[i * kAP + k]; }, [&](int k, int j) { return sKV[j * kAP + k]; },
       [&](int i, int j, float acc) {
         float s = acc * a.scale;
         if (HB) s += a.bias[b * a.bb + h * a.bh + i * a.bi + j * a.bj];
@@ -658,10 +657,11 @@ __global__ void __launch_bounds__(NT) attn_t_fwd_k(AttnTArgs a) {
     if (lane == 0) a.lseout[bh * LQ + i] = (m == -FLT_MAX) ? 3.0e38f : m + logf(sum);
   }
   __syncthreads();
+  load_tile<LK>(sKV, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
   if (a.gate) load_tile<LQ>(sQ, a.gate + b * a.gb + h * a.gh, a.gt, tid, NT);  // q is dead after the logits: its tile holds the gate
   __syncthreads();
   mm_tile<LQ, 32, LK, NT / 8, 8>(
-      tid, [&](int i, int k) { return sP[i * LP + k]; }, [&](int k, int d) { return sV[k * kAP + d]; },
+      tid, [&](int i, int k) { return sP[i * LP + k]; }, [&](int k, int d) { return sKV[k * kAP + d]; },
       [&](int i, int d, float acc) {
         const long oi = ((long)(b * LQ + i) * a.H + h) * 32 + d;
         a.oout[oi] = acc;
@@ -672,40 +672,20 @@ __global__ void __launch_bounds__(NT) attn_t_fwd_k(AttnTArgs a) {
 template <int LQ, int LK, bool HB, int NT>
 __global__ void __launch_bounds__(NT) attn_t_bwd_k(AttnTArgs a) {
   extern __shared__ float sm[];
-  float *sQ = sm, *sK = sQ + LQ * kAP, *sV = sK + LK * kAP, *sO = sV + LK * kAP, *sP = sO + LQ * kAP;
-  float *sD = sP + LQ * (LK + 1), *sL = sD + LQ, *sX = sL + LQ;  // sX: the forward output tile; the gate tile lives in sP until the logits overwrite it
+  // Two tile slots (sA [LQ * kAP], sB [LK * kAP]) + sP [LQ * (LK + 1)] + sD/sL [2 * LQ]: 100,864 B <= 99 KiB for (128, 128) on sm_86.
+  float *sA = sm, *sB = sA + LQ * kAP, *sP = sB + LK * kAP;
+  float *sD = sP + LQ * (LK + 1), *sL = sD + LQ;
   constexpr int LP = LK + 1;
-  static_assert(LP >= kAP, "the gate tile fits the logit buffer");
   const int bh = blockIdx.x, b = bh / a.H, h = bh % a.H, tid = threadIdx.x;
-  load_tile<LQ>(sQ, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
-  load_tile<LK>(sK, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
-  load_tile<LK>(sV, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
-  load_tile<LQ>(sO, a.dout + (long)b * LQ * a.H * 32 + h * 32, (long)a.H * 32, tid, NT);  // dO (sO: dO)
-  load_tile<LQ>(sX, a.o + (long)b * LQ * a.H * 32 + h * 32, (long)a.H * 32, tid, NT);
-  if (a.gate) load_tile<LQ>(sP, a.gate + b * a.gb + h * a.gh, a.gt, tid, NT);
-  __syncthreads();
   const int warp = tid >> 5, lane = tid & 31;
-  for (int i = warp; i < LQ; i += NT / 32) {
-    float dO = sO[i * kAP + lane];
-    const float ov = sX[i * kAP + lane];
-    if (a.gate) {  // gated output: dO = dout * sigmoid(g); dgate = dO * o * (1 - sigmoid(g))
-      const float sg = sigm(sP[i * kAP + lane]);
-      dO *= sg;
-      a.dgate[b * a.dgb + i * a.dgt + h * a.dgh + lane] = dO * ov * (1.f - sg);
-      sO[i * kAP + lane] = dO;
-    }
-    float x = dO * ov;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
-    if (lane == 0) {
-      sD[i] = x;
-      sL[i] = a.lse[bh * LQ + i];
-    }
-  }
+  // Phase 1: P = exp(Q @ K^T * scale + bias - lse)
+  load_tile<LQ>(sA, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
+  load_tile<LK>(sB, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
+  if (tid < LQ) sL[tid] = a.lse[bh * LQ + tid];
   __syncthreads();
   const float* mk = a.mask + (long)b * LK;
   mm_tile<LQ, LK, 32, NT / 16, 16>(
-      tid, [&](int i, int k) { return sQ[i * kAP + k]; }, [&](int k, int j) { return sK[j * kAP + k]; },
+      tid, [&](int i, int k) { return sA[i * kAP + k]; }, [&](int k, int j) { return sB[j * kAP + k]; },
       [&](int i, int j, float acc) {
         const float l = sL[i];
         float p;
@@ -721,23 +701,45 @@ __global__ void __launch_bounds__(NT) attn_t_bwd_k(AttnTArgs a) {
         sP[i * LP + j] = p;
       });
   __syncthreads();
+  // Phase 2: stage dO (gated) in sA, V in sB, compute D and dgate, then dV and dS
+  const long ob = (long)b * LQ * a.H * 32 + h * 32;
+  for (int i = warp; i < LQ; i += NT / 32) {
+    float dO = a.dout[ob + (long)i * a.H * 32 + lane];
+    const float ov = a.o[ob + (long)i * a.H * 32 + lane];
+    if (a.gate) {  // gated output: dO = dout * sigmoid(g); dgate = dO * o * (1 - sigmoid(g))
+      const float sg = sigm(a.gate[b * a.gb + i * a.gt + h * a.gh + lane]);
+      dO *= sg;
+      a.dgate[b * a.dgb + i * a.dgt + h * a.dgh + lane] = dO * ov * (1.f - sg);
+    }
+    sA[i * kAP + lane] = dO;
+    float x = dO * ov;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    if (lane == 0) sD[i] = x;
+  }
+  load_tile<LK>(sB, a.v + b * a.vb + h * a.vh, a.vt, tid, NT);
+  __syncthreads();
   mm_tile<LK, 32, LQ, NT / 8, 8>(
-      tid, [&](int j, int i) { return sP[i * LP + j]; }, [&](int i, int d) { return sO[i * kAP + d]; },
+      tid, [&](int j, int i) { return sP[i * LP + j]; }, [&](int i, int d) { return sA[i * kAP + d]; },
       [&](int j, int d, float acc) { a.dv[b * a.dvb + j * a.dvt + h * a.dvh + d] = acc; });
   __syncthreads();
   mm_tile<LQ, LK, 32, NT / 16, 16>(
-      tid, [&](int i, int k) { return sO[i * kAP + k]; }, [&](int k, int j) { return sV[j * kAP + k]; },
+      tid, [&](int i, int k) { return sA[i * kAP + k]; }, [&](int k, int j) { return sB[j * kAP + k]; },
       [&](int i, int j, float acc) {
         const float ds = mk[j] > 0.f ? sP[i * LP + j] * (acc - sD[i]) : 0.f;
         sP[i * LP + j] = ds;
         if (HB) a.dbias[b * a.bb + h * a.bh + i * a.bi + j * a.bj] = ds;
       });
   __syncthreads();
+  // Phase 3: reload Q into sA and K into sB (L1/L2 hot), compute dK and dQ
+  load_tile<LQ>(sA, a.q + b * a.qb + h * a.qh, a.qt, tid, NT);
+  load_tile<LK>(sB, a.k + b * a.kb + h * a.kh, a.kt, tid, NT);
+  __syncthreads();
   mm_tile<LK, 32, LQ, NT / 8, 8>(
-      tid, [&](int j, int i) { return sP[i * LP + j]; }, [&](int i, int d) { return sQ[i * kAP + d]; },
+      tid, [&](int j, int i) { return sP[i * LP + j]; }, [&](int i, int d) { return sA[i * kAP + d]; },
       [&](int j, int d, float acc) { a.dk[b * a.dkb + j * a.dkt + h * a.dkh + d] = acc * a.scale; });
   mm_tile<LQ, 32, LK, NT / 8, 8>(
-      tid, [&](int i, int j) { return sP[i * LP + j]; }, [&](int j, int d) { return sK[j * kAP + d]; },
+      tid, [&](int i, int j) { return sP[i * LP + j]; }, [&](int j, int d) { return sB[j * kAP + d]; },
       [&](int i, int d, float acc) { a.dq[b * a.dqb + i * a.dqt + h * a.dqh + d] = acc * a.scale; });
 }
 
@@ -994,10 +996,30 @@ static AttnTArgs attn_args(const at::Tensor& q, const at::Tensor& k, const at::T
   return a;
 }
 
+static int train_device_smem_optin() {
+  static int cache[16] = {};
+  int dev = 0;
+  AT_CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 16 && cache[dev] > 0) return cache[dev];
+  int lim = 0;
+  AT_CUDA_CHECK(cudaDeviceGetAttribute(&lim, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < 16) cache[dev] = lim;
+  return lim;
+}
+
 #define ATTN_DISPATCH(LQV, LKV, HBV, NTV, KERNEL, SMEM, ARGS)                                                                                  \
   if (lq == LQV && lk == LKV && hb == HBV) {                                                                                               \
     const size_t smem = (SMEM);                                                                                                            \
-    AT_CUDA_CHECK(cudaFuncSetAttribute(KERNEL<LQV, LKV, HBV, NTV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));                    \
+    if (smem > 48 * 1024) AT_CUDA_CHECK(cudaFuncSetAttribute(KERNEL<LQV, LKV, HBV, NTV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); \
+    KERNEL<LQV, LKV, HBV, NTV><<<q.size(0) * q.size(2), NTV, smem, at::cuda::getCurrentCUDAStream()>>>(ARGS);                                  \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                                                        \
+    return;                                                                                                                                \
+  }
+
+#define ATTN_DISPATCH_TC(LQV, LKV, HBV, NTV, KERNEL, SMEM, ARGS)                                                                               \
+  if (lq == LQV && lk == LKV && hb == HBV && (int)(SMEM) <= max_smem) {                                                                     \
+    const size_t smem = (SMEM);                                                                                                            \
+    if (smem > 48 * 1024) AT_CUDA_CHECK(cudaFuncSetAttribute(KERNEL<LQV, LKV, HBV, NTV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem)); \
     KERNEL<LQV, LKV, HBV, NTV><<<q.size(0) * q.size(2), NTV, smem, at::cuda::getCurrentCUDAStream()>>>(ARGS);                                  \
     C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                                                        \
     return;                                                                                                                                \
@@ -1007,11 +1029,12 @@ static void attn_fwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const 
   const size_t f = sizeof(float);
 #define TFSM(LQV, LKV) ((size_t)((LQV) + 2 * (LKV)) * kTS * 8 + (size_t)(LQV) * ((LKV) + 8) * 4)
   if (tc) {
-    ATTN_DISPATCH(128, 128, true, 512, attn_tc_fwd_k, TFSM(128, 128), a)
-    ATTN_DISPATCH(32, 32, true, 256, attn_tc_fwd_k, TFSM(32, 32), a)
-    ATTN_DISPATCH(128, 32, false, 512, attn_tc_fwd_k, TFSM(128, 32), a)
+    const int max_smem = train_device_smem_optin();
+    ATTN_DISPATCH_TC(128, 128, true, 512, attn_tc_fwd_k, TFSM(128, 128), a)
+    ATTN_DISPATCH_TC(32, 32, true, 256, attn_tc_fwd_k, TFSM(32, 32), a)
+    ATTN_DISPATCH_TC(128, 32, false, 512, attn_tc_fwd_k, TFSM(128, 32), a)
   }
-#define FSM(LQV, LKV) ((size_t)((LQV) * kAP + 2 * (LKV) * kAP + (LQV) * ((LKV) + 1)) * f)
+#define FSM(LQV, LKV) ((size_t)(((LQV) + (LKV)) * kAP + (LQV) * ((LKV) + 1)) * f)
   ATTN_DISPATCH(128, 128, true, 512, attn_t_fwd_k, FSM(128, 128), a)
   ATTN_DISPATCH(32, 32, true, 256, attn_t_fwd_k, FSM(32, 32), a)
   ATTN_DISPATCH(128, 32, false, 256, attn_t_fwd_k, FSM(128, 32), a)
@@ -1021,11 +1044,12 @@ static void attn_bwd_launch(int lq, int lk, bool hb, const at::Tensor& q, const 
   const size_t f = sizeof(float);
 #define TSM(LQV, LKV) ((size_t)((2 * (LQV) + 2 * (LKV)) * kTS * 8 + (LQV) * ((LKV) + 8) * 4 + 2 * (LQV) * 4))
   if (tc) {
-    ATTN_DISPATCH(128, 128, true, 512, attn_tc_bwd_k, TSM(128, 128), a)
-    ATTN_DISPATCH(32, 32, true, 256, attn_tc_bwd_k, TSM(32, 32), a)
-    ATTN_DISPATCH(128, 32, false, 512, attn_tc_bwd_k, TSM(128, 32), a)
+    const int max_smem = train_device_smem_optin();
+    ATTN_DISPATCH_TC(128, 128, true, 512, attn_tc_bwd_k, TSM(128, 128), a)
+    ATTN_DISPATCH_TC(32, 32, true, 256, attn_tc_bwd_k, TSM(32, 32), a)
+    ATTN_DISPATCH_TC(128, 32, false, 512, attn_tc_bwd_k, TSM(128, 32), a)
   }
-#define BSM(LQV, LKV) ((size_t)((3 * (LQV) + 2 * (LKV)) * kAP + (LQV) * ((LKV) + 1) + 2 * (LQV)) * f)
+#define BSM(LQV, LKV) ((size_t)(((LQV) + (LKV)) * kAP + (LQV) * ((LKV) + 1) + 2 * (LQV)) * f)
   ATTN_DISPATCH(128, 128, true, 512, attn_t_bwd_k, BSM(128, 128), a)
   ATTN_DISPATCH(32, 32, true, 256, attn_t_bwd_k, BSM(32, 32), a)
   ATTN_DISPATCH(128, 32, false, 256, attn_t_bwd_k, BSM(128, 32), a)

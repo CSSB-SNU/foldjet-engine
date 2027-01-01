@@ -57,20 +57,43 @@ template <typename T> __device__ __forceinline__ void store8(T* p, const float* 
   }
 }
 
+__device__ __forceinline__ double warp_sum_d(double v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
 // v[NV * 8] (the row; vector c of lane l = columns (l + 32 c) * 8 ..) -> LayerNorm in place, rounded to T
 template <typename T, int NV>
 __device__ __forceinline__ void layernorm_row(float* v, const float* __restrict__ w, const float* __restrict__ b, int lane, float inv_n, float eps) {
-  float s = 0.f;
+  float mean, rstd;
+  if constexpr (sizeof(T) == 4) {
+    const double inv_nd = 1.0 / double(NV * 256);
+    double s = 0.0;
 #pragma unroll
-  for (int i = 0; i < NV * 8; ++i) s += v[i];
-  const float mean = warp_sum(s) * inv_n;
-  float q = 0.f;
+    for (int i = 0; i < NV * 8; ++i) s += double(v[i]);
+    const double meand = warp_sum_d(s) * inv_nd;
+    double q = 0.0;
 #pragma unroll
-  for (int i = 0; i < NV * 8; ++i) {
-    const float d = v[i] - mean;
-    q += d * d;
+    for (int i = 0; i < NV * 8; ++i) {
+      const double d = double(v[i]) - meand;
+      q += d * d;
+    }
+    mean = float(meand);
+    rstd = float(1.0 / sqrt(warp_sum_d(q) * inv_nd + double(eps)));
+  } else {
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < NV * 8; ++i) s += v[i];
+    mean = warp_sum(s) * inv_n;
+    float q = 0.f;
+#pragma unroll
+    for (int i = 0; i < NV * 8; ++i) {
+      const float d = v[i] - mean;
+      q += d * d;
+    }
+    rstd = rsqrtf(warp_sum(q) * inv_n + eps);
   }
-  const float rstd = rsqrtf(warp_sum(q) * inv_n + eps);
 #pragma unroll
   for (int c = 0; c < NV; ++c) {
     const int col = (lane + 32 * c) * 8;
