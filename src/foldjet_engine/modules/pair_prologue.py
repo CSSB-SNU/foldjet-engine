@@ -46,6 +46,8 @@ class _PairPrologueFn(torch.autograd.Function):
 def _reason(chain: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> str | None:
     if not chain.is_cuda:
         return "CUDA tensors only"
+    if torch.cuda.get_device_capability(chain.device) != (9, 0):
+        return "CUDA kernel requires H100 (sm_90)"
     if chain.dtype != torch.float32 or left.dtype != torch.float32 or right.dtype != torch.float32:
         return f"chain {chain.dtype} / left {left.dtype} / right {right.dtype}: the kernel takes fp32 tensors"
     if chain.dim() != 4 or chain.shape[1] != chain.shape[2]:

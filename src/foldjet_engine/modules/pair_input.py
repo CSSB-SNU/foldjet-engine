@@ -33,6 +33,8 @@ def _reference(zi, zj, base, mask, bins, quat, table, w4, front: int, back: int)
 def _reason(zi, zj, base, mask, bins, quat, table, w4) -> str | None:
     if not base.is_cuda:
         return "CUDA tensors only"
+    if torch.cuda.get_device_capability(base.device) != (9, 0):
+        return "CUDA kernel requires H100 (sm_90)"
     if any(t.dtype != torch.float32 for t in (zi, zj, base, mask, quat, table, w4)) or bins.dtype != torch.int64:
         return "the kernel takes fp32 tensors and int64 bins"
     if base.dim() != 4 or base.shape[1] != base.shape[2] or base.shape[-1] % 8:

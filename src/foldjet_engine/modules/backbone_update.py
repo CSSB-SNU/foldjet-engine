@@ -42,6 +42,8 @@ def _reference(s: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, rots: torch
 def _reason(s: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, rots: torch.Tensor, trans: torch.Tensor) -> str | None:
     if not s.is_cuda:
         return "CUDA tensors only"
+    if torch.cuda.get_device_capability(s.device) != (9, 0):
+        return "CUDA kernel requires H100 (sm_90)"
     if any(t.dtype != torch.float32 for t in (s, w, bias, rots, trans)):
         return "the kernel takes fp32 tensors"
     if torch.is_grad_enabled() and any(t.requires_grad for t in (s, w, bias, rots, trans)):
