@@ -280,7 +280,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TRIATTN_B200_SIDE` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:32` |
 | `FOLDJET_ENGINE_TRIATTN_B200_TALLK` | — | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:667` |
 | `FOLDJET_ENGINE_TRIATTN_B200_WFOLD` | `"2"` | B200 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/b200_triattn.py:587` |
-| `FOLDJET_ENGINE_TRIATTN_BARE` | `"auto"` | A100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/sm80_wide.py:301` |
+| `FOLDJET_ENGINE_TRIATTN_BARE` | `"auto"` | A100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/sm80_wide.py:302` |
 | `FOLDJET_ENGINE_TRIATTN_D64_MINS` | — | H100 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sm90.py:103` |
 | `FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_MINL` | `"256"` | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/sm120_fp8.py:60` |
 | `FOLDJET_ENGINE_TRIATTN_SM120_FP8_D64_QK` | — | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/sm120_fp8.py:17` |
@@ -288,7 +288,7 @@ with `getenv` stay environment variables: [install.md](install.md#environment-va
 | `FOLDJET_ENGINE_TRIATTN_SM120_FP8_MINL` | `"640"` | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/sm120_fp8.py:53` |
 | `FOLDJET_ENGINE_TRIATTN_SM120_FP8_PVONLY` | — | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/sm120_fp8.py:56` |
 | `FOLDJET_ENGINE_TRIATTN_SM120_FP8_QK` | `"1"` | RTX 5090 | switch | [fp8.md](fp8.md) | `src/foldjet_engine/kernels/triangle_attention/cuda/sm120_fp8.py:52` |
-| `FOLDJET_ENGINE_TRIATTN_SPLIT` | `"auto"` | A100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/sm80_wide.py:313` |
+| `FOLDJET_ENGINE_TRIATTN_SPLIT` | `"auto"` | A100 | switch | development switch | `src/foldjet_engine/kernels/triangle_attention/cuda/sm80_wide.py:314` |
 | `FOLDJET_ENGINE_TRIMUL_BIDIR_NOWS` | `"0"` | B200 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_b200style.py:344` |
 | `FOLDJET_ENGINE_TRIMUL_BIDIR_PORT_K3` | — | H100 | switch | development switch | `src/foldjet_engine/kernels/trimul_inproj/cuda/h100_inference.py:21` |
 | `FOLDJET_ENGINE_TRIMUL_D256_L192_PORT` | `"1"` | H100 | switch | development switch | `src/foldjet_engine/kernels/integrations/trimul_h100.py:195` |
