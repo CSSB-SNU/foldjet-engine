@@ -227,6 +227,19 @@ void k1w(torch::Tensor z, torch::Tensor w1, torch::Tensor vs, torch::Tensor vb, 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
+#ifdef MWE_SM86
+  // sm_86 (A5000 / A6000): D=128 fused front via k1tw_kernel<3, false, 128> (46,080 B SMEM, 2 CTAs/SM):
+  // loads each 128-token input tile once, computes LayerNorm statistics once (no 4x redundant K1StatHook),
+  // and avoids per-token tok / L division when L % 128 == 0.
+  if (fuse && D == 128 && !tr && ncol % 64 == 0 && g_k1t != 0) {
+    using C = a100::K1tw<3, 128>;
+    static bool set_128 = false;
+    if (!set_128) { set_smem(a100::k1tw_kernel<3, false, 128>, C::SMEM); set_128 = true; }
+    a100::k1tw_kernel<3, false, 128><<<T / 128, C::NTHR, C::SMEM, stream()>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+#endif
   static bool set = false;
   static bool set1 = false;
   if (fuse && D > 32 * a100::K1wTile::ST) {     // statistics accumulated while the stages go by
@@ -387,10 +400,15 @@ void k3w(torch::Tensor x, torch::Tensor z, torch::Tensor wo3, torch::Tensor wg3,
     return;
   }
 #ifdef MWE_SM120
-  // RTX 5090, D 128 inference with in-kernel statistics (Hc <= 128): two BN 64 CTAs per token tile (the statistics computed twice, equal
+  // RTX 5090 / A6000 (SMs >= 80), D 128 inference with in-kernel statistics (Hc <= 128): two BN 64 CTAs per token tile (the statistics computed twice, equal
   // bits) instead of one BN 128 CTA: 50176 B a CTA, two an SM (the BN 128 CTA is 67 KB, one an SM: its prologue and epilogue idled the
-  // card)
-  if (TUNED && fuse && D == 128 && !ps.numel() && g_k3w64) {
+  // card). On A5000 (sm_86, 64 SMs), BN 128 (computing XSTATS once) is ~6 % faster.
+#ifdef MWE_SM86
+  const bool use_k3w64 = g_k3w64 > 0 && num_sms() >= 80;
+#else
+  const bool use_k3w64 = g_k3w64 > 0;
+#endif
+  if (TUNED && fuse && D == 128 && !ps.numel() && use_k3w64) {
     using Cfg = a100::K3wCfg<64, 4, true>;
     static bool set = false;
     if (!set) { set_smem(a100::k3w_kernel<64, true, 4, false, true>, Cfg::SMEM_X + 4096); set = true; }

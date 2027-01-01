@@ -701,9 +701,9 @@ namespace a100 {
 // contraction of either direction is X = A^T B -- the cuBLAS shape that runs 4-6 % faster on an A100 than A B^T at every TriMul plane size
 // (the kit's sm_80 member contracts this way for the same reason).  The statistics are written at the token's own index.  Requires L % 128
 // == 0 (a tile never crosses a plane row).
-template <int ST>
+template <int ST, int D_ = 256>
 struct K1tw {
-  static constexpr int D = 256, NK = D / 32, NTHR = 128;
+  static constexpr int D = D_, NK = D / 32, NTHR = 128;
   static constexpr int Z_KT = 128 * 64;                  // bytes of one 32-wide k-tile of the 128-token input tile
   static constexpr int W_KT = 64 * 64;                   // bytes of one k-tile of a 64-row weight chunk (one ring slot)
   static constexpr int WOFF = NK * Z_KT;                  // the weight ring after the input tile
@@ -711,9 +711,9 @@ struct K1tw {
   static constexpr int SMEM = STOFF + 128 * 8;
 };
 
-template <int ST, bool TR>
+template <int ST, bool TR, int D_ = 256>
 __global__ void __launch_bounds__(128, 2) k1tw_kernel(const K1wParams p) {
-  using C = K1tw<ST>;
+  using C = K1tw<ST, D_>;
   extern __shared__ __align__(128) uint8_t smem[];
   const uint32_t s0 = smem_u32(smem);
   const int tid = threadIdx.x, wm = tid >> 5, lane = tid & 31, g8 = lane >> 2, q = lane & 3;
@@ -775,7 +775,10 @@ __global__ void __launch_bounds__(128, 2) k1tw_kernel(const K1wParams p) {
   }
   __syncthreads();                                         // the statistics published
   float rs[2][2], mr[2][2], mk[2][2];
-  const bool mrow = !TR || p.mask == nullptr || __ldg(p.mask + prow) != 0;
+  const bool aligned_row = !TR && ((p.L & 127) == 0);
+  const int row_i = aligned_row ? (t0 / p.L) : 0;
+  const int col_base = aligned_row ? (t0 - row_i * p.L) : 0;
+  const bool mrow = p.mask == nullptr || (TR ? (__ldg(p.mask + prow) != 0) : (!aligned_row || __ldg(p.mask + row_i) != 0));
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -787,6 +790,7 @@ __global__ void __launch_bounds__(128, 2) k1tw_kernel(const K1wParams p) {
       float m = 1.f;
       if (p.mask != nullptr) {
         if constexpr (TR) m = (mrow && __ldg(p.mask + c0 + lt) != 0) ? 1.f : 0.f;   // pair mask m_r m_c is symmetric
+        else if (aligned_row) m = (mrow && __ldg(p.mask + col_base + lt) != 0) ? 1.f : 0.f;
         else {
           const int tok = t0 + lt, i = tok / p.L, j = tok - i * p.L;
           m = (__ldg(p.mask + i) != 0 && __ldg(p.mask + j) != 0) ? 1.f : 0.f;

@@ -44,9 +44,20 @@ def ext():
     )
 
 
+@functools.lru_cache(maxsize=8)
+def _sm86_sms(index: int) -> int:
+    if torch.cuda.get_device_capability(index) != (8, 6):
+        return 0
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
 def contract_cfg(length: int, k: int, batches: int) -> int:
     """The tile of o = w v (M = L, N = K, K = L; measured on the 5090 over L 128..2048, K 2048..32768): 128 x 128 for the short rows (N <= 3072, or
-    L <= 384 with N <= 6144), 128 x 256 past them (2-5 % ahead there)."""
+    L <= 384 with N <= 6144), 128 x 256 past them (2-5 % ahead there). On sm_86 (A5000 / A6000), 128 x 256 (cfg 1) also leads at K >= 2048 for
+    L >= 768 and on A5000 at L >= 384."""
+    sms = _sm86_sms(torch.cuda.current_device())
+    if sms > 0 and k >= 2048 and (length >= 768 or (sms < 80 and length >= 384)):
+        return 1
     return 0 if k <= 3072 or (length <= 384 and k <= 6144) else 1
 
 
