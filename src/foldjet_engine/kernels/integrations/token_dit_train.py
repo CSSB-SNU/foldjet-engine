@@ -47,7 +47,6 @@ LayerNorm are computed per block rather than once per stack.
 # history: docs/version_history/kernels.integrations.token_dit_train.md
 
 from __future__ import annotations
-from foldjet_engine import _switches as _sw
 
 import contextlib
 import os
@@ -56,6 +55,7 @@ from typing import cast
 import torch
 
 import foldjet_engine._envcompat  # noqa: F401  (old MINIWORLD_* environment names)
+from foldjet_engine import _switches as _sw
 from foldjet_engine.kernels import _capture
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels._device import num_sms
@@ -242,10 +242,17 @@ _GEARLY_B200 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_GEARLY", "1") != "0"
 #: qknorm_bwd / the pair backward). The two grids are heads x (L / 128)^2 and A heads L / 128 work items: 16 + 16 CTAs at L 128.
 _DQB_SIDE_B200 = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_B200_DQB_SIDE", "1") != "0"
 
+#: H100: independent stages of a captured training step as parallel branches of the graph (FOLDJET_ENGINE_TOKEN_H100_STREAMS=0: one chain)
+_STREAMS_H100 = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_STREAMS", "1") != "0"
+#: H100 bf16 (A % 3 != 0): attn_dq on side stream 2 beside attn_dkv (disjoint outputs; joined before qknorm_bwd / dxa)
+_DQ_SIDE_H100 = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DQ_SIDE", "1") != "0"
+#: H100 bf16 (A % 3 == 0): train_dqb_sum_scale90 (+ pair_bias_bwd) on side stream 1 beside attn_dkv + dxa + adaln_a_bwd
+_DB_SIDE_H100 = os.environ.get("FOLDJET_ENGINE_TOKEN_H100_DB_SIDE", "1") != "0"
+
 #: H100 bf16 (``_pair_apb``): the pair passes on a side stream (``attention_pair_bias_b200._PairSide``) up to this many samples A -- the forward
 #: one beside the conditioning GEMMs and the single track up to the core, the backward one beside what follows the attention backward. The
-#: same kernels and operands. 0: program order. (A 48: both passes are 2 % of the step.)
-PAIR_FORK = 1
+#: same kernels and operands. 0: program order.
+PAIR_FORK = int(os.environ.get("FOLDJET_ENGINE_TOKEN_H100_PAIR_FORK", "48"))
 #: blocks (one per SM) of the forked pair backward (0: every SM; -1: ``_pair_grid``)
 PAIR_FORK_GRID = -1
 
@@ -282,13 +289,22 @@ class _Side:
         from foldjet_engine.kernels.bias_only_dit.cuda import side
 
         self.device = device
-        self.streams = [side.fork(device) if _STREAMS else None for _ in range(n)]
+        caps = ((9, 0), (10, 0)) if _STREAMS_H100 else ((10, 0),)
+        self.streams = [side.fork(device, caps=caps) if _STREAMS else None for _ in range(n)]
 
     def run(self, k: int, fn):
         s = self.streams[k]
         if s is None:
             return fn()
         s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            return fn()
+
+    def chain(self, k: int, fn):
+        """Launch ``fn`` on side stream ``k`` ordered only after prior work on stream ``k`` (no wait on current stream)."""
+        s = self.streams[k]
+        if s is None:
+            return fn()
         with torch.cuda.stream(s):
             return fn()
 
@@ -1102,8 +1118,8 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     pside = _pair_side(dev, A, apb_pair and native)
     made = None if pside is None else _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw, pside)
     if h100:
+        Gg = sd.run(0, lambda: mm(cast(torch.Tensor, c2 if own_c else cbf), Wg.t()))  # [M, 2D] gate1 | gate2 (read at res_adaln_b)
         G = mm(chat, Wn.t())  # [M, 4D] s1 | sh1 | s2 | sh2
-        Gg = mm(cast(torch.Tensor, c2 if own_c else cbf), Wg.t())  # [M, 2D] gate1 | gate2
     else:
         ph, bias, pst, bu = sd.run(1, lambda: _pair_fwd(T, W, pair, p2, pst, mask, extra, mm, h100, fp32, at, H, L, dpw))
         Gg = sd.run(0, lambda: mm(cast(torch.Tensor, c2 if own_c else cbf), Wg.t()))
@@ -1181,6 +1197,8 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         T.gate_o(O, qkvg, og)
     Wo = W["Wo"]
     y = f8.mm(*f8.q8(og), f8w["out"]) if "out" in f8p else mm(og, Wo.t())
+    if h100:
+        sd.wait(0)  # Gg is read by res_adaln_b below
     rx1 = (
         "rx1" in f8p
     )  # round 4: x1 (fp32 residual after the attention branch) is not stored; res_c and the backward recompute it from the input
@@ -1297,7 +1315,7 @@ def _tf32_attn_bwd(T, qs, k, v, dob, bias_p, mask, lse, dd, A, L):
     return dq, dk, dv, db_p[..., inv]
 
 
-def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False, qkb=None, fuse=0):
+def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=False, qkb=None, fuse=0, sd=None):
     """... `dbf32`: the pair-bias backward reads dbias in fp32 and in the log2-unit bias's scale (the natural-unit dbias / LOG2E): fp32, scaled, unrounded."""
     from foldjet_engine.kernels.augmented_attention import cuda as sm90
 
@@ -1338,18 +1356,27 @@ def _native_attn_bwd90(T, qs, k, v, dob, bias, mask, lse, dd, A, L, fp32, dbf32=
         # L768), takes 1.4 ms in dK / dV for the atomics and 0.6 ms in the reduce. (dbc is written, not added to: no memset)
         dbc = torch.empty(sm90.dqb_chunks(A, H, L), H, L, L, device=qs.device, dtype=torch.float32)
         core("attn_dqb", (*bf_defs, *empty_defs), 1).attn_dqb(qs, k, v, dob, bias, km, lse, dd, dq, dbc)
-        dbn = sm90.dqb_sum(dbc)
-        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn)
-        return dq, dk, dv, (dbn.mul_(1.0 / LOG2E) if dbf32 else dbn.to(torch.bfloat16))
+        if sd is not None and _DB_SIDE_H100 and sd.streams[1] is not None:
+            dbn = sd.run(1, lambda: T.train_dqb_sum_scale90(dbc, 1.0 / LOG2E if dbf32 else 1.0, dbf32))
+            core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbc[0])
+            return dq, dk, dv, dbn, dbc
+        dbn = T.train_dqb_sum_scale90(dbc, 1.0 / LOG2E if dbf32 else 1.0, dbf32)
+        core("attn_dkv", ("DBIAS=0", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, dbn if dbf32 else dbc[0])
+        return dq, dk, dv, dbn, None
     else:
-        core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs), 1).attn_dq(
-            qs, k, v, dob, bias, km, lse, dd, dq
-        )
-        core("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs), 2).attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
-    return dq, dk, dv, T.train_db_reduce90(db, fp32, 1.0 / LOG2E if dbf32 else 1.0, dbf32)
+        c_dq = core("attn_dq", (*(() if L % 192 == 0 else ("NWG=2",)), *sm90.dq_defs(H, DH), *empty_defs), 1)
+        c_dkv = core("attn_dkv", ("DB_PER_SAMPLE=1", *bf_defs, *empty_defs), 2)
+        if sd is not None and _DQ_SIDE_H100 and sd.streams[2] is not None:
+            sd.run(2, lambda: c_dq.attn_dq(qs, k, v, dob, bias, km, lse, dd, dq))
+            c_dkv.attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
+            sd.wait(2)
+        else:
+            c_dq.attn_dq(qs, k, v, dob, bias, km, lse, dd, dq)
+            c_dkv.attn_dkv(qs, k, v, dob, bias, km, lse, dd, dk, dv, db)
+    return dq, dk, dv, T.train_db_reduce90(db, fp32, 1.0 / LOG2E if dbf32 else 1.0, dbf32), None
 
 
-def _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab, dWsq, qk):
+def _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab, dWsq, qk, prep=None):
     from foldjet_engine.kernels.integrations.token_dit import QK_WEIGHTS, WEIGHTS
 
     canonical = WEIGHTS + (QK_WEIGHTS if qk else ())
@@ -1383,19 +1410,36 @@ def _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab,
     ]
     if qk:
         src.extend([allp, allp])
-    out = T.train_final90(
-        [P[n] for n in canonical],
-        src,
-        dWn,
-        W["Wraw"],
-        W["w1"],
-        W["w2"],
-        allp,
-        dWf,
-        W["Wb"],
-        W["wp"],
-        True,
-    )
+    if prep is not None:
+        rp, lp, qkw = prep
+        out = T.train_final_write90(
+            [P[n] for n in canonical],
+            src,
+            dWn,
+            W["w1"],
+            W["w2"],
+            rp,
+            lp,
+            qkw,
+            dWf,
+            W["Wb"],
+            W["wp"],
+            True,
+        )
+    else:
+        out = T.train_final90(
+            [P[n] for n in canonical],
+            src,
+            dWn,
+            W["Wraw"],
+            W["w1"],
+            W["w2"],
+            allp,
+            dWf,
+            W["Wb"],
+            W["wp"],
+            True,
+        )
     result = dict(zip(canonical, out, strict=True))
     return [result[n] for n in names if n in result]  # (an option leaf after the canonical ones is the caller's)
 
@@ -1521,7 +1565,7 @@ def _xgrad(DB, extra, H, L, scale=1.0):
     return [(s * scale if scale != 1.0 else s).to(extra.dtype)]
 
 
-def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None):
+def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None, grid_override: int | None = None):
     """dpair (written into ``dpair``) and dWf [H, dp] fp32 of the APB pair-bias backward. ``DB``: [H, L, L] fp32, the log2-unit bias's
     gradient (natural dbias / LOG2E: ``_native_attn_bwd90(.., dbf32)``), ``wf_l2`` the forward's bf16 weights (log2 units) -- so
     dxh = sum_h dbias_h Wf_h, its row means and S2 = sum_h dbias_h bias_h are the natural ones, and dWf = dbias^T LN(pair) comes out
@@ -1529,7 +1573,7 @@ def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None):
     ``side``: launched on this ``_pair_side`` stream (``_pair_grid`` blocks), every buffer allocated on the caller's; the caller joins it."""
     from foldjet_engine.kernels.augmented_attention.cuda import apb
 
-    grid = 0 if side is None else _pair_grid(dp, L)
+    grid = grid_override if grid_override is not None else (0 if side is None else _pair_grid(dp, L))
     blocks = apb.ext().pair_bwd_blocks(p2, H, L)
     acc = torch.empty(min(blocks, grid) if grid else blocks, apb.acc_n(H, 384, dp), device=p2.device)
     dwf = torch.empty(H * dp, device=p2.device)
@@ -1718,11 +1762,12 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     dqkvg = torch.empty(M, 4 * D, device=dev, dtype=at)
     fuse = 0
     T.gate_o_bwd(dog, og if h100 else O, qkvg, dob, dd, dqkvg, L, h100)  # H100: D and dg from og (dO o = dog og)
+    _keep_dbc = None
     if native:
         # bf16, per-head or no QK-norm: the cores apply qknorm_bwd in their epilogue (no fp32 dQ / dK / dV rows)
         fuse = _fuse90(A, D // H, qkm, fp32)
         qkb = (2 if qkm else 1, qkvg, rqk, nq, nk, dqkvg, allp)
-        DQ, DK, DV, DB = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair, qkb, fuse)
+        DQ, DK, DV, DB, _keep_dbc = _native_attn_bwd90(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L, fp32, apb_pair, qkb, fuse, sd=sd)
     elif h100 and fp32:
         DQ, DK, DV, DB = _tf32_attn_bwd(T, qn, kn, vc, dob, bias, mask, LSE, dd, A, L)
     elif h100:  # dq for the unscaled q, dbias natural units
@@ -1776,11 +1821,25 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         return dpair, dWf
 
     early = sd.run(1, pair_bwd) if not h100 and (fp32 or _pair_fused(h100, fp32, dpw)) else None
-    pside = _pair_side(dev, A, apb_pair and native)
-    if pside is not None:  # H100: the pair backward beside the rest of the chain (joined with ``sd`` below)
-        dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
-        dWf, _keep = _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dpair, pside)  # _keep: held until the join
-        early = dpair, dWf
+    pside = None
+    if _keep_dbc is not None:
+        # DB was launched on side stream 1 right after attn_dqb; chain pair_bwd directly on side stream 1 (overlaps with attn_dkv + dxa + adaln_a_bwd)
+        if apb_pair and A <= PAIR_FORK:
+            g_ov = _pair_grid(dpw, L)  # match _pair_side's grid so eager and graph replay sum the exact same partial rows
+
+            def _chain_apb():
+                dp_ = torch.empty(R, dpw, device=dev, dtype=pdtype)
+                return dp_, _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dp_, grid_override=g_ov)
+
+            early = sd.chain(1, _chain_apb)
+        else:
+            sd.wait(1)
+    else:
+        pside = _pair_side(dev, A, apb_pair and native)
+        if pside is not None:  # H100: the pair backward beside the rest of the chain (joined with ``sd`` below)
+            dpair = torch.empty(R, dpw, device=dev, dtype=pdtype)
+            dWf, _keep = _apb_pair_bwd(p2, DB, W["Wf_l2"], pst, bu, L, H, dpw, dpair, pside)  # _keep: held until the join
+            early = dpair, dWf
     if fuse != 3:
         T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm, fuse)
     if "dqkvg" in f8p:
@@ -1806,6 +1865,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         dwqk = sums[5 * D :].view(2, H, DH).sum(1).reshape(-1) if qkm == 1 else torch.zeros(2 * DH, device=dev)
     Mc = L if _shared_cond(single, cond) else M
     # the conditioning is shared by the samples (H100 default-options block): the sum over the samples first, every product below on L rows
+    final_prep = None
     if Mc != M:
         assert native and plain
         # the sum as two operands hi + lo ([2 L, n]: the sample sum rounded once to the operand type would add an error of the size of the
@@ -1839,14 +1899,22 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
             dWg = None
         else:
             dWg = sd.run(0, lambda: mm32(dGg.t(), c2 if cbf.numel() == 0 else cbf))
+            if nfinal and h100 and sd.streams[0] is not None:
+                # Overlap train_lnw_parts90 + train_reduce_parts90 + train_qkw90 with dchat/dcg/cond_bwd on main stream
+                final_prep = sd.chain(0, lambda: T.train_final_prep90(dWn, W["Wraw"], allp, qk, True))
             fin = None
         if _dc_epi(h100, fp32, dG, Wn):
             from foldjet_engine.kernels.conditioned_transition.cuda import tdt_epi
 
             dchat = tdt_epi.mm(dG, Wn, 1, bn=64, ks=8)
+            dcg = mm(dGg, Wg)
+        elif h100:
+            dcg = sd.run(2, lambda: mm(dGg, Wg))
+            dchat = mm(dG, Wn)
+            sd.wait(2)
         else:
             dchat = mm(dG, Wn)
-        dcg = mm(dGg, Wg)
+            dcg = mm(dGg, Wg)
     dc = torch.empty(Mc, cond.shape[-1], device=dev, dtype=cdt)
     if fin is not None:  # B200: every leaf written beside the chain (``_final_b200`` / ``_rest_b200``)
         if opt & 1:  # the identity AdaLN: the raw conditioning (no LayerNorm of it)
@@ -1883,7 +1951,7 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         sd.join()
         if pside is not None:
             pside.join()
-        outs = _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab[: 2 * nexp * D], dWsq, qk)
+        outs = _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab[: 2 * nexp * D], dWsq, qk, prep=final_prep)
         if up:  # the up-gate leaf (after the canonical ones): its own tensor
             outs = [*outs, dWab[2 * nexp * D :].to(params[len(outs)].dtype, copy=True)]
         return [
