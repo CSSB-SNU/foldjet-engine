@@ -23,6 +23,7 @@ from typing import ClassVar
 import torch
 import torch.nn.functional as F
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.norm import LayerNorm
 from foldjet_engine.modules.primitives import BackendModule, Linear, MasterWeights, master_autocast, pair_inputs, wide
 
@@ -89,12 +90,27 @@ class MiniTriangularUpdate(BackendModule, MasterWeights):
             return f"pair must be [B, N, N, {self.d_pair}], got {tuple(pair.shape)}"
         return None
 
+    def _stacked_weights(self, cdt: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if not torch.is_grad_enabled():
+            return _capture.param_forms(
+                ("mini_triangle_weights", cdt),
+                [self.to_p.weight, self.to_g.weight, self.to_out.weight, self.to_out_gate.weight],
+                lambda: (
+                    torch.cat([self.to_p.weight, self.to_g.weight], 0).to(cdt).contiguous(),
+                    torch.cat([self.to_out.weight, self.to_out_gate.weight], 0).to(cdt).contiguous(),
+                ),
+                capture_reads_eager=True,
+            )
+        return (
+            torch.cat([self.to_p.weight, self.to_g.weight], 0).to(cdt),
+            torch.cat([self.to_out.weight, self.to_out_gate.weight], 0).to(cdt),
+        )
+
     def _forward_cuda(self, pair: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         B, N, _, D = pair.shape
         q = D // 4
         cdt = torch.bfloat16
-        w_in = torch.cat([self.to_p.weight, self.to_g.weight], 0).to(cdt)  # [2D, D]: the projection and its gate in one GEMM
-        w_out = torch.cat([self.to_out.weight, self.to_out_gate.weight], 0).to(cdt)  # [2D, D/2]
+        w_in, w_out = self._stacked_weights(cdt)  # [2D, D], [2D, D/2]: projections and gates stacked
         x = self.ln_in(pair)
         y = F.linear(x.to(cdt), w_in)  # [B, N, N, 2D]
         from foldjet_engine.kernels import design_glue

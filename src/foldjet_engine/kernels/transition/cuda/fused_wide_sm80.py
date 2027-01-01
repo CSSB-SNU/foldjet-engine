@@ -273,6 +273,8 @@ def _rows64_ok(m: int) -> bool:
 #: RTX 5090 few-row thresholds (``_tiles_sm120``, ``_hand_squeeze``, the gate backward's tile)
 SM120_SMALL_ROWS = 2048
 SM120_HAND_SQUEEZE_MIN_ROWS = 512
+#: RTX A5000 / A6000 (sm_86), D <= 128: the hand squeeze (gemm_res config 12) beats cuBLAS + add_res from 128 rows on (1.06-1.19x at M=128..384)
+SM86_HAND_SQUEEZE_MIN_ROWS_D128 = 128
 
 
 #: RTX 5090 inference: the LayerNorm is folded into the dual GEMM (``ext.ln_stats`` + ``ext.dual_swiglu_ln``): LN(x) W^T = rstd (x (gamma
@@ -465,8 +467,10 @@ def _f32(t: torch.Tensor, cache: bool) -> torch.Tensor:
 HAND_SQUEEZE_MIN_ROWS = 8192
 
 
-def _hand_squeeze(m: int, d: int, ln: bool, sm120: bool = False) -> bool:
-    """True: the hand ``gemm_res``; False: cuBLAS ``mm`` (+ ``add_res`` with the residual).  The RTX 5090 runs the hand GEMM from ``SM120_HAND_SQUEEZE_MIN_ROWS`` rows on."""
+def _hand_squeeze(m: int, d: int, ln: bool, sm120: bool = False, sm86: bool = False) -> bool:
+    """True: the hand ``gemm_res``; False: cuBLAS ``mm`` (+ ``add_res`` with the residual).  The RTX 5090 runs the hand GEMM from ``SM120_HAND_SQUEEZE_MIN_ROWS`` rows on; sm_86 at D <= 128 from ``SM86_HAND_SQUEEZE_MIN_ROWS_D128``."""
+    if sm86 and d <= 128:
+        return ln and m >= SM86_HAND_SQUEEZE_MIN_ROWS_D128
     return ln and m >= (SM120_HAND_SQUEEZE_MIN_ROWS if sm120 else HAND_SQUEEZE_MIN_ROWS)
 
 
@@ -483,7 +487,7 @@ def _gemm_res(ext, hid, ws, x, res_cfg, out=None):
 
 def _squeeze(ext, hid: torch.Tensor, ws: torch.Tensor, x: torch.Tensor, ln: bool, res_cfg: int) -> torch.Tensor:
     """h Ws^T (+ x): the hand GEMM with the residual folded in where ``_hand_squeeze``, else cuBLAS and ``add_res``."""
-    if _hand_squeeze(hid.shape[0], ws.shape[0], ln, small_smem(x.device)):
+    if _hand_squeeze(hid.shape[0], ws.shape[0], ln, small_smem(x.device), is_sm86(x.device)):
         return _gemm_res(ext, hid, ws, x, res_cfg)
     out = torch.mm(hid, ws.t())
     if ln:

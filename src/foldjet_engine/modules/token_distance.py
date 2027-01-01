@@ -20,6 +20,7 @@ from typing import ClassVar
 import torch
 import torch.nn.functional as F
 
+from foldjet_engine.kernels import _capture
 from foldjet_engine.modules.norm import LayerNorm
 from foldjet_engine.modules.primitives import BackendModule, Linear, random_input
 
@@ -86,11 +87,48 @@ class TokenDistanceEncoder(BackendModule):
             return f"rpe must be [B, N, N, {self.d_rpe}], got {tuple(rpe.shape)}"
         return None
 
+    def _folded_weights(self):
+        K = self.n_gauss + 1
+
+        def build():
+            gamma, beta = self.ln_in.weight.float(), self.ln_in.bias.float()
+            w12 = torch.cat([self.expand_a.weight, self.expand_b.weight], 0).float()  # [2H, d_in]
+            wp = w12 * gamma  # W' = W diag(gamma)
+            return (
+                wp[:, K:].contiguous(),
+                wp[:, :K].contiguous(),
+                wp.sum(-1).contiguous(),
+                (w12 @ beta).contiguous(),
+                self.squeeze.weight.float().contiguous(),
+            )
+
+        return _capture.param_forms(
+            "token_distance_folded_weights",
+            [self.ln_in.weight, self.ln_in.bias, self.expand_a.weight, self.expand_b.weight, self.squeeze.weight],
+            build,
+            capture_reads_eager=True,
+        )
+
     def _forward_cuda(self, coords: torch.Tensor, rpe: torch.Tensor) -> torch.Tensor:
         coords, rpe = coords.float(), rpe.float()
         B, N = rpe.shape[:2]
         K, R, H = self.n_gauss + 1, self.d_rpe, self.d_hidden
         d_in = K + R
+        if not torch.is_grad_enabled() and self.n_gauss <= 128 and H <= 512:
+            from foldjet_engine.kernels.token_distance_triton import (
+                affine_swiglu_triton,
+                dist_gauss_stats_triton,
+                rpe_stats_triton,
+            )
+
+            wp_r, wp_g, col, const, w_sq = self._folded_weights()
+            a_r = F.linear(rpe, wp_r)  # [B, N, N, 2H]
+            rpe_s1, rpe_s2 = rpe_stats_triton(rpe)
+            g, mu, rstd = dist_gauss_stats_triton(coords, self.offset.float(), rpe_s1, rpe_s2, self.coeff, d_in, self.ln_in.eps)
+            a_g = F.linear(g, wp_g)  # [B, 4, N, N, 2H]
+            h = affine_swiglu_triton(a_g, a_r, mu, rstd, col, const)  # [B, 4, N, N, H]
+            u = F.linear(h, w_sq)  # [B, 4, N, N, d_out]
+            return u.permute(0, 2, 3, 4, 1).reshape(B, N, N, -1)
         gamma, beta = self.ln_in.weight.float(), self.ln_in.bias.float()
         w12 = torch.cat([self.expand_a.weight, self.expand_b.weight], 0).float()  # [2H, d_in]
         wp = w12 * gamma  # W' = W diag(gamma)
