@@ -584,6 +584,9 @@ def _fwdh(
     return _fwd_impl(single, cond, None, bias, mask, params)
 
 
+_H100_SIDE = True  # H100 CUDA-graph side-stream overlap for pair_part (fwd) and hoist_bwd_exact (bwd)
+
+
 def _fwd_impl(single, cond, pair, bias, mask, params):
     """``_fwd`` (``bias`` None: the bias from the pair) or ``_fwdh`` (the given bias; the saved list then ends before pst)."""
     DC = cond.shape[-1]
@@ -624,12 +627,11 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
         )
         return P, Pt, pst, logits
 
-    # B200, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the
-    # core
-    # (bias_only_dit/cuda/side.py)
+    # B200 / H100, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the
+    # core (bias_only_dit/cuda/side.py)
     from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
-    hs = SD.fork(dev)
+    hs = SD.fork(dev, caps=((9, 0), (10, 0)) if _H100_SIDE else ((10, 0),))
     if hs is not None:
         with SD.on(hs):
             P, Pt, pst, lgt = pair_part()
@@ -844,16 +846,33 @@ def _dbias_exact(do, v, logits, mask, A, H, L, DA, out):
     gradients is rounding noise, 1e-1..1 off. Here P is re-formed in fp32 from the fp32 ``logits`` [H, L, L] (key mask folded in, as the
     forward's softmax), dP is one batched bf16 GEMM over the heads (do, v are bf16 values: exact products, fp32 accumulation and output),
     D the exact row sum. do, v [A L, DA] (sample-major rows, head-major columns)."""
+    from foldjet_engine.kernels._device import num_sms
+    from foldjet_engine.kernels.bias_only_dit import cuda as C
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
     dh = DA // H
-    pv = HK.permute_dv(do, v, A, H, L)  # head-major copies of do and v in one kernel
-    if pv is not None:
-        dP = torch.bmm(pv[0], pv[1].transpose(1, 2), out_dtype=F32)  # [H, L, L] fp32, K = (a, d) in both
+    if (
+        L % 64 == 0
+        and L <= 1024
+        and dh in (32, 48, 64)
+        and do.dtype is BF
+        and v.dtype is BF
+        and do.stride(1) == 1
+        and v.stride(1) == 1
+        and (do.stride(0) * 2) % 16 == 0
+        and (v.stride(0) * 2) % 16 == 0
+    ):
+        dP = torch.empty(H, L, L, device=do.device, dtype=F32)
+        idx = do.device.index if do.device.index is not None else torch.cuda.current_device()
+        C.h100_ext().dpb2_f32(do, v, dP, A, H, dh, num_sms(idx))
     else:
-        dof = do.view(A, L, H, dh).permute(2, 1, 0, 3).reshape(H, L, A * dh)
-        vf = v.view(A, L, H, dh).permute(2, 0, 3, 1).reshape(H, A * dh, L)
-        dP = torch.bmm(dof, vf, out_dtype=F32)  # [H, L, L] fp32
+        pv = HK.permute_dv(do, v, A, H, L)  # head-major copies of do and v in one kernel
+        if pv is not None:
+            dP = torch.bmm(pv[0], pv[1].transpose(1, 2), out_dtype=F32)  # [H, L, L] fp32, K = (a, d) in both
+        else:
+            dof = do.view(A, L, H, dh).permute(2, 1, 0, 3).reshape(H, L, A * dh)
+            vf = v.view(A, L, H, dh).permute(2, 0, 3, 1).reshape(H, A * dh, L)
+            dP = torch.bmm(dof, vf, out_dtype=F32)  # [H, L, L] fp32
     if HK.dbias_rows(logits, dP, out, mask):  # one pass: P from the logits, D = sum_j P dP, P o (dP - D) (L = 128 .. 1024)
         return
     lg = logits.view(H, L, L)
@@ -939,26 +958,44 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     dog = torch.mm(dy, Wo)
     dWo = wgrad("attention.to_out.weight", dy, og)
     # the bias-only attention's backward
+    exact_db = is_h100(single)  # H100: the bias gradient stays fp32 into the pair-bias backward (``dbias_dtype``)
     dvg = torch.empty(M, 2 * DA, device=dev, dtype=BF)
     do = torch.empty(M, DA, device=dev, dtype=BF)
-    dd = torch.empty(A, H, L, device=dev)
+    dd = torch.empty(0, device=dev) if exact_db else torch.empty(A, H, L, device=dev)
     C.gate_bwd_rows(dog, og, vg[:, DA:], do, dvg[:, DA:], dd, L)
-    exact_db = is_h100(single)  # H100: the bias gradient stays fp32 into the pair-bias backward (``dbias_dtype``)
-    dbias = torch.empty(H * L, L, device=dev, dtype=dbias_dtype(single)) if dbias_out is None else dbias_out.view(H * L, L)
-    _op("pv", dev, H, DA // H)(do, Pt.view(H * L, L), dvg[:, :DA], A)  # dv = P^T do
-    if exact_db:
-        if (
-            logits is None and P.dtype is torch.float32
-        ):  # the pair given: the forward saved its fp32 logits in P's slot (H100 non-hoisted _fwd)
-            logits = P
-        elif logits is None:  # not saved (HK.OPT["logits"] off): re-form them (LN + exact products), as the forward made them
-            from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+    # H100 inside CUDA-graph capture: overlap the entire pair/bias backward chain (_dbias_exact + hoist_bwd_exact)
+    # on a side stream beside pv dV + dxa..unfold (both read do and vg[:, :DA] without conflict).
+    from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
-            # p2 is set on this path
-            logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
-        _dbias_exact(do, vg[:, :DA], logits, mask, A, H, L, DA, dbias)
-    else:
-        _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)  # P o (dP - D); masked keys get P = 0
+    dbias = torch.empty(H * L, L, device=dev, dtype=dbias_dtype(single)) if dbias_out is None else dbias_out.view(H * L, L)
+    hs_bwd = SD.fork(dev, caps=((9, 0),)) if (_H100_SIDE and exact_db) else None
+    dpair_s, dwf_s = None, None
+    if hs_bwd is not None:
+        with SD.on(hs_bwd):
+            lg_b = P if (logits is None and P.dtype is torch.float32) else logits
+            if lg_b is None:
+                from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+
+                lg_b, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
+            _dbias_exact(do, vg[:, :DA], lg_b, mask, A, H, L, DA, dbias)
+            if dbias_out is None:
+                wf32_s = (Wb.float() * wp.float()[None, :]).contiguous()
+                dpair_s, dwf_s = hoist_bwd_exact(p2, wf32_s, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
+    _op("pv", dev, H, DA // H)(do, Pt.view(H * L, L), dvg[:, :DA], A)  # dv = P^T do
+    if hs_bwd is None:
+        if exact_db:
+            if (
+                logits is None and P.dtype is torch.float32
+            ):  # the pair given: the forward saved its fp32 logits in P's slot (H100 non-hoisted _fwd)
+                logits = P
+            elif logits is None:  # not saved (HK.OPT["logits"] off): re-form them (LN + exact products), as the forward made them
+                from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+
+                # p2 is set on this path
+                logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
+            _dbias_exact(do, vg[:, :DA], logits, mask, A, H, L, DA, dbias)
+        else:
+            _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)  # P o (dP - D); masked keys get P = 0
     dxa = torch.mm(dvg, Wvg, out=dG[:, D : 2 * D]) if dg_direct else torch.mm(dvg, Wvg)  # d shift1 = dxa: straight into dG
     dWvg = wgrad("attention.to_value.weight", dvg, xa)
     dx = torch.empty(M, D, device=dev, dtype=sdt)
@@ -972,6 +1009,7 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     pw = torch.empty(192, DC, device=dev)  # cond-LN weight partials, one row per block
     BT.unfold_cuda(dWn, Wraw, w1, w2, flat[: _U(DC)].view(4 * D, DC), pw)
     if dbias_out is not None:  # hoisted: the pair's backward is the hoist's
+        SD.join(dev, hs_bwd)
         BT.finalize_cuda(part, [n0, n12, n12, n3], pw, pw, 0, Wb, wp, flat[_U(DC) :], norms)  # no dWf rows: those jobs write zeros
         return [
             dx.view(A, 1, L, D),
@@ -988,9 +1026,13 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     assert pair is not None  # _bwd: dbias_out None, the pair given
     pwf = torch.empty(BT.partial_rows(M), H, dp, device=dev)  # dWf partials, one per block
     if exact_db:  # fp32 dbias, exact products: d LN = dbias^T Wf, the LN backward rows, dWf = dbias LN (the hoist's backward for one block)
-        wf32 = (Wb.float() * wp.float()[None, :]).contiguous()
-        # p2 is set on the exact_db path
-        dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
+        if hs_bwd is not None:
+            SD.join(dev, hs_bwd)
+            dpair, dwf = dpair_s, dwf_s
+        else:
+            wf32 = (Wb.float() * wp.float()[None, :]).contiguous()
+            # p2 is set on the exact_db path
+            dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
         pwf[0] = dwf  # one partial row
         nwf = 1
     else:

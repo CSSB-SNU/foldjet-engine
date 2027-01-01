@@ -101,7 +101,7 @@ __global__ void __launch_bounds__(WPB * 32) resgate_adaln_rows_kernel(const XI* 
 #pragma unroll
   for (int j = 0; j < NCH; ++j) {
     x[j].x += gs(g[j].x, ps) * y[j].x; x[j].y += gs(g[j].y, ps) * y[j].y; x[j].z += gs(g[j].z, ps) * y[j].z; x[j].w += gs(g[j].w, ps) * y[j].w;
-    V4<float>::store(X + row * (NCH * 128) + (j * 32 + lane) * 4, x[j]);
+    if (X) V4<float>::store(X + row * (NCH * 128) + (j * 32 + lane) * 4, x[j]);
   }
   if (has_adaln) adaln_store<NCH>(x, eps, MS + tok * sms, MB + tok * smb, OUT + row * (NCH * 128), lane, ps);
 }
@@ -125,6 +125,36 @@ __global__ void __launch_bounds__(WPB * 32) resgate_out_rows_kernel(const float*
                                                                              x[j].z + gs(g[j].z, ps) * y[j].z, x[j].w + gs(g[j].w, ps) * y[j].w));
 }
 
+template <int NCH, typename XI, typename YT, typename GT, typename OT>
+__global__ void __launch_bounds__(WPB * 32) resgate_out_rows_in_kernel(const XI* __restrict__ XIN, const YT* __restrict__ Y1,
+    const YT* __restrict__ Y2, const GT* __restrict__ GL1, const GT* __restrict__ GL2, OT* __restrict__ OUT, long R, int T,
+    long sy1, long sy2, long sgl1, long sgl2, bool ps) {
+  const long row = (long)blockIdx.x * WPB + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  if (row >= R) return;
+  const int tok = row % T;
+  float4 x[NCH], y1[NCH], y2[NCH], g1[NCH], g2[NCH];
+#pragma unroll
+  for (int j = 0; j < NCH; ++j) {
+    const int c = (j * 32 + lane) * 4;
+    x[j] = V4<XI>::load(XIN + row * (NCH * 128) + c);
+    y1[j] = V4<YT>::load(Y1 + row * sy1 + c);
+    y2[j] = V4<YT>::load(Y2 + row * sy2 + c);
+    g1[j] = V4<GT>::load(GL1 + tok * sgl1 + c);
+    g2[j] = V4<GT>::load(GL2 + tok * sgl2 + c);
+  }
+#pragma unroll
+  for (int j = 0; j < NCH; ++j) {
+    const float x0 = x[j].x + gs(g1[j].x, ps) * y1[j].x;
+    const float x1 = x[j].y + gs(g1[j].y, ps) * y1[j].y;
+    const float x2 = x[j].z + gs(g1[j].z, ps) * y1[j].z;
+    const float x3 = x[j].w + gs(g1[j].w, ps) * y1[j].w;
+    V4<OT>::store(OUT + row * (NCH * 128) + (j * 32 + lane) * 4,
+                  make_float4(x0 + gs(g2[j].x, ps) * y2[j].x, x1 + gs(g2[j].y, ps) * y2[j].y,
+                              x2 + gs(g2[j].z, ps) * y2[j].z, x3 + gs(g2[j].w, ps) * y2[j].w));
+  }
+}
+
 // out = silu(a) * b over [M, N] (ab = [a | b] rows of 2N), 8 elements (16 B of bf16) per thread
 __global__ void __launch_bounds__(256) swiglu_rows_kernel(const __nv_bfloat16* __restrict__ AB, __nv_bfloat16* __restrict__ OUT,
     long total8, int n8, long sab) {
@@ -143,12 +173,12 @@ __global__ void __launch_bounds__(256) swiglu_rows_kernel(const __nv_bfloat16* _
 // One warp per row of 768 = 16 heads x 48, 24 x 32 or 12 x 64 (or 1024 = 16 x 64); lane l owns the 4-wide chunks c = l, l + 32, ... (every
 // access 256 contiguous bytes). Chunk c belongs to head c / 12: the warp's 192 chunk sums go through shared memory and lanes 0..15 add
 // their head's twelve.
-template <int NCH>                                   // 4-wide chunks per lane: 6 (768 channels) or 8 (1024: 16 x 64)
+template <int NCH, bool NEED_DD = true>                                   // 4-wide chunks per lane: 6 (768 channels) or 8 (1024: 16 x 64)
 __global__ void __launch_bounds__(WPB * 32) gate_bwd_rows_kernel(const __nv_bfloat16* __restrict__ DA, const __nv_bfloat16* __restrict__ AO,
     const __nv_bfloat16* __restrict__ G, __nv_bfloat16* __restrict__ DO, __nv_bfloat16* __restrict__ DG, float* __restrict__ DD,
     long R, int L, long gstride, long dgstride, int nh) {
   constexpr int W = NCH * 128, NQ = NCH * 32;          // row width, quads per row
-  __shared__ float hs[WPB][NQ];
+  __shared__ float hs[NEED_DD ? WPB : 1][NEED_DD ? NQ : 1];
   const long row = (long)blockIdx.x * WPB + threadIdx.x / 32;
   const int lane = threadIdx.x % 32, w = threadIdx.x / 32;
   if (row >= R) return;
@@ -167,14 +197,17 @@ __global__ void __launch_bounds__(WPB * 32) gate_bwd_rows_kernel(const __nv_bflo
     V4<__nv_bfloat16>::store(DO + row * W + c, make_float4(da[j].x * s0, da[j].y * s1, da[j].z * s2, da[j].w * s3));
     V4<__nv_bfloat16>::store(DG + row * dgstride + c, make_float4(da[j].x * ao[j].x * (1.f - s0), da[j].y * ao[j].y * (1.f - s1),
                                                                   da[j].z * ao[j].z * (1.f - s2), da[j].w * ao[j].w * (1.f - s3)));
-    hs[w][j * 32 + lane] = (da[j].x * ao[j].x + da[j].y * ao[j].y) + (da[j].z * ao[j].z + da[j].w * ao[j].w);
+    if constexpr (NEED_DD)
+      hs[w][j * 32 + lane] = (da[j].x * ao[j].x + da[j].y * ao[j].y) + (da[j].z * ao[j].z + da[j].w * ao[j].w);
   }
-  __syncwarp();
-  if (lane < nh) {                                     // head lane: its NQ / nh quads
-    const int qph = NQ / nh;
-    float t = 0.f;
-    for (int k = 0; k < qph; ++k) t += hs[w][lane * qph + k];
-    DD[((row / L) * nh + lane) * L + row % L] = t;
+  if constexpr (NEED_DD) {
+    __syncwarp();
+    if (lane < nh) {                                     // head lane: its NQ / nh quads
+      const int qph = NQ / nh;
+      float t = 0.f;
+      for (int k = 0; k < qph; ++k) t += hs[w][lane * qph + k];
+      DD[((row / L) * nh + lane) * L + row % L] = t;
+    }
   }
 }
 
@@ -361,22 +394,43 @@ void resgate_adaln_rows(at::Tensor x, at::Tensor y, at::Tensor gl, c10::optional
 }
 
 // resgate_adaln_rows reading the residual from xin (bf16 or fp32: the step's input, when adaln_in_rows made no fp32 copy) and writing the
-// new residual x += sigmoid(gl) y into x (fp32): the copy's 4 B write and the 2 B extra read per element disappear
+// new residual x += sigmoid(gl) y into x (fp32, or empty when nb == 1 skips the fp32 residual store): the copy's 4 B write disappears
 void resgate_adaln_rows_in(at::Tensor xin, at::Tensor x, at::Tensor y, at::Tensor gl, at::Tensor ms, at::Tensor mb, at::Tensor out, int64_t T,
                            double eps, bool ps) {
-  const int64_t M = x.size(0), D = x.size(1);
-  TORCH_CHECK(D == 768 && x.scalar_type() == at::kFloat && x.is_contiguous() && xin.is_contiguous() && xin.sizes() == x.sizes(),
-              "resgate_adaln_rows_in: contiguous [M, 768] xin and fp32 x");
+  const int64_t M = xin.size(0), D = xin.size(1);
+  const bool keep_x = x.numel() > 0;
+  TORCH_CHECK(D == 768 && xin.is_contiguous() && (!keep_x || (x.scalar_type() == at::kFloat && x.is_contiguous() && x.sizes() == xin.sizes())),
+              "resgate_adaln_rows_in: contiguous [M, 768] xin and fp32 x (or empty)");
   check_rows(y, "y", D); check_rows(gl, "gl", D); check_rows(ms, "ms", D); check_rows(mb, "mb", D);
   TORCH_CHECK(out.is_contiguous() && ms.scalar_type() == gl.scalar_type() && mb.scalar_type() == gl.scalar_type(), "out contiguous, ms / mb like gl");
-  const at::cuda::CUDAGuard g(x.device());
+  const at::cuda::CUDAGuard g(xin.device());
   BOR_DISPATCH(xin.scalar_type(), XI, [&] {
     BOR_DISPATCH(y.scalar_type(), YT, [&] {
       BOR_DISPATCH(gl.scalar_type(), GT, [&] {
         BOR_DISPATCH(out.scalar_type(), OT, [&] {
           resgate_adaln_rows_kernel<6, XI, YT, GT, OT><<<blocks(M), WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>(ptr<const XI>(xin),
-              ptr<float>(x), ptr<const YT>(y), ptr<const GT>(gl), ptr<const GT>(ms), ptr<const GT>(mb), ptr<OT>(out), M, (int)T, y.stride(0),
+              keep_x ? ptr<float>(x) : nullptr, ptr<const YT>(y), ptr<const GT>(gl), ptr<const GT>(ms), ptr<const GT>(mb), ptr<OT>(out), M, (int)T, y.stride(0),
               gl.stride(0), ms.stride(0), mb.stride(0), (float)eps, true, ps);
+        });
+      });
+    });
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void resgate_out_rows_in(at::Tensor xin, at::Tensor y1, at::Tensor y2, at::Tensor gl1, at::Tensor gl2, at::Tensor out, int64_t T, bool ps) {
+  const int64_t M = xin.size(0), D = xin.size(1);
+  TORCH_CHECK(D == 768 && xin.is_contiguous() && out.is_contiguous() && out.sizes() == xin.sizes(), "resgate_out_rows_in: width 768");
+  check_rows(y1, "y1", D); check_rows(y2, "y2", D); check_rows(gl1, "gl1", D); check_rows(gl2, "gl2", D);
+  TORCH_CHECK(y1.scalar_type() == y2.scalar_type() && gl1.scalar_type() == gl2.scalar_type(), "resgate_out_rows_in: matching dtypes");
+  const at::cuda::CUDAGuard g(xin.device());
+  BOR_DISPATCH(xin.scalar_type(), XI, [&] {
+    BOR_DISPATCH(y1.scalar_type(), YT, [&] {
+      BOR_DISPATCH(gl1.scalar_type(), GT, [&] {
+        BOR_DISPATCH(out.scalar_type(), OT, [&] {
+          resgate_out_rows_in_kernel<6, XI, YT, GT, OT><<<blocks(M), WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>(ptr<const XI>(xin),
+              ptr<const YT>(y1), ptr<const YT>(y2), ptr<const GT>(gl1), ptr<const GT>(gl2), ptr<OT>(out), M, (int)T,
+              y1.stride(0), y2.stride(0), gl1.stride(0), gl2.stride(0), ps);
         });
       });
     });
@@ -419,14 +473,19 @@ void gate_bwd_rows(at::Tensor da, at::Tensor ao, at::Tensor g, at::Tensor dout, 
     TORCH_CHECK(t->scalar_type() == at::kBFloat16 && t->is_contiguous() && t->size(1) == W && t->size(0) == M, "gate_bwd_rows: bf16 [M, W]");
   check_rows(g, "g", W); check_rows(dg, "dg", W);
   TORCH_CHECK(g.scalar_type() == at::kBFloat16 && dg.scalar_type() == at::kBFloat16, "gate_bwd_rows: bf16 g / dg");
-  const int64_t nh = dd.numel() / M;
-  TORCH_CHECK(dd.scalar_type() == at::kFloat && dd.is_contiguous() && (nh == 12 || nh == 16 || nh == 24) && dd.numel() == M * nh
-              && M % L == 0 && (W / 4) % nh == 0, "gate_bwd_rows: dd [A, 12, 16 or 24, L]");
+  const bool need_dd = dd.numel() > 0;
+  int64_t nh = 0;
+  if (need_dd) {
+    nh = dd.numel() / M;
+    TORCH_CHECK(dd.scalar_type() == at::kFloat && dd.is_contiguous() && (nh == 12 || nh == 16 || nh == 24) && dd.numel() == M * nh
+                && M % L == 0 && (W / 4) % nh == 0, "gate_bwd_rows: dd [A, 12, 16 or 24, L]");
+  }
   const at::cuda::CUDAGuard gd(da.device());
-  auto k = W == 768 ? gate_bwd_rows_kernel<6> : gate_bwd_rows_kernel<8>;
+  auto k = need_dd ? (W == 768 ? gate_bwd_rows_kernel<6, true> : gate_bwd_rows_kernel<8, true>)
+                   : (W == 768 ? gate_bwd_rows_kernel<6, false> : gate_bwd_rows_kernel<8, false>);
   k<<<blocks(M), WPB * 32, 0, at::cuda::getCurrentCUDAStream()>>>(ptr<const __nv_bfloat16>(da),
-      ptr<const __nv_bfloat16>(ao), ptr<const __nv_bfloat16>(g), ptr<__nv_bfloat16>(dout), ptr<__nv_bfloat16>(dg), ptr<float>(dd), M,
-      (int)L, g.stride(0), dg.stride(0), (int)nh);
+      ptr<const __nv_bfloat16>(ao), ptr<const __nv_bfloat16>(g), ptr<__nv_bfloat16>(dout), ptr<__nv_bfloat16>(dg),
+      need_dd ? ptr<float>(dd) : nullptr, M, (int)L, g.stride(0), dg.stride(0), (int)nh);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -741,6 +800,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("resgate_adaln_rows_cuda", &resgate_adaln_rows);
   m.def("resgate_adaln_rows_in_cuda", &resgate_adaln_rows_in);
   m.def("resgate_out_rows_cuda", &resgate_out_rows);
+  m.def("resgate_out_rows_in_cuda", &resgate_out_rows_in);
   m.def("swiglu_rows_cuda", &swiglu_rows);
   m.def("softmax_rows_cuda", &softmax_rows);
   m.def("gate_bwd_rows_cuda", &gate_bwd_rows);

@@ -249,19 +249,21 @@ def hoist_bwd_tc_ok(x: torch.Tensor, dball: torch.Tensor, wf32: torch.Tensor) ->
     )
 
 
-def hoist_bwd_tc(x: torch.Tensor, dball: torch.Tensor, wf32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def hoist_bwd_tc(
+    x: torch.Tensor, dball: torch.Tensor, wf32: torch.Tensor, pst: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """The exact-class backward of one block's hoisted pair bias in ONE pass over the rows (``hoist_bwd_tc_k``: d LN0 = dbias^T W', the LN0 backward, dW' = dbias Y on TF32 mma,
-    four-term split operands, fp32 partials in round-to-nearest): -> (d pair [R, C] in x's dtype, dW' [16, C] fp32); the per-warp dW' partials are summed in a fixed order."""
+    four-term split operands, fp32 partials in round-to-nearest): -> (d pair [R, C] in x's dtype, dW' [16, C] fp32); the per-block dW' partials are summed in a fixed order."""
     from foldjet_engine.kernels.bias_only_dit.cuda import tf32
 
     R, cp = x.shape
-    cap = min(3200, -(-(R // 16) // 4) * 8)
-    part = torch.empty(cap, 16, cp // 2, device=x.device, dtype=torch.float32)
+    cap = min(512, max(1, -(-(R // 16) // 4)))
+    part = torch.empty(cap, 16, cp, device=x.device, dtype=torch.float32)
     dx = torch.empty_like(x)
+    pst_t = x.new_empty(0, dtype=torch.float32) if pst is None else pst
     # launch bounds (blocks of 8 warps an SM): 1 at 256 channels (2: 208 .. 304 bytes spilled, 745 us against 548 us at L 768), 2 at 128
-    w = tf32.rows32().hoist_bwd_tc_cuda(x, dball, wf32, dx, part, 1e-5, OPT["bwd_mb"] or (1 if cp == 256 else 2))
-    halves = part[:w].view(w // 2, 2, 16, cp // 2).sum(0)  # [half, 16, cp / 2]: the pairs' partials of each channel half, in a fixed order
-    return dx, halves.permute(1, 0, 2).reshape(16, cp)
+    g = tf32.rows32().hoist_bwd_tc_cuda(x, dball, wf32, dx, part, 1e-5, OPT["bwd_mb"] or (1 if cp == 256 else 2), pst_t)
+    return dx, part[:g].sum(0)
 
 
 def operand_cols(dtype: torch.dtype, width: int = 128) -> int:

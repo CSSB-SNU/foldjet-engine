@@ -732,6 +732,97 @@ void dpb2_launch(at::Tensor d,at::Tensor v,at::Tensor p,at::Tensor dsum,at::Tens
  }
  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+// ---- dpb2_f32: exact fp32 dP[H, L, L] = sum_a dO_a v_a^T directly from [A*L, H*DH] without permute_dv -----------------------
+template<int TN> struct Dpb2F32Cfg { static constexpr int ST=TN==256?4:6, SB=(128+TN)*128; };
+template<int TN,int DHT=48,bool RAG=false>
+__global__ __launch_bounds__(384,1) void dpb2_f32(const __grid_constant__ CUtensorMap md,const __grid_constant__ CUtensorMap mv,
+ float*__restrict__ out,int L,int A,int H,int DH){
+ constexpr int ST=Dpb2F32Cfg<TN>::ST,SB=Dpb2F32Cfg<TN>::SB;
+ extern __shared__ __align__(1024) unsigned char sm[];
+ uint64_t*full=reinterpret_cast<uint64_t*>(sm+ST*SB),*empty=full+ST;
+ int tid=threadIdx.x,wg=tid/128,wtid=tid&127,warp=wtid/32,lane=tid&31,mtl=RAG?(L+127)/128:L/128,ntl=RAG?(L+TN-1)/TN:L/TN;
+ if(!tid){for(int s=0;s<ST;++s){mbar_init(full+s,1);mbar_init(empty+s,2);}fence_barrier_init();}
+ __syncthreads();
+ const int items=H*mtl*ntl;unsigned it=0;
+ if(wg==0){
+   setmaxnreg_dec<40>();
+   if(tid==0)for(int item=blockIdx.x;item<items;item+=gridDim.x){
+     int nt=item%ntl,mt=(item/ntl)%mtl,head=item/(ntl*mtl),m0=mt*128,n0=nt*TN;
+     for(int a=0;a<A;++a,++it){
+       int s=it%ST;if(it>=ST)mbar_wait(empty+s,((it/ST)-1)&1);
+       unsigned char*st=sm+s*SB;
+       mbar_arrive_expect_tx(full+s,SB);
+       tma_load_2d(st,&md,full+s,head*DH,a*L+m0);
+       tma_load_2d(st+8192,&md,full+s,head*DH,a*L+m0+64);
+       #pragma unroll
+       for(int j=0;j<TN/64;++j)tma_load_2d(st+16384+j*8192,&mv,full+s,head*DH,a*L+n0+j*64);
+     }
+   }
+   return;
+ }
+ setmaxnreg_inc<232>();
+ const int cw=wg-1;
+ for(int item=blockIdx.x;item<items;item+=gridDim.x){
+   int nt=item%ntl,mt=(item/ntl)%mtl,head=item/(ntl*mtl),n0=nt*TN,m0=mt*128+cw*64;
+   if(RAG && m0>=L){
+     for(int a=0;a<A;++a,++it){int s=it%ST;mbar_wait(full+s,(it/ST)&1);if(!wtid)mbar_arrive(empty+s);}
+     continue;
+   }
+   float acc[TN/2];
+   #pragma unroll
+   for(int e=0;e<TN/2;++e)acc[e]=0.f;
+   int prev=-1;
+   for(int a=0;a<A;++a,++it){
+     int s=it%ST;mbar_wait(full+s,(it/ST)&1);
+     uint32_t a_base=smem_u32(sm)+s*SB+cw*8192,b_base=smem_u32(sm)+s*SB+16384;
+     fence_regs(acc);wgmma_fence();
+     #pragma unroll
+     for(int k=0;k<DHT/16;++k){
+       if constexpr(TN==256)mma_n256(acc,ds(a_base+k*32),ds(b_base+k*32));
+       else mma_n128(acc,ds(a_base+k*32),ds(b_base+k*32));
+     }
+     wgmma_commit();
+     if(prev>=0){wgmma_wait<1>();if(!wtid)mbar_arrive(empty+prev);}
+     prev=s;
+   }
+   wgmma_wait<0>();fence_regs(acc);if(!wtid)mbar_arrive(empty+prev);
+   const int r0=m0+16*warp+(lane>>2),c0=2*(lane&3);
+   #pragma unroll
+   for(int q=0;q<TN/64;++q){
+     #pragma unroll
+     for(int jj=0;jj<8;++jj){
+       const int col=n0+q*64+jj*8+c0;
+       if(!RAG || col<L){
+         #pragma unroll
+         for(int rb=0;rb<2;++rb){
+           const int row=r0+rb*8,ix=(q*8+jj)*4+rb*2;
+           *reinterpret_cast<float2*>(out+((size_t)(head*L+row)*L+col))=make_float2(acc[ix],acc[ix+1]);
+         }
+       }
+     }
+   }
+ }
+}
+template<int TN,int DHT,bool RAG=false> static void dpb2_f32_run(const CUtensorMap&md,const CUtensorMap&mv,at::Tensor out,int L,int A,int H,int nsm){
+ constexpr int smem=Dpb2F32Cfg<TN>::ST*Dpb2F32Cfg<TN>::SB+1024;
+ cudaFuncSetAttribute(dpb2_f32<TN,DHT,RAG>,cudaFuncAttributeMaxDynamicSharedMemorySize,smem);
+ int grid=std::min<int>(nsm,RAG?H*((L+127)/128)*((L+TN-1)/TN):H*(L/128)*(L/TN));
+ dpb2_f32<TN,DHT,RAG><<<grid,384,smem,at::cuda::getCurrentCUDAStream()>>>(md,mv,out.data_ptr<float>(),L,A,H,DHT);
+}
+void dpb2_f32_launch(at::Tensor d,at::Tensor v,at::Tensor out,int64_t A,int64_t H,int64_t DH,int64_t nsm,int64_t force_tn=0){
+ at::cuda::CUDAGuard guard(d.device());cudaSetDevice(d.get_device());int L=d.size(0)/A;
+ TORCH_CHECK(L%64==0&&L<=1024&&(DH==32||DH==48||DH==64)&&d.scalar_type()==at::kBFloat16&&v.scalar_type()==at::kBFloat16&&out.scalar_type()==at::kFloat,"dpb2_f32 shape/dtype");
+ auto md=map(d,64,64),mv=map(v,64,64);
+ const bool use256=(force_tn==256)||(force_tn==0&&L%256==0);
+ if(L%128!=0){
+   if(DH==32)dpb2_f32_run<128,32,true>(md,mv,out,L,A,H,nsm);else if(DH==48)dpb2_f32_run<128,48,true>(md,mv,out,L,A,H,nsm);else dpb2_f32_run<128,64,true>(md,mv,out,L,A,H,nsm);
+ } else if(use256){
+   if(DH==32)dpb2_f32_run<256,32>(md,mv,out,L,A,H,nsm);else if(DH==48)dpb2_f32_run<256,48>(md,mv,out,L,A,H,nsm);else dpb2_f32_run<256,64>(md,mv,out,L,A,H,nsm);
+ } else {
+   if(DH==32)dpb2_f32_run<128,32>(md,mv,out,L,A,H,nsm);else if(DH==48)dpb2_f32_run<128,48>(md,mv,out,L,A,H,nsm);else dpb2_f32_run<128,64>(md,mv,out,L,A,H,nsm);
+ }
+ C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 void dpb_pipeline(at::Tensor d,at::Tensor v,at::Tensor p,at::Tensor dd,at::Tensor out,int64_t A,int64_t H,int64_t DH){
  at::cuda::CUDAGuard guard(d.device());cudaSetDevice(d.get_device());int L=d.size(0)/A;
  constexpr int smem=3*16384+1024;cudaFuncSetAttribute(dpb_pipe,cudaFuncAttributeMaxDynamicSharedMemorySize,smem);
@@ -826,7 +917,7 @@ void swiglu(at::Tensor x,at::Tensor w,at::Tensor ab,at::Tensor h){
  expand<<<std::min(132,(M/64)*(H/64)),128,0,at::cuda::getCurrentCUDAStream()>>>(map(x,64,64),map(w,64,64),(bf*)ab.data_ptr(),(bf*)h.data_ptr(),M,K,H);C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("pv",&bo90::pv);m.def("grouped_pv",&bo90::grouped_pv);m.def("dpb",&bo90::dpb);m.def("swiglu",&bo90::swiglu);m.def("grouped_pv_pipeline",&bo90::grouped_pv_pipeline);m.def("pv_cta",&bo90::pv_cta);m.def("pv_cta_pdl",&bo90::pv_cta_pdl);m.def("dpb2",&bo90::dpb2_launch);m.def("pv_cta_tf32",&bo90::pv_cta_tf32,py::arg("vt"),py::arg("p"),py::arg("out"),py::arg("A"),py::arg("gate"),py::arg("H"),py::arg("DH"),py::arg("nsm"),py::arg("kmask")=py::none());m.def("pv_cta_prof",&bo90::pv_cta_prof);m.def("dpb_pipeline",&bo90::dpb_pipeline);m.def("swiglu_pipeline",&bo90::swiglu_pipeline);}
+PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("pv",&bo90::pv);m.def("grouped_pv",&bo90::grouped_pv);m.def("dpb",&bo90::dpb);m.def("swiglu",&bo90::swiglu);m.def("grouped_pv_pipeline",&bo90::grouped_pv_pipeline);m.def("pv_cta",&bo90::pv_cta);m.def("pv_cta_pdl",&bo90::pv_cta_pdl);m.def("dpb2",&bo90::dpb2_launch);m.def("dpb2_f32",&bo90::dpb2_f32_launch,py::arg("d"),py::arg("v"),py::arg("out"),py::arg("A"),py::arg("H"),py::arg("DH"),py::arg("nsm"),py::arg("force_tn")=0);m.def("pv_cta_tf32",&bo90::pv_cta_tf32,py::arg("vt"),py::arg("p"),py::arg("out"),py::arg("A"),py::arg("gate"),py::arg("H"),py::arg("DH"),py::arg("nsm"),py::arg("kmask")=py::none());m.def("pv_cta_prof",&bo90::pv_cta_prof);m.def("dpb_pipeline",&bo90::dpb_pipeline);m.def("swiglu_pipeline",&bo90::swiglu_pipeline);}
 #else
 // pv_gate_inf.cu -- the bias-only token DiT's INFERENCE attention core, sm_100a:
 //
