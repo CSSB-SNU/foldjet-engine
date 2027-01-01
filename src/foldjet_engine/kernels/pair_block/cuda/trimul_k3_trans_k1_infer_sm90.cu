@@ -116,6 +116,43 @@ __device__ __forceinline__ void ln_frag_256(uint32_t (&af)[16][4], const float* 
   }
 }
 
+__device__ __forceinline__ void ln_frag_256_fast(uint32_t (&af)[16][4], const float* __restrict__ gm_p,
+                                                 const float* __restrict__ bt_p, int t4, float eps) {
+  constexpr float invC = 1.f / 256.f;
+  float s0a = 0.f, s0b = 0.f, s1a = 0.f, s1b = 0.f;
+  float v0a = 0.f, v0b = 0.f, v1a = 0.f, v1b = 0.f;
+#pragma unroll
+  for (int kb = 0; kb < 16; ++kb) {
+    const float a0 = bflo(af[kb][0]), a1 = bfhi(af[kb][0]);
+    const float a2 = bflo(af[kb][2]), a3 = bfhi(af[kb][2]);
+    const float b0 = bflo(af[kb][1]), b1 = bfhi(af[kb][1]);
+    const float b2 = bflo(af[kb][3]), b3 = bfhi(af[kb][3]);
+    s0a += a0 + a1; s0b += a2 + a3;
+    s1a += b0 + b1; s1b += b2 + b3;
+    v0a = fmaf(a0, a0, v0a); v0b = fmaf(a1, a1, v0b);
+    v0a = fmaf(a2, a2, v0a); v0b = fmaf(a3, a3, v0b);
+    v1a = fmaf(b0, b0, v1a); v1b = fmaf(b1, b1, v1b);
+    v1a = fmaf(b2, b2, v1a); v1b = fmaf(b3, b3, v1b);
+  }
+  const float mu0 = quad_sum(s0a + s0b) * invC;
+  const float mu1 = quad_sum(s1a + s1b) * invC;
+  const float r0 = rsqrtf(fmaxf(fmaf(-mu0, mu0, quad_sum(v0a + v0b) * invC), 0.f) + eps);
+  const float r1 = rsqrtf(fmaxf(fmaf(-mu1, mu1, quad_sum(v1a + v1b) * invC), 0.f) + eps);
+  const float c0 = -mu0 * r0, c1 = -mu1 * r1;
+#pragma unroll
+  for (int kb = 0; kb < 16; ++kb) {
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      const int k = 16 * kb + 8 * hf + 2 * t4;
+      const float2 gm = __ldg(reinterpret_cast<const float2*>(gm_p + k));
+      const float2 bt = __ldg(reinterpret_cast<const float2*>(bt_p + k));
+      const uint32_t a = af[kb][2 * hf], c = af[kb][2 * hf + 1];
+      af[kb][2 * hf] = pack2(fmaf(fmaf(bflo(a), r0, c0), gm.x, bt.x), fmaf(fmaf(bfhi(a), r0, c0), gm.y, bt.y));
+      af[kb][2 * hf + 1] = pack2(fmaf(fmaf(bflo(c), r1, c1), gm.x, bt.x), fmaf(fmaf(bfhi(c), r1, c1), gm.y, bt.y));
+    }
+  }
+}
+
 __device__ __forceinline__ void ln_frag_128_smem(uint32_t (&af)[8][4], uint32_t sg, uint32_t sb, int t4, float eps) {
   constexpr float invC = 1.f / 128.f;
   float s0 = 0.f, s1 = 0.f;
@@ -137,6 +174,42 @@ __device__ __forceinline__ void ln_frag_128_smem(uint32_t (&af)[8][4], uint32_t 
   }
   const float r0 = rsqrtf(quad_sum(v0) * invC + eps);
   const float r1 = rsqrtf(quad_sum(v1) * invC + eps);
+  const float c0 = -mu0 * r0, c1 = -mu1 * r1;
+#pragma unroll
+  for (int kb = 0; kb < 8; ++kb) {
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      const int k = 16 * kb + 8 * hf + 2 * t4;
+      const float2 gm = lds64f(sg + 4 * k);
+      const float2 bt = lds64f(sb + 4 * k);
+      const uint32_t a = af[kb][2 * hf], c = af[kb][2 * hf + 1];
+      af[kb][2 * hf] = pack2(fmaf(fmaf(bflo(a), r0, c0), gm.x, bt.x), fmaf(fmaf(bfhi(a), r0, c0), gm.y, bt.y));
+      af[kb][2 * hf + 1] = pack2(fmaf(fmaf(bflo(c), r1, c1), gm.x, bt.x), fmaf(fmaf(bfhi(c), r1, c1), gm.y, bt.y));
+    }
+  }
+}
+
+__device__ __forceinline__ void ln_frag_128_smem_fast(uint32_t (&af)[8][4], uint32_t sg, uint32_t sb, int t4, float eps) {
+  constexpr float invC = 1.f / 128.f;
+  float s0a = 0.f, s0b = 0.f, s1a = 0.f, s1b = 0.f;
+  float v0a = 0.f, v0b = 0.f, v1a = 0.f, v1b = 0.f;
+#pragma unroll
+  for (int kb = 0; kb < 8; ++kb) {
+    const float a0 = bflo(af[kb][0]), a1 = bfhi(af[kb][0]);
+    const float a2 = bflo(af[kb][2]), a3 = bfhi(af[kb][2]);
+    const float b0 = bflo(af[kb][1]), b1 = bfhi(af[kb][1]);
+    const float b2 = bflo(af[kb][3]), b3 = bfhi(af[kb][3]);
+    s0a += a0 + a1; s0b += a2 + a3;
+    s1a += b0 + b1; s1b += b2 + b3;
+    v0a = fmaf(a0, a0, v0a); v0b = fmaf(a1, a1, v0b);
+    v0a = fmaf(a2, a2, v0a); v0b = fmaf(a3, a3, v0b);
+    v1a = fmaf(b0, b0, v1a); v1b = fmaf(b1, b1, v1b);
+    v1a = fmaf(b2, b2, v1a); v1b = fmaf(b3, b3, v1b);
+  }
+  const float mu0 = quad_sum(s0a + s0b) * invC;
+  const float mu1 = quad_sum(s1a + s1b) * invC;
+  const float r0 = rsqrtf(fmaxf(fmaf(-mu0, mu0, quad_sum(v0a + v0b) * invC), 0.f) + eps);
+  const float r1 = rsqrtf(fmaxf(fmaf(-mu1, mu1, quad_sum(v1a + v1b) * invC), 0.f) + eps);
   const float c0 = -mu0 * r0, c1 = -mu1 * r1;
 #pragma unroll
   for (int kb = 0; kb < 8; ++kb) {
@@ -447,7 +520,7 @@ __global__ void __launch_bounds__(tmtr_inf::NTHR, 1) trimul_k3_trans_infer_sm90_
       named_sync(1 + cw, 128);
       if (wtid == 0) arrive(su + B_TRI_EMPTY + 8 * cw);
 
-      ln_frag_256(fx, go, bo, t4, eps_tm);
+      ln_frag_256_fast(fx, go, bo, t4, eps_tm);
 
       const uint64_t dAB = desc_k128(su + F_AB);
       wait(su + B_AB_FULL + 8 * (w_ab & 1u), (w_ab >> 1) & 1u);
@@ -473,7 +546,7 @@ __global__ void __launch_bounds__(tmtr_inf::NTHR, 1) trimul_k3_trans_infer_sm90_
       wait(su + B_P_FULL + 8 * cw, it_ph);
 #pragma unroll
       for (int kb = 0; kb < 8; ++kb) ldsm_x4(at(uX, kb), fz[kb]);
-      ln_frag_128_smem(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
+      ln_frag_128_smem_fast(fz, su + F_LN, su + F_LN + 512, t4, eps_tm);
 
       wg_wait<1>();
 #pragma unroll
@@ -524,7 +597,7 @@ __global__ void __launch_bounds__(tmtr_inf::NTHR, 1) trimul_k3_trans_infer_sm90_
     }
 
     // Stage 2: Transition (zero HBM saves for xn_tr / stats)
-    ln_frag_128_smem(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
+    ln_frag_128_smem_fast(af, su + F_LN + 1024, su + F_LN + 1536, t4, eps_tr);
 
     const uint64_t dAB = desc_k128(su + F_AB);
     const uint64_t dW2 = gdesc(su + F_WS, 8192, 1024, 1);
@@ -617,6 +690,7 @@ __global__ void __launch_bounds__(tmtr_inf::NTHR, 1) trimul_k3_trans_infer_sm90_
       arrive(su + B_P_EMPTY + 8 * cw);
     }
   }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
   if (wtid == 0) bulk_wait<0>();
 }
 

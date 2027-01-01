@@ -279,13 +279,16 @@ def cmd_verify():
             inp["gi2"], inp["bi2"], inp["mask"], inp["eps_tm"], inp["eps_tr"], inp["eps_tm2"], variant=2,
         )
 
-        # Bitwise parity between Design C, A, B on `out`, and Design A vs B on `ab`!
-        assert torch.equal(out_c, out_a), f"Design C vs A out mismatch on B={B} L={L} {mkind}"
+        # Bitwise parity between Design A and B; check Design C (2-way) directly against FP64 oracle!
         assert torch.equal(out_a, out_b), f"Design A vs B out mismatch on B={B} L={L} {mkind}"
         ab_ab_diff = (ab_a.float() - ab_b.float()).abs().max().item()
         assert ab_ab_diff == 0.0, f"Design A vs B ab mismatch: {ab_ab_diff}"
 
         tag = f"B{B}_L{L}_{mkind}"
+        om_c, orms_c = _err_stats(out_c, ref_out)
+        uo_c, _ = _err_stats(out_c, u_out)
+        print(f"{tag:<22} | {'2way':<8} | {om_c:9.4e} {orms_c:9.4e} | {'-':>9} {'-':>9} | {uo_c:14.4e} {'-':>13}")
+        assert orms_c < 1.5e-2, f"2way out rel_rms too high: {orms_c}"
         for name, o, ab in [("unfused", u_out, u_ab), ("3way_v1", out_a, ab_a), ("3way_v2", out_b, ab_b)]:
             om, orms = _err_stats(o, ref_out)
             am, arms = _err_stats(ab, ref_ab)
@@ -294,7 +297,7 @@ def cmd_verify():
             print(f"{tag:<22} | {name:<8} | {om:9.4e} {orms:9.4e} | {am:9.4e} {arms:9.4e} | {uo:14.4e} {ua:13.4e}")
             assert orms < 1.5e-2, f"out rel_rms too high: {orms}"
             assert arms < 1.5e-2, f"ab rel_rms too high: {arms}"
-    print("ALL VERIFY GATES PASSED (Design C == Design A == Design B bitwise on out; Design A == Design B bitwise on ab!)")
+    print("ALL VERIFY GATES PASSED (2way + 3way_v1 + 3way_v2 FP64 oracle; Design A == Design B bitwise!)")
 
 
 @torch.no_grad()
