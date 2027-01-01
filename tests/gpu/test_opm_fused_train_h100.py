@@ -28,6 +28,8 @@ def _rel(x: torch.Tensor, gold: torch.Tensor) -> float:
         (64, 64, 0, {}, False),
         (64, 384, 1, {}, False),
         (64, 384, 2, {"normalize_before_proj": False, "count_offset": 1e-3}, False),
+        (64, 768, 5, {}, True),
+        (128, 256, 6, {}, False),
         (64, 128, 3, {}, True),
         (37, 100, 4, {}, False),
     ],

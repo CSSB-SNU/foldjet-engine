@@ -828,6 +828,7 @@ def _forward_wide(ctx, msa, mask, lnw, lnb, wa, wb, wo, bo, eps, save_o, residua
 #: Small-S fused training switch (zero O / zero dO in HBM via opm_fused_cf + opm_bwd_fused, CM=64, CZ=128, S <= FUSED_TRAIN_MAX_S)
 FUSED_TRAIN = True
 FUSED_TRAIN_MAX_S = 128
+FUSED_BWD_ZERO_DO = True
 
 
 def _use_fused_train(s: int, n: int, cm: int, cz: int) -> bool:
@@ -877,12 +878,15 @@ def _backward_train(ctx, dz):
     fused_train = o.numel() == 0
     ext = _ext(dz.device, native=True, cm=cm, cz=cz, fused=fused_train)
     if fused_train:
-        dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, wot, n, n, int(ctx.after))
-        dWo = ext.opm_bwd_dwo_prescaled(dzp, a2, bt, n, s)
-        del dzp
-        dA = _gemm("da", bt.t(), dO.t())
-        dB = _gemm("db", a2.t(), dO)
-        del dO
+        if FUSED_BWD_ZERO_DO and s in (64, 128):
+            dA, dB, dWo, dbo = ext.opm_bwd_fused_zero_do(dz[0].contiguous(), norm, wot, a2, bt, n, s, int(ctx.after))
+        else:
+            dO, dzp, dbo = ext.opm_dgrad(dz[0].contiguous(), norm, wot, n, n, int(ctx.after))
+            dWo = ext.opm_bwd_dwo_prescaled(dzp, a2, bt, n, s)
+            del dzp
+            dA = _gemm("da", bt.t(), dO.t())
+            dB = _gemm("db", a2.t(), dO)
+            del dO
     elif cz == CZ:
         dO, dWo, dbo = ext.opm_bwd_pair(dz[0].contiguous(), norm, wot, o, n, n, int(ctx.after))
         dA = _gemm("da", bt.t(), dO.t())  # [s, (i,c)]: the prologue backward wants a row's channels contiguous

@@ -3558,6 +3558,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if defined(MINIWORLD_OPM_FUSED) && OPM_CM == 64
   m.def("opm_bwd_dwo_prescaled", &opm_bwd_dwo_prescaled, "Zero-O Hopper WGMMA+TMA dWo from prescaled dzp, a2, bt",
         py::arg("dzp"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
+  m.def("opm_bwd_fused_zero_do", &opm_bwd_fused_zero_do, "Zero-dO, Zero-dzp Hopper WGMMA+TMA OPM backward (dA, dB, dWo, dbo)",
+        py::arg("dz"), py::arg("norm"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"), py::arg("after") = 0);
 #endif
 #endif
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
