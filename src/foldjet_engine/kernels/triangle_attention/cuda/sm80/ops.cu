@@ -102,9 +102,15 @@ bool try_attn_rf(const a100::AttnParams& p, int z, double scl, const at::TensorO
     case 1:                                                                                   // 2 x 2 warps, 4 rows x 64 queries (A/B)
       if (rows % a100::AttnRCfg<2, 2, 2, 4, GATE>::R) return false;
       launch_attn_rf<a100::AttnRCfg<2, 2, 2, 4, GATE>>(p, z, scl, opts, rows); return true;
-    case 2:                                                                                   // 4 warps, 2 rows x 128 queries, 4 slots
+    case 2:                                                                                   // 4 warps, 2 rows x 128 queries, RF_ST32 slots
+#ifdef TRIATTN_SM86
+      // sm_86 has 4x higher FP32:TensorCore ratio than sm_80: BCVT=true offloads bias scaling from HMMA to FP32 CUDA cores and eliminates spills.
+      if (rows % a100::AttnRCfg<1, 2, 4, RF_ST32, GATE, 32, true>::R) return false;
+      launch_attn_rf<a100::AttnRCfg<1, 2, 4, RF_ST32, GATE, 32, true>>(p, z, scl, opts, rows); return true;
+#else
       if (rows % a100::AttnRCfg<1, 2, 4, RF_ST32, GATE>::R) return false;
       launch_attn_rf<a100::AttnRCfg<1, 2, 4, RF_ST32, GATE>>(p, z, scl, opts, rows); return true;
+#endif
     default: return false;
   }
 }
@@ -291,7 +297,11 @@ void attn_fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor b
 // whole-pair call's rows: the rf core at L >= 512, the tuned AttnCfg cores otherwise.
 static void launch_gate_inference(const a100::AttnParams& p, int z, double scl, const at::TensorOptions& opts, int rows = 0) {
   const int L = p.L, H = p.H;
+#ifdef TRIATTN_SM86
+  if (L >= 256 && try_attn_rf<true>(p, z, scl, opts, rows)) return;
+#else
   if (L >= 512 && try_attn_rf<true>(p, z, scl, opts, rows)) return;
+#endif
   if (L >= 512 && (L < 768 || H <= 8))
     launch_attn_fwd<a100::AttnCfg<2, 4, 32, 2, true, false, 128, true>>(p, z, rows);
   else if (L >= 256)

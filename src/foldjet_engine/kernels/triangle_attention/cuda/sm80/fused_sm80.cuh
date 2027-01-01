@@ -283,6 +283,203 @@ __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_kernel(const F1Para
   }
 }
 
+#ifdef TRIATTN_SM86
+// 99 KB-friendly streaming fused front for d_pair 128, hidden 128 (F1_SMEM = 133 KiB > 99 KiB on sm_86):
+// double-buffers 64-row blocks of W' (2 x 16 KiB) in shared memory across all NW warps in lockstep, keeping the
+// 8 bias weight rows (2 KiB) and shift vector bv (2 KiB) resident for the CTA's life (total 36 KiB SMEM).
+template <class G>
+__global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f1_stream_kernel(const F1Params p) {
+  constexpr int DIN = G::DIN, KBI = G::KBI, NOUT = G::NOUT, H = G::H, ROWB = DIN * 2, CHR = DIN / 8;
+  constexpr uint32_t STAGE_BYTES = 64u * ROWB;
+  extern __shared__ __align__(128) unsigned char smem_raw[];
+  const uint32_t sb = smem_u32(smem_raw);
+  const uint32_t sb_bias = sb + 2u * STAGE_BYTES;
+  float* bv = reinterpret_cast<float*>(smem_raw + 2u * STAGE_BYTES + 8u * ROWB);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
+
+  // Bias weights (8 rows) and shift vector bv stay resident in SMEM for the CTA's life.
+  for (int i = tid; i < 8 * CHR; i += G::NTHR)
+    cp_async16(sb_bias + fwoff<ROWB>(i / CHR, i % CHR), p.w + (size_t)(NOUT + i / CHR) * DIN + (i % CHR) * 8);
+  cp_async_commit();
+  for (int i = tid; i < G::ROWS; i += G::NTHR) bv[i] = p.bvec[i];
+  cp_async_wait<0>();
+  __syncthreads();
+
+  auto load_wblk = [&](int blk, int stage) {
+    const uint32_t dst = sb + (uint32_t)stage * STAGE_BYTES;
+    const size_t wrow0 = (size_t)blk * 64;
+    for (int i = tid; i < 64 * CHR; i += G::NTHR)
+      cp_async16(dst + fwoff<ROWB>(i / CHR, i % CHR), p.w + (wrow0 + (size_t)(i / CHR)) * DIN + (i % CHR) * 8);
+    cp_async_commit();
+  };
+
+  const unsigned L = (unsigned)p.L;
+  const size_t LL = (size_t)L * L;
+  uint32_t wb_off[KBI];
+#pragma unroll
+  for (int kb = 0; kb < KBI; ++kb) wb_off[kb] = fwoff<ROWB>(g8, 4 * kb + q4);
+
+  for (size_t base_tile = (size_t)blockIdx.x * G::NW; base_tile < p.ntile; base_tile += (size_t)gridDim.x * G::NW) {
+    // Prefetch blk 0 into stage 0 while warps load x and run LayerNorm.
+    load_wblk(0, 0);
+
+    const size_t tile = base_tile + warp;
+    const bool active = tile < p.ntile;
+    size_t t0 = 0, z = 0;
+    unsigned rem0 = 0, arow = 0, b0 = 0;
+    bool keep[2][2];
+    uint32_t a[2][2 * KBI][4];
+
+    if (active) {
+      t0 = tile * 32;
+      z = t0 / LL;
+      rem0 = (unsigned)(t0 - z * LL);
+      arow = rem0 / L;
+      b0 = rem0 - arow * L;
+
+      uint4 xr[2][2][KBI];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+          const unsigned r = mt * 16 + g8 + 8 * hh;
+          const size_t src = p.transposed ? z * LL + (size_t)(b0 + r) * L + arow : (size_t)(t0 + r);
+#pragma unroll
+          for (int kb = 0; kb < KBI; ++kb) xr[mt][hh][kb] = ldg128(p.x + src * DIN + 32 * kb + 8 * q4);
+        }
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) keep[mt][hh] = p.mask == nullptr || p.mask[z * L + (p.flip ? arow : b0 + mt * 16 + g8 + 8 * hh)] != 0;
+
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+          float s = 0.f;
+#pragma unroll
+          for (int kb = 0; kb < KBI; ++kb) {
+            const uint4 u = xr[mt][hh][kb];
+            s += (bf16lo(u.x) + bf16hi(u.x)) + (bf16lo(u.y) + bf16hi(u.y)) + (bf16lo(u.z) + bf16hi(u.z)) + (bf16lo(u.w) + bf16hi(u.w));
+          }
+          const float mean = quad_sum(s) * (1.f / DIN);
+          float v = 0.f;
+#pragma unroll
+          for (int kb = 0; kb < KBI; ++kb) {
+            const uint4 u = xr[mt][hh][kb];
+            float d;
+            d = bf16lo(u.x) - mean; v = fmaf(d, d, v);  d = bf16hi(u.x) - mean; v = fmaf(d, d, v);
+            d = bf16lo(u.y) - mean; v = fmaf(d, d, v);  d = bf16hi(u.y) - mean; v = fmaf(d, d, v);
+            d = bf16lo(u.z) - mean; v = fmaf(d, d, v);  d = bf16hi(u.z) - mean; v = fmaf(d, d, v);
+            d = bf16lo(u.w) - mean; v = fmaf(d, d, v);  d = bf16hi(u.w) - mean; v = fmaf(d, d, v);
+          }
+          const float rstd = rsqrtf(quad_sum(v) * (1.f / DIN) + p.eps);
+          if (p.lnst != nullptr && q4 == 0) {
+            const size_t tok = (size_t)t0 + mt * 16 + g8 + 8 * hh;
+            *reinterpret_cast<float2*>(p.lnst + 2 * tok) = make_float2(mean, rstd);
+          }
+          if (p.xh != nullptr && q4 == 0) stg128(p.xh + ((size_t)t0 + mt * 16 + g8 + 8 * hh) * (DIN + 8) + DIN, make_uint4(0x3f80u, 0u, 0u, 0u));
+#pragma unroll
+          for (int kb = 0; kb < KBI; ++kb) {
+            const uint4 u = xr[mt][hh][kb];
+            const uint32_t n0 = pack_bf16((bf16lo(u.x) - mean) * rstd, (bf16hi(u.x) - mean) * rstd);
+            const uint32_t n1 = pack_bf16((bf16lo(u.y) - mean) * rstd, (bf16hi(u.y) - mean) * rstd);
+            const uint32_t n2 = pack_bf16((bf16lo(u.z) - mean) * rstd, (bf16hi(u.z) - mean) * rstd);
+            const uint32_t n3 = pack_bf16((bf16lo(u.w) - mean) * rstd, (bf16hi(u.w) - mean) * rstd);
+            a[mt][2 * kb][hh] = n0;      a[mt][2 * kb][2 + hh] = n1;
+            a[mt][2 * kb + 1][hh] = n2;  a[mt][2 * kb + 1][2 + hh] = n3;
+            if (p.xh != nullptr) stg128(p.xh + ((size_t)t0 + mt * 16 + g8 + 8 * hh) * (DIN + 8) + 32 * kb + 8 * q4, make_uint4(n0, n1, n2, n3));
+          }
+        }
+    }
+
+#pragma unroll 1
+    for (int blk = 0; blk < G::NBLK; ++blk) {
+      const int cur = blk & 1;
+      cp_async_wait<0>();
+      __syncthreads();
+      if (blk + 1 < G::NBLK) load_wblk(blk + 1, cur ^ 1);
+      if (active) {
+        float acc[2][8][4];
+#pragma unroll
+        for (int og = 0; og < 2; ++og) {
+          const float4 b0v = *reinterpret_cast<const float4*>(bv + 64 * blk + 32 * og + 8 * q4);
+          const float4 b1v = *reinterpret_cast<const float4*>(bv + 64 * blk + 32 * og + 8 * q4 + 4);
+          const float bb[8] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y, b1v.z, b1v.w};
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+              acc[mt][4 * og + j][0] = acc[mt][4 * og + j][2] = bb[2 * j];
+              acc[mt][4 * og + j][1] = acc[mt][4 * og + j][3] = bb[2 * j + 1];
+            }
+        }
+        const uint32_t wbase = sb + (uint32_t)cur * STAGE_BYTES;
+        uint4 bn = lds128_ro(wbase + wb_off[0]);
+#pragma unroll
+        for (int kb = 0; kb < KBI; ++kb)
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const uint4 bc = bn;
+            constexpr int last = KBI * 8 - 1;
+            if (kb * 8 + nt < last) bn = lds128_ro(wbase + wb_off[(kb * 8 + nt + 1) >> 3] + ((kb * 8 + nt + 1) & 7) * 8 * ROWB);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+              mma16816(acc[mt][nt], a[mt][2 * kb], bc.x, bc.y);
+              mma16816(acc[mt][nt], a[mt][2 * kb + 1], bc.z, bc.w);
+            }
+          }
+#pragma unroll
+        for (int og = 0; og < 2; ++og)
+#pragma unroll
+          for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+              const size_t tok = (size_t)t0 + mt * 16 + g8 + 8 * hh;
+              uint4 v;
+              v.x = pack_bf16(acc[mt][4 * og][2 * hh], acc[mt][4 * og][2 * hh + 1]);
+              v.y = pack_bf16(acc[mt][4 * og + 1][2 * hh], acc[mt][4 * og + 1][2 * hh + 1]);
+              v.z = pack_bf16(acc[mt][4 * og + 2][2 * hh], acc[mt][4 * og + 2][2 * hh + 1]);
+              v.w = pack_bf16(acc[mt][4 * og + 3][2 * hh], acc[mt][4 * og + 3][2 * hh + 1]);
+              stg128(p.out + tok * NOUT + 64 * blk + 32 * og + 8 * q4, v);
+            }
+      }
+    }
+
+    if (active) {
+      float acc[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        acc[mt][0] = acc[mt][2] = bv[NOUT + 2 * q4];
+        acc[mt][1] = acc[mt][3] = bv[NOUT + 2 * q4 + 1];
+      }
+#pragma unroll
+      for (int kb = 0; kb < KBI; ++kb) {
+        const uint4 b = lds128_ro(sb_bias + wb_off[kb]);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          mma16816(acc[mt], a[mt][2 * kb], b.x, b.y);
+          mma16816(acc[mt], a[mt][2 * kb + 1], b.z, b.w);
+        }
+      }
+      if (2 * q4 < H) {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const float v = acc[mt][2 * hh + e];
+              const unsigned r = mt * 16 + g8 + 8 * hh;
+              p.bias[(size_t)(z * H + 2 * q4 + e) * LL + (p.flip ? (size_t)(b0 + r) * L + arow : (size_t)rem0 + r)] =
+                  keep[mt][hh] ? __float2bfloat16_rn(v) : __float2bfloat16_rn(-3.3895313892515355e38f);
+            }
+      }
+    }
+  }
+}
+#endif
+
 // -------------------------------------------------------------------------------------------------------------------------------  the back
 template <class G>
 __global__ void __launch_bounds__(G::NTHR, G::MINB) fused_f3_kernel(const F3Params p) {

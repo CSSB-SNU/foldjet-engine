@@ -108,6 +108,7 @@ def _rows():
             "-std=c++17",
             "-O3",
             *_arch.gencode(),
+            *(["-DTRIATTN_SM86=1"] if _arch.sm86_build() else []),
             f"-I{_dir}",
         ],
         extra_cflags=["-std=c++17", "-O3"],
@@ -642,6 +643,30 @@ def _original_forward_ops(
     elif odd64:
         y = _odd64_front(x, x2, weights, ln_w, ln_b, mask, bias, eps, transposed, flip, d, cfg.h, hd, cfg, ("triattn_odd64_front", cfg), (), lambda: weights, None)
         n = y.shape[1]
+    elif not save and _arch.on_sm86(x) and (d, dhp, cfg.h, hd) == (128, 128, 4, 32) and length % 128 == 0:
+        # sm_86 inference at d_pair 128 / 4 x 32: 99 KB streaming fused front (1 pass over x, no xh buffer or bias_planes),
+        # feeding the gated core and out_gemm_residual directly (n = 512).
+        wp, bvec = _core.eval_form(
+            ("triattn_sm80w_fused", cfg), (*weights, ln_w, ln_b), lambda: _pack_fused(weights, ln_w, ln_b, cfg), False
+        )
+        n = 4 * dhp
+        y = torch.empty((t, n), dtype=BF, device=dev)
+        rows.fused_front(
+            x2,
+            wp,
+            bvec,
+            mask,
+            y,
+            bias,
+            stats,
+            x.new_empty((0,)),
+            length,
+            int(transposed) | (int(flip) << 1),
+            float(eps),
+            d,
+            dhp,
+            cfg.lhd,
+        )
     elif _bare_front(x, cfg.d, save, length):
         # RTX 5090 inference: xh [T, D] with no constant columns (K = D = 256 keeps cuBLAS on its fast tile: 100 us against 147 us for K = D
         # + 8 at

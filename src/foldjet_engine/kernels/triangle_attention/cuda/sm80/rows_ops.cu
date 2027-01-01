@@ -439,8 +439,19 @@ void fused_front(torch::Tensor x, torch::Tensor w, torch::Tensor bvec, torch::Te
   p.out = bm(out); p.bias = bm(bias); p.lnst = lnst.numel() ? lnst.data_ptr<float>() : nullptr; p.xh = xh.numel() ? bm(xh) : nullptr;
   p.L = (int)L; p.transposed = (int)(transposed & 1); p.flip = (int)((transposed >> 1) & 1); p.eps = (float)eps; p.ntile = (size_t)(T / 32);   // transposed bit 1: flip (F1Params)
   FUSED_WIDTHS(DIN, DH, hd, {
+#ifdef TRIATTN_SM86
+    if constexpr (kDIN == 128 && kDH == 128 && kHD == 32) {
+      using G = a100::FusedCfg<128, 128, 8, 1, 32>;
+      constexpr int SMEM = 2 * 64 * 256 + 8 * 256 + G::ROWS * 4;
+      launch_fused<G, 32>(a100::fused_f1_stream_kernel<G>, SMEM, p, nsm());
+    } else {
+      using G = a100::FusedCfg<kDIN, kDH, 8, 1, kHD>;
+      launch_fused<G, 32>(a100::fused_f1_kernel<G>, G::F1_SMEM, p, nsm());
+    }
+#else
     using G = a100::FusedCfg<kDIN, kDH, 8, 1, kHD>;
     launch_fused<G, 32>(a100::fused_f1_kernel<G>, G::F1_SMEM, p, nsm());
+#endif
   })
 }
 

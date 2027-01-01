@@ -84,6 +84,11 @@ def on_small_smem(t: torch.Tensor) -> bool:
     return t.is_cuda and _devcap(t.device) in ((12, 0), (8, 6))
 
 
+def on_sm86(t: torch.Tensor) -> bool:
+    """``t`` is a CUDA tensor on an sm_86 card (RTX A5000 / A6000)."""
+    return t.is_cuda and _devcap(t.device) == (8, 6)
+
+
 def on_sm120(t: torch.Tensor) -> bool:
     """``t`` is a CUDA tensor on an RTX 5090."""
     return t.is_cuda and _devcap(t.device) == (12, 0)

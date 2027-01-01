@@ -91,6 +91,7 @@ def _ext():
             "-std=c++17",
             "-O3",
             *_arch.gencode(),
+            *(["-DTRIATTN_SM86=1"] if _arch.sm86_build() else []),
             f"-I{_dir}",
         ],
         extra_cflags=["-std=c++17", "-O3"],
