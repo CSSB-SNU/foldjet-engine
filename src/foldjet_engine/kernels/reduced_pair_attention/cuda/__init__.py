@@ -12,7 +12,7 @@ import torch
 from foldjet_engine.kernels._compile import opaque
 
 _dir = Path(__file__).parent
-_ARCH = {"sm90": "90a", "sm80": "80", "sm120": "120a", "sm100": "100a"}
+_ARCH = {"sm90": "90a", "sm80": "80", "sm86": "86", "sm120": "120a", "sm100": "100a"}
 
 
 @functools.lru_cache(maxsize=None)
@@ -30,7 +30,7 @@ def ext(arch: str):
 
 
 def _device_ext(device: torch.device):
-    return ext({(8, 0): "sm80", (12, 0): "sm120", (10, 0): "sm100"}.get(torch.cuda.get_device_capability(device), "sm90"))
+    return ext({(8, 0): "sm80", (8, 6): "sm86", (12, 0): "sm120", (10, 0): "sm100"}.get(torch.cuda.get_device_capability(device), "sm90"))
 
 
 def _forward_fake(q, kv, z, w, bias, mask, sc_qk, sc_b, inf):

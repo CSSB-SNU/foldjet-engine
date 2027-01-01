@@ -82,7 +82,7 @@ class StreamAddCast(BackendModule):
     # history: docs/version_history/modules.stream.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda", "triton")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1, "cuda:a5000_sm86": 1, "cuda:a6000_sm86": 1}
 
     def __init__(self, d: int = 128, *, backend: str = "pytorch") -> None:
         super().__init__()

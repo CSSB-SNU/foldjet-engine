@@ -244,12 +244,13 @@ size_t smem_bytes(int rows, int64_t n) {
 
 template <int R>
 void launch(const torch::Tensor& q, const torch::Tensor& kv, const torch::Tensor& z, const torch::Tensor& w, const torch::Tensor& bias, const torch::Tensor& mask, torch::Tensor& out,
-            int64_t B, int64_t N, float sc_qk, float sc_b, float inf, int dbg) {
+            int64_t B, int64_t N, float sc_qk, float sc_b, float inf, int dbg, int max_smem) {
   const size_t smem = smem_bytes(R, N);
-  static bool attr = false;
-  if (!attr) {
-    cudaFuncSetAttribute(fwd_kernel<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxSmem);
-    attr = true;
+  static int last_dev = -1;
+  const int dev = z.device().index();
+  if (last_dev != dev) {
+    cudaFuncSetAttribute(fwd_kernel<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem);
+    last_dev = dev;
   }
   dim3 grid((unsigned)((N + R - 1) / R), (unsigned)B);
   fwd_kernel<R><<<grid, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(q.data_ptr<float>(), (int)q.stride(1), kv.data_ptr<float>(), (int)kv.stride(1), z.data_ptr<float>(), w.data_ptr<float>(), bias.data_ptr<float>(),
@@ -279,10 +280,12 @@ torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch:
   TORCH_CHECK(w.size(0) == kH && w.size(1) == kCz && bias.size(0) == kH && mask.size(0) == B && mask.size(1) == N, "reduced_pair_attention: w / bias / mask shapes");
   const c10::cuda::CUDAGuard guard(z.device());
   auto out = torch::empty({B, N, kH * (kC + kCz)}, z.options());
-  // rows a CTA (the keys' k / v are read once for all of them; a row's arithmetic does not depend on the row count: bit-identical results). Two CTAs of <= 110 KiB share an SM; the choice minimises waves x per-CTA cost,
+  // rows a CTA (the keys' k / v are read once for all of them; a row's arithmetic does not depend on the row count: bit-identical results). Two CTAs share an SM when each fits in half of the device's opt-in shared memory (110 KiB on H100, ~49.5 KiB on sm_86 / sm_120); the choice minimises waves x per-CTA cost,
   // with the measured relative cost of a CTA of 1 / 2 / 4 rows (1 : 1.54 : 2.87): a short grid is one wave of few rows, a long one takes the most rows that fit
-  const size_t half = 110 * 1024;
-  const int64_t sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  const size_t max_smem = std::min((size_t)kMaxSmem, (size_t)prop->sharedMemPerBlockOptin);
+  const size_t half = std::min((size_t)(110 * 1024), (size_t)prop->sharedMemPerBlockOptin / 2);
+  const int64_t sms = prop->multiProcessorCount;
   int rows = 1;
   double best = 1e30;
   for (int r = 1; r <= 4; r *= 2) {
@@ -291,12 +294,12 @@ torch::Tensor forward(torch::Tensor q, torch::Tensor kv, torch::Tensor z, torch:
     const double cost = (double)((ctas + slots - 1) / slots) * (r == 1 ? 1.0 : (r == 2 ? 1.54 : 2.87));
     if (cost < best * 0.999) best = cost, rows = r;
   }
-  if (rows_req == 1 || rows_req == 2 || (rows_req == 4 && smem_bytes(4, N) <= (size_t)kMaxSmem)) rows = (int)rows_req;  // benchmark override (0 = automatic)
-  TORCH_CHECK(smem_bytes(rows, N) <= (size_t)kMaxSmem, "reduced_pair_attention: N = ", N, " too long for the shared logits");
+  if ((rows_req == 1 || rows_req == 2 || rows_req == 4) && smem_bytes((int)rows_req, N) <= max_smem) rows = (int)rows_req;  // benchmark override (0 = automatic)
+  TORCH_CHECK(smem_bytes(rows, N) <= max_smem, "reduced_pair_attention: N = ", N, " too long for the shared logits");
   const float a = (float)sc_qk, b2 = (float)sc_b, c = (float)inf;
-  if (rows == 4) launch<4>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg);
-  else if (rows == 2) launch<2>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg);
-  else launch<1>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg);
+  if (rows == 4) launch<4>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg, (int)max_smem);
+  else if (rows == 2) launch<2>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg, (int)max_smem);
+  else launch<1>(q, kv, z, w, bias, mask, out, B, N, a, b2, c, (int)dbg, (int)max_smem);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

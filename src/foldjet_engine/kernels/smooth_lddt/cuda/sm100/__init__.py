@@ -28,7 +28,7 @@ PREP4_FILL = 4
 
 
 def _full_smem(index: int) -> int:
-    return FULL_SMEM_SM120 if _arch(index) == "sm_120a" else FULL_SMEM
+    return FULL_SMEM_SM120 if _arch(index) in ("sm_120a", "sm_86") else FULL_SMEM
 
 
 def _full(n: int, index: int) -> bool:
@@ -52,7 +52,7 @@ def _split(x: torch.Tensor, n_augment_batch: int, nb: int) -> int:
     if FORCE_SPLIT:
         return max(1, min(nb, FORCE_SPLIT))
     arch = _arch(_dev(x))
-    if arch not in ("sm_90a", "sm_80", "sm_120a", "sm_100a"):
+    if arch not in ("sm_90a", "sm_80", "sm_86", "sm_120a", "sm_100a"):
         return 1
     ctas = n_augment_batch * nb
     # the RTX 5090 (170 SMs) and the B200 (148 SMs) take the A100's fill. B200 (graph replay, A1 / A5 x N1024 - N8192, eval and
@@ -92,9 +92,11 @@ def _fwd_variant(x: torch.Tensor, n_augment_batch: int, n: int) -> str:
 
 
 def _arch(index: int) -> str:
-    """nvcc arch of the device: sm_100a (B200), sm_90a (H100), sm_80 (A100) or sm_120a (RTX 5090). The kernels are plain CUDA-core code, the same source serves all."""
-    major, _ = torch.cuda.get_device_capability(index)
-    return "sm_80" if major == 8 else "sm_90a" if major == 9 else "sm_120a" if major == 12 else "sm_100a"
+    """nvcc arch of the device: sm_100a (B200), sm_90a (H100), sm_80 (A100), sm_86 (RTX A5000/A6000) or sm_120a (RTX 5090). The kernels are plain CUDA-core code, the same source serves all."""
+    major, minor = torch.cuda.get_device_capability(index)
+    if major == 8:
+        return "sm_86" if minor == 6 else "sm_80"
+    return "sm_90a" if major == 9 else "sm_120a" if major == 12 else "sm_100a"
 
 
 @functools.lru_cache(maxsize=None)

@@ -85,6 +85,9 @@
    "bfloat16+float32|HEAD_DIM=64,L=512": [
     {"kwargs": {"BLOCK_M1": 64, "BLOCK_M2": 64}, "num_warps": 4, "num_stages": 2, "ms": 55.824383}
    ],
+   "bfloat16+float32|HEAD_DIM=64,L=640": [
+    {"kwargs": {"BLOCK_M1": 64, "BLOCK_M2": 64}, "num_warps": 4, "num_stages": 2, "ms": 123.065346}
+   ],
    "bfloat16+float32|HEAD_DIM=64,L=768": [
     {"kwargs": {"BLOCK_M1": 64, "BLOCK_M2": 32}, "num_warps": 4, "num_stages": 2, "ms": 46.752768},
     {"kwargs": {"BLOCK_M1": 32, "BLOCK_M2": 64}, "num_warps": 4, "num_stages": 2, "ms": 47.156223},

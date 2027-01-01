@@ -91,7 +91,7 @@ class PairGeometry(BackendModule):
     # history: docs/version_history/modules.pair_geometry.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1, "cuda:a5000_sm86": 1, "cuda:a6000_sm86": 1}
 
     def __init__(self, lo: float = 0.0, hi: float = 32.0, n_bins: int = 65, *, backend: str = "pytorch") -> None:
         super().__init__()

@@ -52,8 +52,9 @@ def _reason(q: torch.Tensor, kv: torch.Tensor, z: torch.Tensor, w: torch.Tensor,
         return f"z {tuple(z.shape)}: [B, N, N, 128] expected"
     if q.shape[2:] != (12, 16) or kv.shape[2:] != (384,):
         return f"q {tuple(q.shape)} / kv {tuple(kv.shape)}: 12 heads of 16 channels, kv [B, N, 384] expected"
-    if (12 * 16 + ((12 * (z.shape[1] | 1) + 3) & ~3) + 6144) * 4 > 200 * 1024:  # the kernel's smem_bytes(1, N)
-        return f"N = {z.shape[1]}: the logits of one query row must fit 200 KiB of shared memory"
+    max_smem = min(200 * 1024, torch.cuda.get_device_properties(z.device).shared_memory_per_block_optin)
+    if (12 * 16 + ((12 * (z.shape[1] | 1) + 3) & ~3) + 6144) * 4 > max_smem:  # the kernel's smem_bytes(1, N)
+        return f"N = {z.shape[1]}: the logits of one query row must fit {max_smem // 1024} KiB of shared memory"
     return None
 
 
@@ -63,7 +64,7 @@ class ReducedPairAttention(BackendModule):
     # history: docs/version_history/modules.reduced_pair_attention.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1, "cuda:a5000_sm86": 1, "cuda:a6000_sm86": 1}
 
     def __init__(self, n_head: int = 12, c_hidden: int = 16, c_pair: int = 128, *, backend: str = "pytorch") -> None:
         super().__init__()

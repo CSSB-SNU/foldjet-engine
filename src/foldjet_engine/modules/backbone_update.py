@@ -42,8 +42,8 @@ def _reference(s: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, rots: torch
 def _reason(s: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, rots: torch.Tensor, trans: torch.Tensor) -> str | None:
     if not s.is_cuda:
         return "CUDA tensors only"
-    if torch.cuda.get_device_capability(s.device) != (9, 0):
-        return "CUDA kernel requires H100 (sm_90)"
+    if torch.cuda.get_device_capability(s.device) not in ((8, 0), (8, 6), (9, 0), (10, 0), (12, 0)):
+        return "CUDA kernel requires sm_80 / sm_86 / sm_90 / sm_100 / sm_120"
     if any(t.dtype != torch.float32 for t in (s, w, bias, rots, trans)):
         return "the kernel takes fp32 tensors"
     if torch.is_grad_enabled() and any(t.requires_grad for t in (s, w, bias, rots, trans)):
@@ -63,7 +63,7 @@ class BackboneFrameUpdate(BackendModule):
     # history: docs/version_history/modules.backbone_update.md
     version = 1  # human-managed: bump when a change alters this class's accuracy or speed results
     backends = ("pytorch", "cuda")
-    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1}
+    backend_versions: ClassVar[dict[str, int]] = {"cuda:h100_sm90": 1, "cuda:a5000_sm86": 1, "cuda:a6000_sm86": 1}
 
     def __init__(self, d_single: int = 384, *, backend: str = "pytorch") -> None:
         super().__init__()

@@ -51,6 +51,8 @@ class SmoothLddtLoss(BackendModule):
     version = 2  # human-managed: bump when a change alters this class's accuracy or speed results
     backend_versions: ClassVar[dict[str, int]] = {
         "cuda:a100_sm80": 4,
+        "cuda:a5000_sm86": 1,
+        "cuda:a6000_sm86": 1,
         "cuda:h100_sm90": 3,
         "cuda:5090_sm120": 3,
         "cuda:b200_sm100": 4,
@@ -105,8 +107,8 @@ class SmoothLddtLoss(BackendModule):
         if why is not None:
             return why
         cc = torch.cuda.get_device_capability(x_pred.device)
-        if cc not in ((8, 0), (9, 0), (10, 0), (12, 0)):
-            return f"the CUDA kernels are the A100 (sm_80), H100 (sm_90a), B200 (sm_100a) and RTX 5090 (sm_120a) cubins, got sm_{cc[0]}{cc[1]}"
+        if cc not in ((8, 0), (8, 6), (9, 0), (10, 0), (12, 0)):
+            return f"the CUDA kernels are the A100 (sm_80), RTX A5000/A6000 (sm_86), H100 (sm_90a), B200 (sm_100a) and RTX 5090 (sm_120a) cubins, got sm_{cc[0]}{cc[1]}"
         return None
 
     def _supports_triton(self, x_pred: torch.Tensor, gt: torch.Tensor, is_nuc: torch.Tensor, mask: torch.Tensor, weight: torch.Tensor | None = None) -> str | None:
