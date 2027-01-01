@@ -80,6 +80,10 @@ def all_live(mask_u8: torch.Tensor) -> bool:
 
     if _sw.ENV.get("FOLDJET_ENGINE_OPM_PROBE", "1") == "0":
         return False
+    if mask_u8.is_inference():
+        if mask_u8.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        return bool((mask_u8 != 0).all().item())
     key = (mask_u8.data_ptr(), mask_u8._version, tuple(mask_u8.shape), mask_u8.device.index)
     hit = _PROBES.get(key)
     if hit is not None:
