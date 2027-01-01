@@ -38,9 +38,9 @@ WIDE_COND = (512,)
 
 
 def cond_width_ok(x: torch.Tensor, cond: torch.Tensor, grad: bool) -> bool:
-    """``cond``'s width is one the sm_80 row kernels take: WIDTHS, or (A100) WIDE_COND. ``grad`` is kept for the callers' signature."""
+    """``cond``'s width is one the sm_80 row kernels take: WIDTHS, or (A100 / sm_86) WIDE_COND. ``grad`` is kept for the callers' signature."""
     dc = cond.shape[-1]
-    return dc in WIDTHS or (dc in WIDE_COND and torch.cuda.get_device_capability(x.device) == (8, 0))
+    return dc in WIDTHS or (dc in WIDE_COND and torch.cuda.get_device_capability(x.device) in ((8, 0), (8, 6)))
 BF = torch.bfloat16
 _packs: dict = _capture.weight_cache("adaln_sm80.packs")
 #: fewest rows of fp32 inference at the atom width (d = dc = 128) the sm_80 path serves (the A100 port's verified default)

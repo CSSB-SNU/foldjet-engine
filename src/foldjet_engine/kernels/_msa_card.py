@@ -108,14 +108,18 @@ def prebuild_sm120(rows_opm: bool = True, rows_pwa: bool = True, rows_chai: bool
     loaders = []
     if rows_opm:
         loaders += [opm.ext, ogemm_sm80.ext, mask_count_ballot_sm80._ext, mask_epilogue_sm80._ext, gemm_sm120.ext]
-        if arch == "sm86":  # the forward product on a scanned cuBLASLt algorithm (sm_86 cards only)
+        if arch == "sm86":  # the forward product on a scanned cuBLASLt algorithm + extra widths (d_msa 192 / d_pair 448)
             from foldjet_engine.kernels.outer_product_mean.cuda import lt_fwd_sm86
 
-            loaders.append(lt_fwd_sm86.ext)
+            loaders += [lt_fwd_sm86.ext, opm.ext_x]
     if rows_chai:
         loaders += [chai_sm80.ext, ogemm_sm80.ext, gemm_sm120.ext]
     if rows_pwa:
         loaders += [pwa.ext, gemm_sm120.ext]  # (the cuBLAS broadcast_bmm is not reached on the 5090: gemm_sm120 serves the contraction)
+        if arch == "sm86":  # 8 x 8 extra widths (128 / 512, 192 / 448)
+            from foldjet_engine.kernels.pair_weighted_averaging.cuda import extra_sm80
+
+            loaders.append(extra_sm80.x8)
     if rows_wide:
         from foldjet_engine.kernels.integrations import pwa_wide_sm80
         from foldjet_engine.kernels.triangle_attention.cuda.h100_sm90_generic import _lt

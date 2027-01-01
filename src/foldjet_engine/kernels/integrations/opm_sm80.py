@@ -112,9 +112,9 @@ def refusal(
     cz = module.to_out.weight.shape[0]
     extra = _sm80().extra(d_msa, ch, cz)
     if extra and module.ln_msa.weight is not None and module.ln_msa.bias is not None and module.to_out.weight.shape[1] == ch * ch:
-        # the extra widths (d_msa 192 / d_pair 448): A100 forward and backward (sm80/ops_x.cu)
-        if _card.small_smem():
-            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 builds (not the RTX 5090, A5000 or A6000: 99 KB of shared memory)"
+        # the extra widths (d_msa 192 / d_pair 448): A100 and sm_86 (RTX A5000 / A6000) forward and backward (sm80/ops_x.cu)
+        if _card.sm120():
+            return f"d_msa {d_msa}, d_pair {cz}: the extra sm_80 widths are A100 / sm_86 builds (not the RTX 5090)"
     elif (
         module.ln_msa.weight is None
         or module.ln_msa.bias is None
@@ -300,6 +300,8 @@ def _outer(sm, a, b, mk):
     # nothing to skip: cuBLAS.  The RTX 5090 from L 384 only (s5090/four: rows 55 / 63 at L 384 1.93 -> 1.82 / 1.72 -> 1.69 ms; at L 128 the
     # skip kernel leads: 0.25 vs 0.27 ms)
     # (the sm_86 cards A5000 / A6000: at every length, the skip kernel trails cuBLAS by 4-8 % at L 128)
+    if a.shape[1] % 128 != 0 or a.shape[0] % 8 != 0:
+        return _outer_sm86(a, b) if _card.sm86() else torch.mm(a.t(), b)
     if (not _card.small_smem() or _card.sm86() or a.shape[1] >= 32 * 384) and ogemm_sm80.all_live(mk):
         return _outer_sm86(a, b) if _card.sm86() else torch.mm(a.t(), b)
     return ogemm_sm80.outer(a, b, ogemm_sm80.live_tokens(mk))

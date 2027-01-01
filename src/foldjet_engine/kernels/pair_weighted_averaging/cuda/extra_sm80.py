@@ -8,6 +8,7 @@ import functools
 from pathlib import Path
 
 from ..._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
+from foldjet_engine.kernels import _msa_card as _card
 
 _dir = Path(__file__).parent / "sm80"
 
@@ -18,10 +19,10 @@ def x8():
     gate_out, glue, dgv_bwd at d_msa 192."""
     ensure_cuda_home()
     return load_extension(
-        name="pwa_x8_sm80",
+        name=_card.name("pwa_x8_sm80"),
         sources=[str(_dir / "x8_ops.cu")],
         extra_include_paths=[str(_dir)],
-        extra_cuda_cflags=[
+        extra_cuda_cflags=_card.cflags([
             *host_flags(),
             "-O3",
             "-std=c++17",
@@ -30,7 +31,7 @@ def x8():
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
             "-U__CUDA_NO_BFLOAT162_OPERATORS__",
-        ],
+        ]),
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )

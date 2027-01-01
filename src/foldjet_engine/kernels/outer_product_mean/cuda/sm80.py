@@ -66,13 +66,13 @@ def ext():
 
 @functools.lru_cache(maxsize=1)
 def ext_x():
-    """The A100 extension of the extra widths (``sm80/ops_x.cu``), built on first use."""
+    """The sm_80 / sm_86 extension of the extra widths (``sm80/ops_x.cu``), built on first use."""
     ensure_cuda_home()
     return load_extension(
-        name="opm_x_sm80",
+        name=_card.name("opm_x_sm80"),
         sources=[str(_dir / "ops_x.cu")],
         extra_include_paths=[str(_dir)],
-        extra_cuda_cflags=[
+        extra_cuda_cflags=_card.cflags([
             *host_flags(),
             "-O3",
             "-std=c++17",
@@ -81,7 +81,7 @@ def ext_x():
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
             "-U__CUDA_NO_BFLOAT162_OPERATORS__",
-        ],
+        ]),
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )
@@ -248,7 +248,7 @@ def epilogue(
         # H100: variant 7 (wgmma + TMA, `sm80/ops_x_wgmma.cu`), bit-identical to variant 2 and 0.77 - 0.83 of its time at every L 64 .. 960 (d_msa 192, interleaved medians
         # of 7); it needs L a multiple of 32 (every 64-bucket length is)
         h100 = torch.cuda.get_device_capability(o.device) == (9, 0)
-        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else (7 if h100 and length % 32 == 0 else 2)
+        v = X_EPILOGUE_VARIANT if X_EPILOGUE_VARIANT is not None else (7 if h100 and length % 32 == 0 else (4 if _card.small_smem() else 2))
         if v == 7:  # H100: wgmma + TMA schedule (`sm80/ops_x_wgmma.cu`)
             ext_x_wgmma().epilogue_x_wgmma(
                 o,
@@ -365,8 +365,9 @@ def prologue_bwd(
 ):
     """dA, dB [S, 32 L] bf16 (the cuBLAS products dA = B dO^T, dB = A dO), m [S, L, CM], stats [S, L, 2], ... -> (dm bf16, dWl, dWr [32, CM], dgamma, dbeta [CM]) all fp32 but dm."""
     S, L, cm = m.shape
-    if cm in X_MSA:  # d_msa 192: ops_x.cu (one tile buffer, one CTA per SM)
-        nblk = min(-(-S // 64) * -(-L // 2), torch.cuda.get_device_properties(m.device).multi_processor_count)
+    if cm in X_MSA:  # d_msa 192: ops_x.cu (one tile buffer, one CTA per SM; 32 MSA rows/tile under 99 KiB)
+        s_step = 32 if _card.small_smem() else 64
+        nblk = min(-(-S // s_step) * -(-L // 2), torch.cuda.get_device_properties(m.device).multi_processor_count)
         dm = torch.empty_like(m)
         part = m.new_empty((nblk, 66 * cm), dtype=torch.float32)
         _x().prologue_bwd_x(da, db, m, stats, _none(m, torch.uint8) if mask is None else mask, lnw, lnb, wl, wr, dm, part)

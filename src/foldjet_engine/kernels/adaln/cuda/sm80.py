@@ -54,14 +54,11 @@ _ext, _ext_sm80, _ext_sm120 = per_arch(_build)
 WIDE_COND = (512,)
 
 
-@functools.lru_cache(maxsize=1)
-def _wide_ext_sm80():
-    """The A100 build of ``sm80/cond_ln_wide.cu`` (``cond_ln`` at d_cond 512)."""
-    from ..._sm120_builds import SM80
-
+def _wide_build(suffix: str, gencode: str):
+    """Build of ``sm80/cond_ln_wide.cu`` (``cond_ln`` / ``cond_ln_bwd`` at d_cond 512, 0 B dynamic smem)."""
     ensure_cuda_home()
     return load_extension(
-        name="adaln_cond_wide_sm80",
+        name=f"adaln_cond_wide_{suffix}",
         sources=[str(_dir / "cond_ln_wide.cu")],
         extra_cuda_cflags=[
             *host_flags(),
@@ -70,12 +67,15 @@ def _wide_ext_sm80():
             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-U__CUDA_NO_BFLOAT16_OPERATORS__",
             "-U__CUDA_NO_BFLOAT162_OPERATORS__",
-            SM80,
+            gencode,
             f"-I{_dir}",
         ],
         extra_cflags=["-std=c++17", "-O3"],
         verbose=False,
     )
+
+
+_wide_ext, _wide_ext_sm80, _wide_ext_sm120 = per_arch(_wide_build)
 
 
 def available() -> bool:
@@ -118,8 +118,8 @@ def cond_ln(
     p, dc = cond.shape
     aff = torch.empty(p, dc, device=cond.device, dtype=out_dtype)
     st = torch.empty(p, 2, device=cond.device, dtype=torch.float32) if stats else None
-    if dc in WIDE_COND and not small_smem(cond.device):
-        _wide_ext_sm80().cond_ln(cond, lnw, aff, st, float(eps))
+    if dc in WIDE_COND:
+        _wide_ext().cond_ln(cond, lnw, aff, st, float(eps))
         return aff, st
     _ext().cond_ln(cond, lnw, aff, st, float(eps))
     return aff, st
@@ -200,8 +200,8 @@ def cond_bwd(
     m, dc = cond.shape
     dcond = torch.empty(m, dc, device=cond.device, dtype=cond.dtype)
     pw = torch.empty(warp_blocks_for(m, cond.device), dc, device=cond.device, dtype=torch.float32)
-    if dc in WIDE_COND and not small_smem(cond.device):
-        _wide_ext_sm80().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
+    if dc in WIDE_COND:
+        _wide_ext().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
         return dcond, pw
     _ext().cond_ln_bwd(dca, cond, cst, lnw, dextra, dcond, pw)
     return dcond, pw

@@ -24,14 +24,23 @@
 #include "../../../_sm_count.cuh"
 
 namespace opm80 {
-// d_msa 192: NB 2 -> 128 tokens (8 warps), NB 3 -> 64 tokens (4 warps)
+// d_msa 192: A100 NB 2 -> 128 tokens (8 warps), NB 3 -> 64 tokens (4 warps);
+// MWE_SM120 (99 KiB): NB 2 -> 64 tokens (4 warps, 81.5 KiB)
 template <int NB> struct PrologueCfg<192, NB> {
   static constexpr int CM = 192;
+#ifdef MWE_SM120
+  static constexpr int NTOK = 64, NTHR = 2 * NTOK, NCH = CM / 8;
+#else
   static constexpr int NTOK = NB == 2 ? 128 : 64, NTHR = 2 * NTOK, NCH = CM / 8;
+#endif
   static constexpr int MB = NTOK * CM * 2, WB = 64 * CM * 2, OB = 2 * NTOK * 64;
   static constexpr int SMEM = NB * MB + WB + OB + 2 * CM * 4;
   static_assert(NB == 2 || NB == 3, "buffers");
+#ifdef MWE_SM120
+  static_assert(SMEM <= MWE_SMEM_MAX, "sm_86/sm_120 99 KiB shared memory");
+#else
   static_assert(SMEM <= 166912, "sm_80 shared memory");
+#endif
   static_assert(NTOK * NCH % NTHR == 0 && NTOK * 4 % NTHR == 0, "tile loops");
 };
 }  // namespace opm80
@@ -89,9 +98,14 @@ void prologue_x(torch::Tensor m, torch::Tensor mask, torch::Tensor lnw, torch::T
   p.bl = bl.numel() ? bl.data_ptr<float>() : nullptr; p.br = br.numel() ? br.data_ptr<float>() : nullptr;
   p.S = S; p.L = L; p.eps = (float)eps;
   auto st = at::cuda::getCurrentCUDAStream();
+#ifdef MWE_SM120
+  if (save) launch_prologue192<2, true>(p, L, st);
+  else launch_prologue192<2, false>(p, L, st);
+#else
   if (variant == 1) { if (save) launch_prologue192<3, true>(p, L, st); else launch_prologue192<3, false>(p, L, st); }
   else if (save) launch_prologue192<2, true>(p, L, st);
   else launch_prologue192<2, false>(p, L, st);
+#endif
 }
 
 // as ops.cu's epilogue at d_pair 448
@@ -111,10 +125,17 @@ void epilogue_x(torch::Tensor O, torch::Tensor norm, double norm_const, torch::T
   p.ldo = O.stride(0); p.L = L; p.norm_const = (float)norm_const; p.norm_first = (int)norm_first; p.cz = CZ; p.ntile = 1;
   p.norm_min = (float)norm_min; p.norm_add = (float)norm_add;
   auto st = at::cuda::getCurrentCUDAStream();
+#ifdef MWE_SM120
+  p.ntile = 7;
+  if (variant == 3) launch_epilogue<64, 4, 1>(p, st);          // 96.75 KiB, 4-stage ring
+  else if (variant == 4) launch_epilogue<64, 2, 2>(p, st);     // 48.75 KiB, 2 CTAs/SM
+  else launch_epilogue<64, 3, 1>(p, st);                       // 72.75 KiB, 3-stage ring
+#else
   if (variant == 1) launch_epilogue<448, 2, 1, true>(p, st);        // 16 warps, 128 pairs x 448 channels
   else if (variant == 2) launch_epilogue<448, 2, 1>(p, st);         // 8 warps, 64 pairs x 448 channels
   else if (variant == 3) { p.ntile = 7; launch_epilogue<64, 4, 2>(p, st); }   // variant 0 with a 4-stage ring
   else { p.ntile = 7; launch_epilogue<64, 3, 2>(p, st); }          // 7 column tiles of 64 channels, two CTAs per SM
+#endif
 }
 
 
@@ -203,22 +224,32 @@ __global__ void __launch_bounds__(256, MINB) opm_dwo_z64_kernel(const DwoParams 
 // opm_prologue_bwd_sm80.cuh's kernel at d_msa 192 with one tile buffer (two would need 220 KiB): NCH = 24 chunks per row, so the
 // LayerNorm recompute takes one token per pass with 24 of the 32 lanes (the shipped mapping puts 32 / NCH tokens in a pass, which needs NCH
 // to divide 32). Every other statement is the shipped one at CM = 192.
-constexpr int PCM = 192, PNCH = 24, PNTOK = 128;
-constexpr int PWB = 64 * PCM * 2, PDAB = PNTOK * 128, PXT = PNTOK * PCM * 2, PYT = PXT, PSTB = PNTOK * 8, PRED = 8 * 2 * PCM * 4;
+// Under MWE_SM120 (99 KiB): 64 tokens (32 MSA rows x 2 tokens, 4 warps = 128 threads, 88 KiB).
+constexpr int PCM = 192, PNCH = 24;
+#ifdef MWE_SM120
+constexpr int PNTOK = 64, PNTHR = 128, PNWARP = 4, PSSTEP = 32, PWN = 2;
+#else
+constexpr int PNTOK = 128, PNTHR = 256, PNWARP = 8, PSSTEP = 64, PWN = 4;
+#endif
+constexpr int PWB = 64 * PCM * 2, PDAB = PNTOK * 128, PXT = PNTOK * PCM * 2, PYT = PXT, PSTB = PNTOK * 8, PRED = PNWARP * 2 * PCM * 4;
 constexpr int PSMEM = PWB + PDAB + PXT + PYT + 2 * PCM * 4 + PRED + PSTB;
 constexpr int PPW = 64 * PCM + 2 * PCM;
+#ifdef MWE_SM120
+static_assert(PSMEM <= MWE_SMEM_MAX, "sm_86/sm_120 99 KiB shared memory");
+#else
 static_assert(PSMEM <= 166912, "sm_80 shared memory");
+#endif
 
 DEVI void pb192_load(const PbParams& p, uint32_t sdab, uint32_t sx, uint32_t sst, int tl, int tid) {
-  const int s0 = (tl % p.ntile_s) * 64, i0 = (tl / p.ntile_s) * 2;
+  const int s0 = (tl % p.ntile_s) * PSSTEP, i0 = (tl / p.ntile_s) * 2;
   if (tid < PNTOK) {
     const int t = tid, s = s0 + (t >> 1), i = i0 + (t & 1);
     const bool ok = (s < p.S) & (i < p.L);
     cp_async8(sst + t * 8, p.stats + (ok ? (long)s * p.L + i : 0), ok ? 8u : 0u);
   }
 #pragma unroll
-  for (int it = 0; it < 2; ++it) {
-    const int v = it * 256 + tid, ch4 = v & 3, il = (v >> 2) & 1, sl = v >> 3;
+  for (int it = 0; it < PNTOK * 4 / PNTHR; ++it) {
+    const int v = it * PNTHR + tid, ch4 = v & 3, il = (v >> 2) & 1, sl = v >> 3;
     const int s = s0 + sl, i = i0 + il;
     const bool ok = (s < p.S) & (i < p.L);
     const long off = ok ? (long)s * p.ldd + (long)i * 32 + ch4 * 8 : 0;
@@ -227,53 +258,53 @@ DEVI void pb192_load(const PbParams& p, uint32_t sdab, uint32_t sx, uint32_t sst
     cp_async16(sdab + swz128(t, 4 + ch4), p.dB + off, ok ? 16u : 0u);
   }
 #pragma unroll
-  for (int it = 0; it < PNTOK * PNCH / 256; ++it) {
-    const int v = it * 256 + tid, ch = v % PNCH, t = v / PNCH;
+  for (int it = 0; it < PNTOK * PNCH / PNTHR; ++it) {
+    const int v = it * PNTHR + tid, ch = v % PNCH, t = v / PNCH;
     const int s = s0 + (t >> 1), i = i0 + (t & 1);
     const bool ok = (s < p.S) & (i < p.L);
     cp_async16(sx + swzn<PNCH>(t, ch), p.m + (ok ? ((long)s * p.L + i) * PCM + ch * 8 : 0), ok ? 16u : 0u);
   }
 }
 
-__global__ void __launch_bounds__(256, 1) opm_prologue_bwd_192_kernel(const PbParams p) {
+__global__ void __launch_bounds__(PNTHR, 1) opm_prologue_bwd_192_kernel(const PbParams p) {
   extern __shared__ __align__(128) unsigned char smem[];
   __shared__ uint8_t smask[PNTOK];
   const uint32_t sw = smem_u32(smem), sdab = sw + PWB, sx = sdab + PDAB, sy = sx + PXT;
   float* sgb = reinterpret_cast<float*>(smem + PWB + PDAB + PXT + PYT);
   float* sred = sgb + 2 * PCM;
-  const float2* sst = reinterpret_cast<const float2*>(sred + 8 * 2 * PCM);
+  const float2* sst = reinterpret_cast<const float2*>(sred + PNWARP * 2 * PCM);
   const uint32_t sst0 = smem_u32(sst);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp & 1, wn = warp >> 1;
   const int gq = lane >> 2, q = lane & 3;
-  for (int u = tid; u < 64 * PNCH; u += 256) {
+  for (int u = tid; u < 64 * PNCH; u += PNTHR) {
     const int row = u / PNCH, ch = u % PNCH;
     cp_async16(sw + swzn<PNCH>(row, ch), (row < 32 ? p.wl + row * PCM : p.wr + (row - 32) * PCM) + ch * 8);
   }
-  for (int k = tid; k < PCM; k += 256) { sgb[k] = p.lnw[k]; sgb[PCM + k] = p.lnb[k]; }
-  for (int k = tid; k < 8 * 2 * PCM; k += 256) sred[k] = 0.f;
+  for (int k = tid; k < PCM; k += PNTHR) { sgb[k] = p.lnw[k]; sgb[PCM + k] = p.lnb[k]; }
+  for (int k = tid; k < PNWARP * 2 * PCM; k += PNTHR) sred[k] = 0.f;
   int tl = blockIdx.x;
   if (tl < p.ntile) pb192_load(p, sdab, sx, sst0, tl, tid);
   cp_async_commit();
   auto fetch = [&](int tl2) -> uint32_t {
     if (tid >= PNTOK || tl2 >= p.ntile) return 0u;
-    const int s = (tl2 % p.ntile_s) * 64 + (tid >> 1), i = (tl2 / p.ntile_s) * 2 + (tid & 1);
+    const int s = (tl2 % p.ntile_s) * PSSTEP + (tid >> 1), i = (tl2 / p.ntile_s) * 2 + (tid & 1);
     if ((s >= p.S) | (i >= p.L)) return 0u;
     return p.mask == nullptr ? 1u : (uint32_t)p.mask[(long)s * p.L + i];
   };
   uint32_t mk = fetch(tl);
-  float aw[2][PCM / 32][4];
+  float aw[2][PCM / (8 * PWN)][4];
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < PCM / 32; ++nt) aw[mt][nt][0] = aw[mt][nt][1] = aw[mt][nt][2] = aw[mt][nt][3] = 0.f;
+    for (int nt = 0; nt < PCM / (8 * PWN); ++nt) aw[mt][nt][0] = aw[mt][nt][1] = aw[mt][nt][2] = aw[mt][nt][3] = 0.f;
   const int piece = lane;   // LayerNorm recompute: one token per pass, lanes 0 .. 23
 
 #pragma unroll 1
   for (; tl < p.ntile; tl += gridDim.x) {
     cp_async_wait<0>();
     __syncthreads();
-    const int s0 = (tl % p.ntile_s) * 64, i0 = (tl / p.ntile_s) * 2;
+    const int s0 = (tl % p.ntile_s) * PSSTEP, i0 = (tl / p.ntile_s) * 2;
     if (tid < PNTOK) {
       const int t = tid;
       const bool ok = mk != 0;
@@ -367,14 +398,14 @@ __global__ void __launch_bounds__(256, 1) opm_prologue_bwd_192_kernel(const PbPa
       }
     }
 #pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
+    for (int ks = 0; ks < PNTOK / 16; ++ks) {
       uint32_t af[2][4];
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) ldsm_x4_t(af[mt], sdab + swz128(16 * ks + (lane & 7) + ((lane >> 4) << 3), 4 * wm + 2 * mt + ((lane >> 3) & 1)));
 #pragma unroll
-      for (int np = 0; np < PCM / 64; ++np) {
+      for (int np = 0; np < PCM / (16 * PWN); ++np) {
         uint32_t bf[4];
-        ldsm_x4_t(bf, sy + swzn<PNCH>(16 * ks + (lane & 7) + (((lane >> 3) & 1) << 3), wn * (PCM / 32) + 2 * np + (lane >> 4)));
+        ldsm_x4_t(bf, sy + swzn<PNCH>(16 * ks + (lane & 7) + (((lane >> 3) & 1) << 3), wn * (PCM / (8 * PWN)) + 2 * np + (lane >> 4)));
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
           mma16816(aw[mt][2 * np], af[mt], bf[0], bf[1]);
@@ -384,8 +415,8 @@ __global__ void __launch_bounds__(256, 1) opm_prologue_bwd_192_kernel(const PbPa
     }
     __syncthreads();
 #pragma unroll
-    for (int it = 0; it < PNTOK * PNCH / 256; ++it) {
-      const int v = it * 256 + tid, ch = v % PNCH, t = v / PNCH;
+    for (int it = 0; it < PNTOK * PNCH / PNTHR; ++it) {
+      const int v = it * PNTHR + tid, ch = v % PNCH, t = v / PNCH;
       const int s = s0 + (t >> 1), i = i0 + (t & 1);
       if ((s < p.S) & (i < p.L)) stg128(p.dm + ((long)s * p.L + i) * PCM + ch * 8, lds128(sx + swzn<PNCH>(t, ch)));
     }
@@ -399,16 +430,16 @@ __global__ void __launch_bounds__(256, 1) opm_prologue_bwd_192_kernel(const PbPa
 #pragma unroll
   for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < PCM / 32; ++nt) {
-      const int r0 = wm * 32 + mt * 16 + gq, col = wn * (PCM / 4) + nt * 8 + 2 * q;
+    for (int nt = 0; nt < PCM / (8 * PWN); ++nt) {
+      const int r0 = wm * 32 + mt * 16 + gq, col = wn * (PCM / PWN) + nt * 8 + 2 * q;
       stg64(part + (long)r0 * PCM + col, make_float2(aw[mt][nt][0], aw[mt][nt][1]));
       stg64(part + (long)(r0 + 8) * PCM + col, make_float2(aw[mt][nt][2], aw[mt][nt][3]));
     }
   __syncthreads();
-  for (int col = tid; col < 2 * PCM; col += 256) {
+  for (int col = tid; col < 2 * PCM; col += PNTHR) {
     float a = 0.f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) a += sred[w * 2 * PCM + col];
+    for (int w = 0; w < PNWARP; ++w) a += sred[w * 2 * PCM + col];
     part[64 * PCM + col] = a;
   }
 }
@@ -489,7 +520,7 @@ void prologue_bwd_x(torch::Tensor dA, torch::Tensor dB, torch::Tensor m, torch::
   TORCH_CHECK(CM == 192, "prologue_bwd_x: d_msa 192");
   TORCH_CHECK(dA.dim() == 2 && dA.size(0) >= S && dA.size(1) == (int64_t)L * 32 && dB.sizes() == dA.sizes() && dm.sizes() == m.sizes(), "dA / dB / dm shapes");
   TORCH_CHECK(mask.numel() == 0 || (mask.is_cuda() && mask.scalar_type() == at::kByte && mask.is_contiguous() && mask.numel() == (int64_t)S * L), "mask: uint8 [S, L]");
-  const int ntile_s = (S + 63) / 64, ntile = ntile_s * ((L + 1) / 2);
+  const int ntile_s = (S + opm80x::PSSTEP - 1) / opm80x::PSSTEP, ntile = ntile_s * ((L + 1) / 2);
   const int nblk = (int)part.size(0);
   TORCH_CHECK(part.dim() == 2 && part.size(1) == 66 * CM && nblk >= 1 && nblk <= ntile, "part: [nblk <= tiles, 66 CM]");
   const at::cuda::CUDAGuard guard(m.device());
@@ -500,7 +531,7 @@ void prologue_bwd_x(torch::Tensor dA, torch::Tensor dB, torch::Tensor m, torch::
   p.ldd = dA.stride(0); p.S = S; p.L = L; p.ntile_s = ntile_s; p.ntile = ntile;
   auto st = at::cuda::getCurrentCUDAStream();
   raise_smem(opm80x::opm_prologue_bwd_192_kernel, opm80x::PSMEM);
-  opm80x::opm_prologue_bwd_192_kernel<<<nblk, 256, opm80x::PSMEM, st>>>(p);
+  opm80x::opm_prologue_bwd_192_kernel<<<nblk, opm80x::PNTHR, opm80x::PSMEM, st>>>(p);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

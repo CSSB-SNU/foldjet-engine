@@ -40,16 +40,25 @@ struct GlueParams {
 
 template <int D, int C> struct GlueCfg {
   static constexpr int HC = 8 * C, GCH = HC < 64 ? HC : 64, NG = HC / GCH, GU = GCH / 16;
+#ifdef MWE_SM120
+  static constexpr int NW = D == 64 ? 8 : (D == 192 ? 2 : 4), NTHR = NW * 32, NTOK = NW * 16, NKS = NTOK / 16;
+#else
   static constexpr int NW = D == 64 ? 8 : 4, NTHR = NW * 32, NTOK = NW * 16, NKS = NTOK / 16;
+#endif
   static constexpr int NCH = D / 8, NCG = GCH / 8;
   static constexpr int WOB = D * GCH * 2, WGB = GCH * D * 2, YB = NTOK * D * 2, GOB = NTOK * GCH * 2;
   static constexpr int SMEM = WOB + WGB + 2 * YB + 2 * GOB + 2 * D * 4;
+  static constexpr int MINB = NW == 2 ? 1 : 2;
   // warp grids of the two weight-gradient GEMMs: dWo [D x GCH] (m = d), dWg [GCH x D] (m = hc)
-  static constexpr int MTO = D / 16, NTO = GCH / 8, WMO = MTO < 4 ? MTO : 4, WNO = NW / WMO, RMO = MTO / WMO, RNO = NTO / WNO;
-  static constexpr int MTG = GCH / 16, NTG = D / 8, WMG = MTG < 4 ? MTG : 4, WNG = NW / WMG, RMG = MTG / WMG, RNG = NTG / WNG;
-  static_assert((D == 64 && NW == 8) || ((D == 128 || D == 192) && NW == 4), "d_msa");   // 192: x192_ops.cu
+  static constexpr int MTO = D / 16, NTO = GCH / 8, WMO = NW == 2 ? 2 : (MTO < 4 ? MTO : 4), WNO = NW / WMO, RMO = MTO / WMO, RNO = NTO / WNO;
+  static constexpr int MTG = GCH / 16, NTG = D / 8, WMG = NW == 2 ? 2 : (MTG < 4 ? MTG : 4), WNG = NW / WMG, RMG = MTG / WMG, RNG = NTG / WNG;
+  static_assert((D == 64 && NW == 8) || (D == 128 && NW == 4) || (D == 192 && (NW == 4 || NW == 2)), "d_msa");   // 192: x8_ops.cu
   static_assert(RNO % 2 == 0 && RNG % 2 == 0 && WMO * WNO == NW && WMG * WNG == NW, "warp grids");
+#ifdef MWE_SM120
+  static_assert(SMEM <= MWE_SMEM_MAX, "sm_86/sm_120 99 KiB shared memory");
+#else
   static_assert(SMEM <= 166912, "sm_80 shared memory");
+#endif
 };
 
 // the tile's m and dres rows, and the group's slice of o ([NTOK tokens][GCH
@@ -77,7 +86,7 @@ DEVI void gl_load(const GlueParams& p, uint32_t sym, uint32_t sdr, uint32_t sgo,
 }
 
 template <int D, int C>
-__global__ void __launch_bounds__(GlueCfg<D, C>::NTHR, 2) pwa_glue_kernel(const GlueParams p) {
+__global__ void __launch_bounds__(GlueCfg<D, C>::NTHR, GlueCfg<D, C>::MINB) pwa_glue_kernel(const GlueParams p) {
   using G = GlueCfg<D, C>;
   extern __shared__ __align__(128) unsigned char smem[];
   const uint32_t swo = smem_u32(smem), swg = swo + G::WOB, sym = swg + G::WGB, sdr = sym + G::YB, sgo = sdr + G::YB, sdg = sgo + G::GOB;

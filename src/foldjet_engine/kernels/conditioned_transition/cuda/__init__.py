@@ -1815,6 +1815,11 @@ def _prebuild_sm86(rows):
 
     yield sm80._ext.sm86
     yield adaln_sm80._ext.sm86
+    from foldjet_engine.kernels._prebuild import _kv
+
+    # the sm_86 conditioning rows at d_cond 512 (OpenDDE-v2: ``adaln/cuda/sm80/cond_ln_wide.cu``)
+    if any(r["module"] in _SM120_TOKEN and int(_kv(r["dims"]).get("d_cond", 0)) in adaln_sm80.WIDE_COND for r in rows):
+        yield adaln_sm80._wide_ext.sm86
 
 
 _B200_CORES: dict = {}

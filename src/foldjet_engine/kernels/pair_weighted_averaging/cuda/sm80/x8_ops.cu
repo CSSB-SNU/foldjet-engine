@@ -23,7 +23,11 @@
 #include "../../../_sm_count.cuh"
 
 #ifndef GO_NW
+#ifdef MWE_SM120
+#define GO_NW 3
+#else
 #define GO_NW 6
+#endif
 #endif
 
 namespace {
@@ -166,7 +170,8 @@ void gate_out(torch::Tensor m, torch::Tensor o, torch::Tensor lnw, torch::Tensor
 
 std::vector<int64_t> bwd_grids(int64_t S, int64_t L) {
   const int ntok = pwa80::GlueCfg<D, C>::NTOK;
-  return {glue_ctas((int)(L * ((S + ntok - 1) / ntok))), dgv_ctas((int)(L * ((S + 127) / 128)))};
+  const int dntok = pwa80::DgvCfg<D, C>::NTOK;
+  return {glue_ctas((int)(L * ((S + ntok - 1) / ntok))), dgv_ctas((int)(L * ((S + dntok - 1) / dntok)))};
 }
 
 void glue(torch::Tensor m, torch::Tensor dres, torch::Tensor o, torch::Tensor lnw, torch::Tensor lnb, torch::Tensor wg, torch::Tensor wo, torch::Tensor keep, torch::Tensor dO,

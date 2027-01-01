@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import torch
 
+from foldjet_engine.kernels import _msa_card as _card
+from foldjet_engine.kernels._compile import device_constant
+from foldjet_engine.kernels._nvcc import build_failed
 from foldjet_engine.kernels._streams import record_stream as _record_stream
 
 HEADS, D_HIDDEN, HC = 8, 8, 64
@@ -27,20 +30,34 @@ INFER_MAX_LEN = 8192  # pair_fwd stages the logits in its output rows past the s
 WIDTHS = ((128, 512), (192, 448))  # (d_msa, d_pair)
 
 
+@device_constant
+def _loads() -> bool:
+    try:
+        _x8()
+        if _card.small_smem():
+            from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
+
+            gemm_sm120.ext()
+    except Exception as exc:
+        build_failed("sm_80 MSAPairWeightedAveraging extra widths", exc)
+        return False
+    return True
+
+
 def supported(d_msa: int, d_pair: int, n_head: int, d_hidden: int) -> bool:
     return n_head == HEADS and d_hidden == D_HIDDEN and (d_msa, d_pair) in WIDTHS
 
 
 def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | None) -> str | None:
-    if torch.cuda.get_device_capability(msa.device) != (8, 0):
-        return "the 8 x 8 extra widths (128 / 512, 192 / 448) are served on the A100 (capability 8.0) only"
+    if torch.cuda.get_device_capability(msa.device) not in ((8, 0), (8, 6)):
+        return "the 8 x 8 extra widths (128 / 512, 192 / 448) are served on the A100 (8.0) and RTX A5000 / A6000 (8.6) only"
     training = torch.is_grad_enabled() or (module.training and module.drop_msa.p_drop > 0)
     if module.ln_msa.weight is None or module.ln_pair.weight is None or module.to_bias.weight.shape != (HEADS, pair.shape[-1]):
         return "the kernels take the affine msa / pair LayerNorms and a bias-free [n_head, d_pair] logit projection"
     if msa.shape[0] != 1 or msa.shape[1] < 1:
         return f"batch {msa.shape[0]}: one sample (batch 1) with at least one MSA row"
     length = msa.shape[2]
-    longest = TRAIN_MAX_LEN if training else INFER_MAX_LEN
+    longest = _sm().max_len(pair.shape[-1], training) if _card.small_smem() else (TRAIN_MAX_LEN if training else INFER_MAX_LEN)
     if length % 16 or length > longest or tuple(pair.shape) != (1, length, length, pair.shape[-1]):
         return (
             f"L {length}: the kernels take L a multiple of 16 up to {longest} in {'training' if training else 'inference'} and a [1, L, L, d_pair] "
@@ -50,6 +67,8 @@ def refusal(module, msa: torch.Tensor, pair: torch.Tensor, mask: torch.Tensor | 
         return "mask must be a bool [1, L] key mask"
     if 8 * msa.shape[1] * length >= 2**31:
         return f"S {msa.shape[1]} x L {length}: the head-major row index (8 S L) must fit 32 bits"
+    if not _loads():
+        return "the sm_80 MSAPairWeightedAveraging extra-widths extension failed to build"
     return None
 
 
@@ -119,6 +138,11 @@ def _expand(w: torch.Tensor, ns: int) -> torch.Tensor:
 
 def _contract(w: torch.Tensor, v: torch.Tensor, ns: int) -> torch.Tensor:
     """o = w v on the chunked head-major layout ([8 ns, L, S 8 / ns]): pwa_sm80's broadcast product (w shared by the chunks of a head)."""
+    if _card.small_smem():
+        from foldjet_engine.kernels.pair_weighted_averaging.cuda import gemm_sm120
+
+        o = gemm_sm120.contract(w, v)
+        return o if o is not None else torch.bmm(_expand(w, ns), v)
     return _sm().broadcast_bmm(w, v) if ns > 1 else torch.bmm(w, v)
 
 
