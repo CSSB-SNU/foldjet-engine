@@ -80,6 +80,16 @@ def _is_h100(x: torch.Tensor) -> bool:
     return x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0)
 
 
+def _is_sm86(x: torch.Tensor) -> bool:
+    return x.is_cuda and torch.cuda.get_device_capability(x.device) == (8, 6)
+
+
+def _mask_bias(bias: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    pair_mask = (mask[:, :, None] & mask[:, None, :])[:, None]
+    bias = bias.masked_fill(~pair_mask, _NEG_INF)
+    return bias.masked_fill(~pair_mask.any(-1, keepdim=True), 0.0).contiguous()
+
+
 class _RMSNorm(nn.RMSNorm):
     """RMSNorm returning the input's dtype (upstream ``CompiledRMSNorm``)."""
 
@@ -259,18 +269,25 @@ class RFD4AttentionBlock(BackendModule):
         why = _kernel_unsupported(s)
         if why is not None:
             return why
-        if not _is_h100(s):
-            return "the token and pair-bias kernels are built for the H100 (sm_90a)"
+        if not (_is_h100(s) or _is_sm86(s)):
+            return "the token and pair-bias kernels are built for the H100 (sm_90a) and Ampere (sm_86)"
         c = self.config
         if mask.dtype != torch.bool:
             return "mask must be bool"
         if c.token_dim != 768 or c.token_dim != 64 * c.heads or c.heads not in (12, 16) or c.pair_dim not in (256, 384):
             return "token 768, head width 64, 12 or 16 heads, pair 256 or 384"
         n = s.shape[1]
-        # the token forward (ragged tail) and the pair-bias forward take N in steps of 16; the pair-bias backward only in steps of 128
-        step = 128 if torch.is_grad_enabled() else 16
+        if _is_sm86(s):
+            from foldjet_engine.kernels.rfd4_pair_bias.triton.main import supported as pb_supported
+
+            if not pb_supported(z.to(torch.bfloat16) if z.dtype != torch.bfloat16 else z, c.heads):
+                return f"pair bias kernel: pair {tuple(z.shape)}, {c.heads} heads"
+            step = 64 if torch.is_grad_enabled() else 16
+        else:
+            # the token forward (ragged tail) and the pair-bias forward take N in steps of 16; the pair-bias backward only in steps of 128
+            step = 128 if torch.is_grad_enabled() else 16
         if n % step or n > 512:
-            return f"N {n}: a multiple of {step} (training 128, inference 16), at most 512"
+            return f"N {n}: a multiple of {step} (training {64 if _is_sm86(s) else 128}, inference 16), at most 512"
         return None
 
     def cuda_cond_params(self):
@@ -297,11 +314,17 @@ class RFD4AttentionBlock(BackendModule):
         )  # fmt: skip
 
     def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import attn_bias
         from foldjet_engine.kernels.rfd4_token.cuda import ops
 
         mha = self.mhba.mha
-        bias = attn_bias(z.to(torch.bfloat16), mask, mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training)
+        if _is_sm86(s):
+            from foldjet_engine.kernels.rfd4_pair_bias.triton.main import pair_bias
+
+            bias = _mask_bias(pair_bias(z.to(torch.bfloat16), mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training), mask)
+        else:
+            from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import attn_bias
+
+            bias = attn_bias(z.to(torch.bfloat16), mask, mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training)
         mods = ops.cond_mods([self.cuda_cond_params()], cond, self.config.eps)[0]
         return self.cuda_block(s.to(torch.bfloat16), bias, mods, mask)
 
@@ -445,9 +468,9 @@ class RFD4PairUpdate(BackendModule):
         why = self._supports_triton(s, z, mask)
         if why is not None:
             return why
-        if not _is_h100(s):
-            return "the PairTransition kernels are built for the H100 (sm_90a)"
-        if z.shape[-1] % 128 or z.shape[-1] > 512:
+        if not (_is_h100(s) or _is_sm86(s)):
+            return "the PairTransition kernels are built for the H100 (sm_90a) and Ampere (sm_86)"
+        if _is_h100(s) and (z.shape[-1] % 128 or z.shape[-1] > 512):
             return f"pair width {z.shape[-1]}"
         return None
 
@@ -472,6 +495,21 @@ class RFD4PairUpdate(BackendModule):
         return lin(ln(s * mask[..., None]))
 
     def _forward_cuda(self, s: torch.Tensor, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if _is_sm86(s):
+            from foldjet_engine.kernels.rfd4_pair_transition.triton.main import pair_transition as triton_pair_transition
+            from foldjet_engine.kernels.rfd4_pair_write.cuda import ops as write
+
+            z = z.to(torch.bfloat16)
+            pp = self._pair_projection(s, mask)
+            ok = write.serves(z, pp, mask) if torch.is_grad_enabled() else write.serves_inference(z, pp, mask)
+            if ok:
+                z, pair_mask = write.pair_write(z, pp, mask), (mask[:, None, :] & mask[:, :, None])
+            else:
+                z, pair_mask = self._write(s, z, mask)
+            z = self._both_trimuls(z.to(torch.bfloat16), mask)
+            t = self.transition_out
+            return triton_pair_transition(z, pair_mask, t.layer_norm.weight, t.layer_norm.bias, t.linear_1.weight, t.linear_1.bias,
+                                          t.linear_2.weight, t.linear_2.bias, t.layer_norm.eps)  # fmt: skip
         from foldjet_engine.kernels.rfd4_pair_transition.cuda.ops import pair_transition
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_pairwrite as pairwrite
 
@@ -601,11 +639,23 @@ class RFD4Trunk(BackendModule):
         return self.transformer_layers[0]._supports_cuda(s, z, cond, mask)
 
     def _forward_cuda(self, s, z, cond, mask):
-        from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import shared_bias
         from foldjet_engine.kernels.rfd4_token.cuda import ops
 
         blocks = list(self.transformer_layers)
         s, z = s.to(torch.bfloat16), z.to(torch.bfloat16)
+        if _is_sm86(s):
+            from foldjet_engine.kernels.rfd4_pair_bias.triton.main import pair_bias
+
+            mods = ops.cond_mods([b.cuda_cond_params() for b in blocks], cond, self.config.eps)
+            for i, block in enumerate(blocks):
+                mha = block.mhba.mha
+                bias = _mask_bias(pair_bias(z, mha.pair_norm.weight, mha.to_bias.weight, mha.pair_norm.eps, self.training), mask)
+                s = block.cuda_block(s, bias, mods[i], mask)
+                pair = self._pair_after(i)
+                if pair is not None:
+                    z = pair(s, z, mask)
+            return s, z
+        from foldjet_engine.kernels.rfd4_pair_bias.cuda.attn_ops import shared_bias
         # one fp32 pair mask for every pair update of this pass (the pair transitions read fp32): not one bool and one fp32 per update
         pair_mask = (mask[:, None, :] & mask[:, :, None]).float() if mask.dtype == torch.bool else None
         pairs = [p for p in self.pair_update_layers if p is not None]

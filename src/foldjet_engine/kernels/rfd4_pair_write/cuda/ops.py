@@ -10,22 +10,35 @@ import torch
 _dir = Path(__file__).parent
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    return load_extension(name="rfd4_pair_write_sm90", sources=[str(_dir / "pair_write.cu")], verbose=False,
-                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
+    return load_extension(name=f"rfd4_pair_write_{arch}", sources=[str(_dir / "pair_write.cu")], verbose=False,
+                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                           "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-U__CUDA_NO_HALF_OPERATORS__",
                                                           "-U__CUDA_NO_HALF_CONVERSIONS__", "-lineinfo"]),
                           extra_cflags=["-std=c++17", "-O3"])
 
 
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
+
+
 def serves_inference(z: torch.Tensor, pp: torch.Tensor, mask: torch.Tensor) -> bool:
     """The forward alone (no autograd): any N, which its row-flat kernel takes (``serves`` adds the backward's column tile)."""
-    if not (z.is_cuda and torch.cuda.get_device_capability(z.device) == (9, 0)):
+    if not (z.is_cuda and torch.cuda.get_device_capability(z.device) in ((9, 0), (8, 6))):
         return False
     if z.dtype != torch.bfloat16 or pp.dtype != torch.bfloat16 or mask.dtype != torch.bool or z.ndim != 4:
         return False
@@ -36,8 +49,8 @@ def serves_inference(z: torch.Tensor, pp: torch.Tensor, mask: torch.Tensor) -> b
 
 def serves(z: torch.Tensor, pp: torch.Tensor, mask: torch.Tensor) -> bool:
     """bf16 z [B, N, N, D] (D a multiple of 8, at most 384 lanes x 8; N a multiple of the backward's 64-column tile), pp [B, N, 2D]
-    bf16, a bool [B, N] mask, all contiguous on an H100."""
-    if not (z.is_cuda and torch.cuda.get_device_capability(z.device) == (9, 0)):
+    bf16, a bool [B, N] mask, all contiguous on H100 / sm_86."""
+    if not (z.is_cuda and torch.cuda.get_device_capability(z.device) in ((9, 0), (8, 6))):
         return False
     if z.dtype != torch.bfloat16 or pp.dtype != torch.bfloat16 or mask.dtype != torch.bool or z.ndim != 4:
         return False

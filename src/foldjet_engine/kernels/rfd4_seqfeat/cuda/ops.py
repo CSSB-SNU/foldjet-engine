@@ -29,23 +29,36 @@ class Segments(NamedTuple):
     gs: list[float]
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    return load_extension(name="rfd4_seqfeat_sm90", sources=[str(_dir / "seqfeat.cu")], verbose=False,
-                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
+    return load_extension(name=f"rfd4_seqfeat_{arch}", sources=[str(_dir / "seqfeat.cu")], verbose=False,
+                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                           "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-U__CUDA_NO_HALF_OPERATORS__",
                                                           "-U__CUDA_NO_HALF_CONVERSIONS__", "-lineinfo"]),
                           extra_cflags=["-std=c++17", "-O3"])
 
 
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
+
+
 def supported(device: torch.device) -> str | None:
     """None when the kernels serve ``device``, else the reason."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
-        return "H100 (sm_90) only"
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in ((9, 0), (8, 6)):
+        return "H100 (sm_90) or Ampere (sm_86) only"
     return None
 
 

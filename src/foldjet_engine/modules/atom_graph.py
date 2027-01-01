@@ -15,7 +15,7 @@ def knn_graph(x, amask, bonded, k: int):
 
 
 def atom_pair_features(*args, backend: str = "auto", **kwargs):
-    """backend "auto": the CUDA kernel on H100 (sm90) for the K = 32 / 64-feature shapes, else Triton; "cuda" / "triton" force one."""
+    """backend "auto": the CUDA kernel on H100 (sm90) and Ampere (sm86) for the K = 32 / 64-feature shapes, else Triton; "cuda" / "triton" force one."""
     if backend in ("auto", "cuda"):
         from foldjet_engine.kernels.atom_graph.cuda import pair_supported
 

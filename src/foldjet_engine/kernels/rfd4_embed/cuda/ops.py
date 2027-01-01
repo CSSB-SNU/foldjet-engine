@@ -26,28 +26,44 @@ class PairFeatures(NamedTuple):
     limits: list[float]
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    return load_extension(name="rfd4_embed_sm90", sources=[str(_dir / "embed.cu")], verbose=False,
-                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
+    return load_extension(name=f"rfd4_embed_{arch}", sources=[str(_dir / "embed.cu")], verbose=False,
+                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                           "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-U__CUDA_NO_HALF_OPERATORS__",
                                                           "-U__CUDA_NO_HALF_CONVERSIONS__", "-lineinfo"]),
                           extra_cflags=["-std=c++17", "-O3"])
 
 
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
+
+
 def supported(weight: torch.Tensor, mask: torch.Tensor) -> str | None:
     """None when :func:`pair_embed` serves this Linear weight [H, K] and mask [B, N], else the reason."""
-    if not (weight.is_cuda and torch.cuda.get_device_capability(weight.device) == (9, 0)):
-        return "H100 (sm_90) only"
+    if not (weight.is_cuda and torch.cuda.get_device_capability(weight.device) in ((9, 0), (8, 6))):
+        return "H100 (sm_90) or Ampere (sm_86) only"
     h, k = weight.shape
     if h not in (128, 256, 384):
         return f"pair width {h}: 128, 256 or 384"
     # the kernels keep the [K, H] bf16 weight in shared memory (the backward also an [8, H] fp32 reduce tile)
-    if k > 128 or k * h * 2 + 8 * h * 4 + 16 > 227 * 1024:
+    max_smem = getattr(torch.cuda.get_device_properties(weight.device), "shared_memory_per_block_optin", 0)
+    if not max_smem:
+        max_smem = 99 * 1024 if torch.cuda.get_device_capability(weight.device) == (8, 6) else 227 * 1024
+    if k > 128 or k * h * 2 + 8 * h * 4 + 16 > max_smem:
         return f"{k} feature channels at width {h}"
     if weight.dtype != torch.float32 or mask.dtype != torch.bool:
         return "fp32 weight, bool mask"

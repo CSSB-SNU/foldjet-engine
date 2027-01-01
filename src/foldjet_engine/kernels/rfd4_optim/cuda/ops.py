@@ -11,22 +11,35 @@ _dir = Path(__file__).parent
 CHUNK = 4096  # elements per block of the Adam kernel (ADAM_CHUNK in optim.cu)
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    return load_extension(name="rfd4_optim_sm90", sources=[str(_dir / "optim.cu")], verbose=False,
-                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
+    return load_extension(name=f"rfd4_optim_{arch}", sources=[str(_dir / "optim.cu")], verbose=False,
+                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-lineinfo"]),
                           extra_cflags=["-std=c++17", "-O3"], extra_ldflags=["-lcublasLt"])
+
+
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
 
 
 def supported(parameters: list[torch.Tensor]) -> str | None:
     """None when the fused Muon pieces serve these same-shape parameters, else the reason."""
     p0 = parameters[0]
-    if not (p0.is_cuda and torch.cuda.get_device_capability(p0.device) == (9, 0)):
-        return "H100 (sm_90) only"
+    if not (p0.is_cuda and torch.cuda.get_device_capability(p0.device) in ((9, 0), (8, 6))):
+        return "H100 (sm_90) or Ampere (sm_86) only"
     for p in parameters:
         if p.dtype != torch.float32 or p.dim() != 2 or not p.is_contiguous() or p.numel() % 4 or p.data_ptr() % 16:
             return "fp32 contiguous 2-D parameters, numel % 4 == 0, 16-byte aligned"
@@ -34,9 +47,9 @@ def supported(parameters: list[torch.Tensor]) -> str | None:
 
 
 def adam_supported(tensors: list[torch.Tensor]) -> str | None:
-    """None when :func:`adam` serves these tensors (fp32, contiguous, on an H100)."""
-    if not (tensors[0].is_cuda and torch.cuda.get_device_capability(tensors[0].device) == (9, 0)):
-        return "H100 (sm_90) only"
+    """None when :func:`adam` serves these tensors (fp32, contiguous, on H100 / sm_86)."""
+    if not (tensors[0].is_cuda and torch.cuda.get_device_capability(tensors[0].device) in ((9, 0), (8, 6))):
+        return "H100 (sm_90) or Ampere (sm_86) only"
     if any(t.dtype != torch.float32 or not t.is_contiguous() for t in tensors):
         return "fp32 contiguous tensors only"
     return None

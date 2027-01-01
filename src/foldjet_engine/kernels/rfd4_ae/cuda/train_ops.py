@@ -30,23 +30,36 @@ from foldjet_engine.kernels.rfd4_token.cuda import ops as tok
 _dir = Path(__file__).parent
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0")
-    return load_extension(name="rfd4_aet_sm90", sources=[str(_dir / "aet.cu")], verbose=False,
-                extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "--expt-relaxed-constexpr",
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.6" if arch == "sm86" else "9.0")
+    return load_extension(name=f"rfd4_aet_{arch}", sources=[str(_dir / "aet.cu")], verbose=False,
+                extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "--expt-relaxed-constexpr",
                                                 "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                 "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-lineinfo"]),
                 extra_cflags=["-std=c++17", "-O3"])
 
 
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
+
+
 def supported(x: torch.Tensor, cond: torch.Tensor, heads: int, dim_head: int) -> str | None:
     """None when :class:`AEBlock` serves the call, else the reason."""
-    if not (x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0)):
-        return "H100 (sm_90) only"
+    if not (x.is_cuda and torch.cuda.get_device_capability(x.device) in ((9, 0), (8, 6))):
+        return "H100 (sm_90) or Ampere (sm_86) only"
     if x.dim() != 3 or x.shape[-1] != 768:
         return "token width 768 only (row kernels)"
     if cond.dim() != 3 or cond.shape[-1] != 128 or cond.shape[:2] != x.shape[:2]:

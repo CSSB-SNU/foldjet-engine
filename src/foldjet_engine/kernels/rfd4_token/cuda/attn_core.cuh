@@ -72,6 +72,20 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
   static_assert(NB % KS == 0, "key split");
   const int w = (threadIdx.x >> 5) & 3, kh = threadIdx.x >> 7, l = threadIdx.x & 31;
   extern __shared__ __align__(1024) uint8_t sm[];
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + STAGES * 8192;
+  const size_t rb = (size_t)b * N;
+  load_tile<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D);
+  load_tile<128 * KS>(sK, QK + rb * 2 * D + D + h * 64, 2 * D);
+  load_tile<128 * KS>(sV, P + rb * 4 * D + 2 * D + h * 64, 4 * D);
+  cp_commit();
+  if constexpr (NB > 1) {
+    load_tile<128 * KS>(sK + 8192, QK + (rb + 64) * 2 * D + D + h * 64, 2 * D);
+    load_tile<128 * KS>(sV + 8192, P + (rb + 64) * 4 * D + 2 * D + h * 64, 4 * D);
+    cp_commit();
+  }
+#else
   const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + NB * 8192;
   const size_t rb = (size_t)b * N;
   load_tile<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D);
@@ -81,6 +95,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
     load_tile<128 * KS>(sV + j * 8192, P + (rb + j * 64) * 4 * D + 2 * D + h * 64, 4 * D);
     cp_commit();
   }
+#endif
   const int q0 = qt * 64 + w * 16 + (l >> 2);            // this thread's rows q0, q0 + 8
   const BT* brow = bias + (((size_t)b * H + h) * N + q0) * N + (l & 3) * 2;
   float mx[2] = {-1e30f, -1e30f}, ls[2] = {0.f, 0.f}, acc[8][4];
@@ -90,6 +105,11 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 #pragma unroll
   for (int it = 0; it < NB / KS; it++) {
     const int j = it * KS + kh;
+#ifdef RFD4_SM86
+    const int st = j & 1;
+#else
+    const int st = j;
+#endif
     using BP = typename BiasPair<BT>::type;
     BP bb[8][2];
 #pragma unroll
@@ -97,7 +117,11 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
       bb[nt][0] = __ldg(reinterpret_cast<const BP*>(brow + j * 64 + nt * 8));
       bb[nt][1] = __ldg(reinterpret_cast<const BP*>(brow + 8 * N + j * 64 + nt * 8));
     }
+#ifdef RFD4_SM86
+    if (j + 1 < NB) cp_wait<1>(); else cp_wait<0>();
+#else
     cp_wait_dyn(NB - KS * (it + 1));
+#endif
     __syncthreads();
     if (it == 0) {
 #pragma unroll
@@ -111,7 +135,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 #pragma unroll
       for (int np = 0; np < 4; np++) {
         uint32_t bf[4];
-        ldb_nk(bf, sK + j * 8192, np * 16, kk * 16);
+        ldb_nk(bf, sK + st * 8192, np * 16, kk * 16);
         mma(s[2 * np], qf[kk], bf[0], bf[1]);
         mma(s[2 * np + 1], qf[kk], bf[2], bf[3]);
       }
@@ -148,11 +172,19 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd(const bf16* __restrict__ 
 #pragma unroll
       for (int dp = 0; dp < 4; dp++) {
         uint32_t bf[4];
-        ldb_kn(bf, sV + j * 8192, kk * 16, dp * 16);
+        ldb_kn(bf, sV + st * 8192, kk * 16, dp * 16);
         mma(acc[2 * dp], a, bf[0], bf[1]);
         mma(acc[2 * dp + 1], a, bf[2], bf[3]);
       }
     }
+#ifdef RFD4_SM86
+    if (j + 2 < NB) {
+      __syncthreads();
+      load_tile<128 * KS>(sK + st * 8192, QK + (rb + (j + 2) * 64) * 2 * D + D + h * 64, 2 * D);
+      load_tile<128 * KS>(sV + st * 8192, P + (rb + (j + 2) * 64) * 4 * D + 2 * D + h * 64, 4 * D);
+      cp_commit();
+    }
+#endif
   }
   if (KS == 2) {          // merge the key halves: the upper warps hand (m, l, acc) to the lower ones
     float* mg = reinterpret_cast<float*>(sm + 8192 + 2 * NB * 8192) + (w * 32 + l) * 36;

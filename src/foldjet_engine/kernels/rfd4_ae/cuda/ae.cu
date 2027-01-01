@@ -282,6 +282,20 @@ __global__ void __launch_bounds__(128 * KS) k_ae_attn(const bf16* __restrict__ Q
   const int qt = blockIdx.x, h = blockIdx.y, b = blockIdx.z, D = H * 64;
   const int w = (threadIdx.x >> 5) & 3, kh = threadIdx.x >> 7, l = threadIdx.x & 31;
   extern __shared__ __align__(1024) uint8_t sm[];
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + STAGES * 8192;
+  const size_t rb = (size_t)b * N;
+  load_tile<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D);
+  load_tile<128 * KS>(sK, QK + rb * 2 * D + D + h * 64, 2 * D);
+  load_tile<128 * KS>(sV, P + rb * 4 * D + 2 * D + h * 64, 4 * D);
+  cp_commit();
+  if constexpr (NB > 1) {
+    load_tile<128 * KS>(sK + 8192, QK + (rb + 64) * 2 * D + D + h * 64, 2 * D);
+    load_tile<128 * KS>(sV + 8192, P + (rb + 64) * 4 * D + 2 * D + h * 64, 4 * D);
+    cp_commit();
+  }
+#else
   const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + NB * 8192;
   const size_t rb = (size_t)b * N;
   load_tile<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D);
@@ -291,6 +305,7 @@ __global__ void __launch_bounds__(128 * KS) k_ae_attn(const bf16* __restrict__ Q
     load_tile<128 * KS>(sV + j * 8192, P + (rb + j * 64) * 4 * D + 2 * D + h * 64, 4 * D);
     cp_commit();
   }
+#endif
   const int q0 = qt * 64 + w * 16 + (l >> 2);            // this thread's rows q0, q0 + 8
   const uint8_t* mrow = mask + rb + (l & 3) * 2;
   // every global load up front (their latency hides under the K / V tile loads): this thread's key-mask bytes of its key blocks as one
@@ -322,12 +337,21 @@ __global__ void __launch_bounds__(128 * KS) k_ae_attn(const bf16* __restrict__ Q
 #pragma unroll
   for (int it = 0; it < NB / KS; it++) {
     const int j = it * KS + kh;
+#ifdef RFD4_SM86
+    const int st = j & 1;
+#else
+    const int st = j;
+#endif
     float kb[8][2];
 #pragma unroll
     for (int nt = 0; nt < 8; nt++) {
       kb[nt][0] = (mbits[it] >> (2 * nt) & 1u) ? 0.f : NEG; kb[nt][1] = (mbits[it] >> (2 * nt + 1) & 1u) ? 0.f : NEG;
     }
+#ifdef RFD4_SM86
+    if (j + 1 < NB) cp_wait<1>(); else cp_wait<0>();
+#else
     cp_wait_dyn(NB - KS * (it + 1));
+#endif
     __syncthreads();
     if (it == 0) {
 #pragma unroll
@@ -341,7 +365,7 @@ __global__ void __launch_bounds__(128 * KS) k_ae_attn(const bf16* __restrict__ Q
 #pragma unroll
       for (int np = 0; np < 4; np++) {
         uint32_t bf[4];
-        ldb_nk(bf, sK + j * 8192, np * 16, kk * 16);
+        ldb_nk(bf, sK + st * 8192, np * 16, kk * 16);
         mma(s[2 * np], qf[kk], bf[0], bf[1]);
         mma(s[2 * np + 1], qf[kk], bf[2], bf[3]);
       }
@@ -377,11 +401,19 @@ __global__ void __launch_bounds__(128 * KS) k_ae_attn(const bf16* __restrict__ Q
 #pragma unroll
       for (int dp = 0; dp < 4; dp++) {
         uint32_t bf[4];
-        ldb_kn(bf, sV + j * 8192, kk * 16, dp * 16);
+        ldb_kn(bf, sV + st * 8192, kk * 16, dp * 16);
         mma(acc[2 * dp], a, bf[0], bf[1]);
         mma(acc[2 * dp + 1], a, bf[2], bf[3]);
       }
     }
+#ifdef RFD4_SM86
+    if (j + 2 < NB) {
+      __syncthreads();
+      load_tile<128 * KS>(sK + st * 8192, QK + (rb + (j + 2) * 64) * 2 * D + D + h * 64, 2 * D);
+      load_tile<128 * KS>(sV + st * 8192, P + (rb + (j + 2) * 64) * 4 * D + 2 * D + h * 64, 4 * D);
+      cp_commit();
+    }
+#endif
   }
   if (KS > 1) {           // merge the key groups: groups 1.. hand (m, l, acc) to group 0, which adds them in group order
     float* mg = reinterpret_cast<float*>(sm + 8192 + 2 * NB * 8192);
@@ -479,15 +511,22 @@ void cond_ln(at::Tensor cond, at::Tensor wc, at::Tensor bc, at::Tensor chs, doub
 }
 template <int NB, int KS>
 static void attn_launch(at::Tensor QK, at::Tensor P, at::Tensor mask, at::Tensor OG, int B, int H) {
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const int smem = 8192 + 2 * STAGES * 8192;
+#else
   const int smem = 8192 + 2 * NB * 8192 + (KS - 1) * 4 * 32 * 36 * 4;
+#endif
   auto k = k_ae_attn<NB, KS>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   k<<<dim3(NB, H, B), 128 * KS, smem, S()>>>(CBF(QK), CBF(P), U8(mask), BF(OG), H, 0.125f * LOG2E);
 }
 template <int NB>
 static void attn_nb(at::Tensor QK, at::Tensor P, at::Tensor mask, at::Tensor OG, int B, int H, int ks) {
+#ifndef RFD4_SM86
   if constexpr (NB % 4 == 0) { if (ks == 4) { attn_launch<NB, 4>(QK, P, mask, OG, B, H); return; } }
   if constexpr (NB % 2 == 0) { if (ks >= 2) { attn_launch<NB, 2>(QK, P, mask, OG, B, H); return; } }
+#endif
   attn_launch<NB, 1>(QK, P, mask, OG, B, H);
 }
 // ks: key groups per CTA (1, 2, 4; reduced to what divides N / 64)

@@ -775,7 +775,12 @@ void cast_seg(std::vector<c10::optional<at::Tensor>> src, std::vector<int64_t> n
 
 template <int NB, bool SAVE, int KS, class BT>
 static void fwd_launch_t(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Tensor OG, at::Tensor lse, int B, int H) {
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const int smem = 8192 + 2 * STAGES * 8192;
+#else
   const int smem = 8192 + 2 * NB * 8192 + (KS == 2 ? 4 * 32 * 36 * 4 : 0);
+#endif
   auto k = k_attn_fwd<NB, SAVE, KS, BT>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   k<<<dim3(NB, H, B), 128 * KS, smem, S()>>>(CBF(QK), CBF(P), reinterpret_cast<const BT*>(bias.data_ptr()), SAVE ? BF(O) : nullptr, BF(OG),
@@ -788,12 +793,14 @@ static void fwd_launch(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor 
 }
 template <int NB>
 static void fwd_nb(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor O, at::Tensor OG, at::Tensor lse, int B, int H, bool save, int ks) {
+#ifndef RFD4_SM86
   if constexpr (NB % 2 == 0) {
     if (ks == 2) {
       if (save) fwd_launch<NB, true, 2>(QK, P, bias, O, OG, lse, B, H); else fwd_launch<NB, false, 2>(QK, P, bias, O, OG, lse, B, H);
       return;
     }
   }
+#endif
   if (save) fwd_launch<NB, true, 1>(QK, P, bias, O, OG, lse, B, H); else fwd_launch<NB, false, 1>(QK, P, bias, O, OG, lse, B, H);
 }
 // ks: key splits of the forward core (1, or 2 when N / 64 is even)

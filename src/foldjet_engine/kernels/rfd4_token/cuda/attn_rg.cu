@@ -42,6 +42,20 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
   static_assert(NB % KS == 0, "key split");
   const int w = (threadIdx.x >> 5) & 3, kh = threadIdx.x >> 7, l = threadIdx.x & 31;
   extern __shared__ __align__(1024) uint8_t sm[];
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + STAGES * 8192;
+  const size_t rb = (size_t)b * N;
+  load_tile_rg<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D, qt * 64, N);
+  load_tile_rg<128 * KS>(sK, QK + rb * 2 * D + D + h * 64, 2 * D, 0, N);
+  load_tile_rg<128 * KS>(sV, P + rb * 4 * D + 2 * D + h * 64, 4 * D, 0, N);
+  cp_commit();
+  if constexpr (NB > 1) {
+    load_tile_rg<128 * KS>(sK + 8192, QK + (rb + 64) * 2 * D + D + h * 64, 2 * D, 64, N);
+    load_tile_rg<128 * KS>(sV + 8192, P + (rb + 64) * 4 * D + 2 * D + h * 64, 4 * D, 64, N);
+    cp_commit();
+  }
+#else
   const uint32_t sQ = smem_u32(sm), sK = sQ + 8192, sV = sK + NB * 8192;
   const size_t rb = (size_t)b * N;
   load_tile_rg<128 * KS>(sQ, QK + (rb + qt * 64) * 2 * D + h * 64, 2 * D, qt * 64, N);
@@ -51,6 +65,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
     load_tile_rg<128 * KS>(sV + j * 8192, P + (rb + j * 64) * 4 * D + 2 * D + h * 64, 4 * D, j * 64, N);
     cp_commit();
   }
+#endif
   const int q0 = qt * 64 + w * 16 + (l >> 2);            // this thread's rows q0, q0 + 8
   const bool qv0 = q0 < N, qv1 = q0 + 8 < N;
   const BT* brow = bias + (((size_t)b * H + h) * N + (qv0 ? q0 : 0)) * N + (l & 3) * 2;
@@ -62,6 +77,11 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
 #pragma unroll
   for (int it = 0; it < NB / KS; it++) {
     const int j = it * KS + kh;
+#ifdef RFD4_SM86
+    const int st = j & 1;
+#else
+    const int st = j;
+#endif
     using BP = typename BiasPair<BT>::type;
     BP bb[8][2];
 #pragma unroll
@@ -74,7 +94,11 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
         bb[nt][0] = BP{}; bb[nt][1] = BP{};
       }
     }
+#ifdef RFD4_SM86
+    if (j + 1 < NB) cp_wait<1>(); else cp_wait<0>();
+#else
     cp_wait_dyn(NB - KS * (it + 1));
+#endif
     __syncthreads();
     if (it == 0) {
 #pragma unroll
@@ -88,7 +112,7 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
 #pragma unroll
       for (int np = 0; np < 4; np++) {
         uint32_t bf[4];
-        ldb_nk(bf, sK + j * 8192, np * 16, kk * 16);
+        ldb_nk(bf, sK + st * 8192, np * 16, kk * 16);
         mma(s[2 * np], qf[kk], bf[0], bf[1]);
         mma(s[2 * np + 1], qf[kk], bf[2], bf[3]);
       }
@@ -126,11 +150,19 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
 #pragma unroll
       for (int dp = 0; dp < 4; dp++) {
         uint32_t bf[4];
-        ldb_kn(bf, sV + j * 8192, kk * 16, dp * 16);
+        ldb_kn(bf, sV + st * 8192, kk * 16, dp * 16);
         mma(acc[2 * dp], a, bf[0], bf[1]);
         mma(acc[2 * dp + 1], a, bf[2], bf[3]);
       }
     }
+#ifdef RFD4_SM86
+    if (j + 2 < NB) {
+      __syncthreads();
+      load_tile_rg<128 * KS>(sK + st * 8192, QK + (rb + (j + 2) * 64) * 2 * D + D + h * 64, 2 * D, (j + 2) * 64, N);
+      load_tile_rg<128 * KS>(sV + st * 8192, P + (rb + (j + 2) * 64) * 4 * D + 2 * D + h * 64, 4 * D, (j + 2) * 64, N);
+      cp_commit();
+    }
+#endif
   }
   if (KS == 2) {          // merge the key halves: the upper warps hand (m, l, acc) to the lower ones
     float* mg = reinterpret_cast<float*>(sm + 8192 + 2 * NB * 8192) + (w * 32 + l) * 36;
@@ -179,7 +211,12 @@ __global__ void __launch_bounds__(128 * KS) k_attn_fwd_rg(const bf16* __restrict
 
 template <int NB, int KS, class BT>
 static void launch(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor OG, int B, int H, int N) {
+#ifdef RFD4_SM86
+  constexpr int STAGES = NB < 2 ? NB : 2;
+  const int smem = 8192 + 2 * STAGES * 8192;
+#else
   const int smem = 8192 + 2 * NB * 8192 + (KS == 2 ? 4 * 32 * 36 * 4 : 0);
+#endif
   auto k = k_attn_fwd_rg<NB, KS, BT>;
   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   k<<<dim3(NB, H, B), 128 * KS, smem, S()>>>(CBF(QK), CBF(P), reinterpret_cast<const BT*>(bias.data_ptr()), BF(OG), N, H, 0.125f * LOG2E);
@@ -191,9 +228,11 @@ static void launch_t(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor OG
 }
 template <int NB>
 static void launch_nb(at::Tensor QK, at::Tensor P, at::Tensor bias, at::Tensor OG, int B, int H, int N, int ks) {
+#ifndef RFD4_SM86
   if constexpr (NB % 2 == 0) {
     if (ks == 2) { launch_t<NB, 2>(QK, P, bias, OG, B, H, N); return; }
   }
+#endif
   launch_t<NB, 1>(QK, P, bias, OG, B, H, N);
 }
 // N a multiple of 16, at most 512; ks: key splits (1, or 2 when ceil(N / 64) is even)

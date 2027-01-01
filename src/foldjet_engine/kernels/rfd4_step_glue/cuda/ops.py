@@ -14,21 +14,34 @@ import torch.nn.functional as F
 _dir = Path(__file__).parent
 
 
+_ARCH = {"sm90": "90a", "sm86": "86"}
+
+
+def _default_arch() -> str:
+    from foldjet_engine.kernels._sm120 import building_sm86
+
+    return "sm86" if building_sm86() else "sm90"
+
+
 @functools.lru_cache(maxsize=None)
-def ext():
+def _ext_for(arch: str):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, expand_flags, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    return load_extension(name="rfd4_step_glue_sm90", sources=[str(_dir / "step_glue.cu")], verbose=False,
-                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes("90a"), "-fmad=false",
+    return load_extension(name=f"rfd4_step_glue_{arch}", sources=[str(_dir / "step_glue.cu")], verbose=False,
+                          extra_cuda_cflags=expand_flags([*host_flags(), "-std=c++17", "-O3", *gencodes(_ARCH[arch]), "-fmad=false",
                                                           "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_BFLOAT16_OPERATORS__",
                                                           "-U__CUDA_NO_BFLOAT162_OPERATORS__", "-lineinfo"]),
                           extra_cflags=["-std=c++17", "-O3"])
 
 
+def ext(arch: str | None = None):
+    return _ext_for(_default_arch() if arch is None else arch)
+
+
 def serves(x: torch.Tensor, w: torch.Tensor) -> bool:
-    """x bf16 [..., D] contiguous on an H100 (D a multiple of 8, at most 4096), w bf16 [D]."""
-    return (x.is_cuda and torch.cuda.get_device_capability(x.device) == (9, 0) and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
+    """x bf16 [..., D] contiguous on H100 / sm_86 (D a multiple of 8, at most 4096), w bf16 [D]."""
+    return (x.is_cuda and torch.cuda.get_device_capability(x.device) in ((9, 0), (8, 6)) and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
             and x.is_contiguous() and w.is_contiguous() and x.shape[-1] % 8 == 0 and x.shape[-1] <= 4096 and w.numel() == x.shape[-1])
 
 
@@ -69,8 +82,8 @@ def reference_recycle_norm(x, w, *, eps: float = 1e-5):
 # ---------------------------------------------------------------------------------------------------------------------------------
 # the statements of the step outside the trunk graph (one launch before it, one after it)
 def serves_step(x_ca: torch.Tensor, x_ll: torch.Tensor, seq: torch.Tensor, cond: torch.Tensor, pair: torch.Tensor) -> bool:
-    """H100; x_ca fp32 [1, L, 3], x_ll fp32 [1, L, 32] (contiguous); the bf16 feature buffers' widths: seq >= 35, cond >= 512, pair >= 30."""
-    return (x_ca.is_cuda and torch.cuda.get_device_capability(x_ca.device) == (9, 0) and x_ca.dtype == x_ll.dtype == torch.float32
+    """H100 / sm_86; x_ca fp32 [1, L, 3], x_ll fp32 [1, L, 32] (contiguous); the bf16 feature buffers' widths: seq >= 35, cond >= 512, pair >= 30."""
+    return (x_ca.is_cuda and torch.cuda.get_device_capability(x_ca.device) in ((9, 0), (8, 6)) and x_ca.dtype == x_ll.dtype == torch.float32
             and x_ca.is_contiguous() and x_ll.is_contiguous() and x_ca.shape[0] == 1 and seq.dtype == cond.dtype == pair.dtype == torch.bfloat16
             and seq.shape[-1] >= 35 and cond.shape[-1] >= 512 and pair.shape[-1] >= 30
             and seq.is_contiguous() and cond.is_contiguous() and pair.is_contiguous())

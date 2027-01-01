@@ -431,6 +431,8 @@ std::vector<at::Tensor> pair_fwd(std::vector<at::Tensor> srcs, std::vector<int64
   TORCH_CHECK((K * H) % 8 == 0);
   auto wt = at::empty({K, H}, W.options().dtype(at::kBFloat16));
   const size_t smem = (size_t)K * H * 2;
+  const size_t max_smem = (size_t)at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin;
+  TORCH_CHECK(smem <= max_smem, "pair embedding forward: ", K, " feature channels need ", smem, " bytes of shared memory (max ", max_smem, ")");
   auto s = at::cuda::getCurrentCUDAStream();
   k_wt<<<dim3((unsigned)((K + 31) / 32), (unsigned)((H + 31) / 32)), dim3(32, 8), 0, s>>>(W.data_ptr<float>(), (int)H, (int)K,
                                                                                        reinterpret_cast<bf16*>(wt.data_ptr()));
@@ -461,7 +463,8 @@ std::vector<at::Tensor> pair_bwd(std::vector<at::Tensor> srcs, std::vector<int64
   auto s = at::cuda::getCurrentCUDAStream();
   DISPATCH_CH(H, {
     const size_t smem = ((size_t)K * H * 2 + 15) / 16 * 16 + (size_t)8 * H * 4;
-    TORCH_CHECK(smem <= 227 * 1024, "pair embedding backward: ", K, " feature channels need ", smem, " bytes of shared memory");
+    const size_t max_smem = (size_t)at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin;
+    TORCH_CHECK(smem <= max_smem, "pair embedding backward: ", K, " feature channels need ", smem, " bytes of shared memory (max ", max_smem, ")");
     cudaFuncSetAttribute(k_pair_bwd<CH>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     k_pair_bwd<CH><<<dim3(nb, B), 256, smem, s>>>(F, reinterpret_cast<const bf16*>(wt.data_ptr()), (int)K, (int)Kp, lnw.data_ptr<float>(),
         reinterpret_cast<const bf16*>(gamma.data_ptr()), reinterpret_cast<const uint8_t*>(mask.data_ptr()),

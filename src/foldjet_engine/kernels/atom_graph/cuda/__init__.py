@@ -6,18 +6,25 @@ import functools
 from pathlib import Path
 
 
-@functools.lru_cache(maxsize=1)
-def _ext():
+def _cap_str(arch: str | None) -> str:
+    if arch is not None:
+        return arch.lower().removeprefix("sm").removeprefix("_").rstrip("a")
     import torch
 
+    major, minor = torch.cuda.get_device_capability()
+    return f"{major}{minor}"
+
+
+@functools.lru_cache(maxsize=None)
+def _ext(arch: str | None = None):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    major, minor = torch.cuda.get_device_capability()
+    cap = _cap_str(arch)
     return load_extension(
-        name=f"atom_knn_sm{major}{minor}_v3",
+        name=f"atom_knn_sm{cap}_v3",
         sources=[str(Path(__file__).with_name("knn.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes(f"{major}{minor}")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes(cap)],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
@@ -27,28 +34,35 @@ def knn(x, amask, bonded, k: int):
     return tuple(_ext().knn(x, amask, bonded, k))
 
 
-@functools.lru_cache(maxsize=1)
-def _pair_ext():
-    import torch
-
+@functools.lru_cache(maxsize=None)
+def _pair_ext(arch: str | None = None):
     from foldjet_engine.kernels._nvcc import ensure_cuda_home, gencodes, host_flags, load_extension
 
     ensure_cuda_home()
-    major, minor = torch.cuda.get_device_capability()
+    cap = _cap_str(arch)
     return load_extension(
-        name=f"atom_pair_sm{major}{minor}_v7",
+        name=f"atom_pair_sm{cap}_v7",
         sources=[str(Path(__file__).with_name("pair.cu"))],
-        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes(f"{major}{minor}")],
+        extra_cuda_cflags=[*host_flags(), "-O3", "-std=c++17", *gencodes(cap)],
         extra_cflags=["-O3", "-std=c++17"],
         verbose=False,
     )
 
 
 def pair_supported(x, nbr, bonded, excl, excl_sep, res, chain, seq, weights) -> bool:
-    """H100 (sm90) only; K = 32 neighbours, 64 pair features, fp32 weights, int64 neighbour tables."""
+    """H100 (sm90) and Ampere (sm86); K = 32 neighbours, 64 pair features, fp32 weights, int64 neighbour tables."""
     import torch
 
-    if not (x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9 and x.dtype == torch.float32):
+    if not (x.is_cuda and x.dtype == torch.float32):
+        return False
+    cap = torch.cuda.get_device_capability(x.device)
+    if not (cap[0] == 9 or cap == (8, 6)):
+        return False
+    max_smem = getattr(torch.cuda.get_device_properties(x.device), "shared_memory_per_block_optin", 0)
+    if not max_smem:
+        max_smem = 99 * 1024 if cap == (8, 6) else 227 * 1024
+    smem = 52480 + 16 * (2 * excl.shape[-1] + bonded.shape[-1])
+    if smem > max_smem:
         return False
     w1, _, w2, _, wr, _, seq_emb, sep_emb, _, _ = weights
     return (nbr.shape[-1] == 32 and nbr.dtype == torch.int64 and bonded.dtype == torch.int64 and excl.dtype == torch.int64
