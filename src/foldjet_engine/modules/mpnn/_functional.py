@@ -163,13 +163,13 @@ def mpnn_triton_unsupported(x: torch.Tensor) -> str | None:
 
 def mpnn_sm80_unsupported(x: torch.Tensor, loads=None) -> str | None:
     """Why the ``"cuda"`` backends of the MPNN classes cannot run on ``x``'s card: they are the A100 (sm_80) kernels
-    (``kernels/integrations/mpnn_msg_sm80.py``, ``mpnn_edge_sm80.py``); every other card has the Triton kernels only. ``loads``: the
+    (``kernels/integrations/mpnn_msg_sm80.py``, ``mpnn_edge_sm80.py``, also built for sm_86, sm_100a and sm_120a); every other card has the Triton kernels only. ``loads``: the
     extension's loader (a failed build refuses). Device only: capture-safe."""
     if x.device.type != "cuda":
         return "the CUDA kernels run on CUDA tensors only"
     cc = torch.cuda.get_device_capability(x.device)
-    if cc not in ((8, 0), (12, 0), (10, 0)):
-        return f"the MPNN CUDA kernels are the A100 (sm_80), RTX 5090 (sm_120a) and B200 (sm_100a) builds, got sm_{cc[0]}{cc[1]} (that card has the Triton kernels only)"
+    if cc not in ((8, 0), (8, 6), (12, 0), (10, 0)):
+        return f"the MPNN CUDA kernels are the A100 (sm_80), RTX A5000/A6000 (sm_86), RTX 5090 (sm_120a) and B200 (sm_100a) builds, got sm_{cc[0]}{cc[1]} (that card has the Triton kernels only)"
     if loads is not None and not loads():
         return "the sm_80 MPNN extension failed to build"
     return None
