@@ -7,12 +7,21 @@
 //   3. Overlaps next tile's (x, mod, mkv) prefetch directly with WGMMA execution (between wg_commit() & wg_wait()!).
 //   4. Zero register spills (0B stack/spill).
 // SPDX-License-Identifier: Apache-2.0
+#include <cuda_fp16.h>
 #include "rms90.cuh"
 #include "row90t.cuh"
 
 using namespace r90;
 
 namespace {
+
+constexpr float F8_ACT_SC = 4.f;
+DEVI uint32_t f4_to_e4x4(float4 v, float sc) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y * sc), "f"(v.x * sc));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w * sc), "f"(v.z * sc));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
 
 constexpr int PRE_WB = 4 * 32768;
 DEVI void allbar() { asm volatile("bar.sync 0, 512;" ::: "memory"); }
@@ -27,11 +36,11 @@ struct LayPreV2 {
   static_assert(NA % 16 == 0 && SMEM <= 232448, "pre90t_v2 tile");
 };
 
-template <int NA, bool PF>
+template <int NA, bool PF, bool FP8_SAVE = false>
 DEVI void pre_body_v2(const CUtensorMap* mw, const T* __restrict__ x, const T* __restrict__ mod,
                       const T* __restrict__ mkv, const float* __restrict__ bq, const float* __restrict__ bs,
                       T* __restrict__ q, T* __restrict__ sg, T* __restrict__ k, T* __restrict__ v,
-                      T* __restrict__ x1s, T* __restrict__ xkvs, int M, int nmod, float eps,
+                      void* __restrict__ x1s, void* __restrict__ xkvs, int M, int nmod, float eps,
                       int save, int par, int early) {
   using Y = LayPreV2<NA>;
   constexpr int XS = Y::XS, RP = NA / 16, RW = NA / 4;
@@ -107,7 +116,14 @@ DEVI void pre_body_v2(const CUtensorMap* mw, const T* __restrict__ x, const T* _
             pk((y[r].x - m) * g * s.x + h.x, (y[r].y - m) * g * s.y + h.y),
             pk((y[r].z - m) * g * s.z + h.z, (y[r].w - m) * g * s.w + h.w));
         stx<NA>(act, wall * RP + r, lane, p1[r]);
-        if (save) reinterpret_cast<uint2*>(x1s + (size_t)(row0 + r) * 128)[lane] = p1[r];
+        if (save) {
+          if constexpr (FP8_SAVE) {
+            reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(x1s) + (size_t)(row0 + r) * 128)[lane] =
+                f4_to_e4x4(up4(p1[r]), F8_ACT_SC);
+          } else {
+            reinterpret_cast<uint2*>(reinterpret_cast<T*>(x1s) + (size_t)(row0 + r) * 128)[lane] = p1[r];
+          }
+        }
       }
       if (par != 2) {
         const float4 sb = reinterpret_cast<const float4*>(bs)[lane];
@@ -124,7 +140,14 @@ DEVI void pre_body_v2(const CUtensorMap* mw, const T* __restrict__ x, const T* _
               pk((y[r].x - m) * g * cond_act(s.x + sb.x) + h.x, (y[r].y - m) * g * cond_act(s.y + sb.y) + h.y),
               pk((y[r].z - m) * g * cond_act(s.z + sb.z) + h.z, (y[r].w - m) * g * cond_act(s.w + sb.w) + h.w));
           stx<NA>(act + 2 * XS, wall * RP + r, lane, p);
-          if (save) reinterpret_cast<uint2*>(xkvs + (size_t)(row0 + r) * 128)[lane] = p;
+          if (save) {
+            if constexpr (FP8_SAVE) {
+              reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(xkvs) + (size_t)(row0 + r) * 128)[lane] =
+                  f4_to_e4x4(up4(p), F8_ACT_SC);
+            } else {
+              reinterpret_cast<uint2*>(reinterpret_cast<T*>(xkvs) + (size_t)(row0 + r) * 128)[lane] = p;
+            }
+          }
         }
       }
     }
@@ -193,5 +216,13 @@ extern "C" __global__ __launch_bounds__(512, 1) void pre90t_v2_64p(
     const T* __restrict__ mkv, const float* __restrict__ bq, const float* __restrict__ bs,
     T* __restrict__ q, T* __restrict__ sg, T* __restrict__ k, T* __restrict__ v,
     T* __restrict__ x1s, T* __restrict__ xkvs, int M, int nmod, float eps, int save, int par, int early) {
-  pre_body_v2<64, true>(&mw, x, mod, mkv, bq, bs, q, sg, k, v, x1s, xkvs, M, nmod, eps, save, par, early);
+  pre_body_v2<64, true, false>(&mw, x, mod, mkv, bq, bs, q, sg, k, v, x1s, xkvs, M, nmod, eps, save, par, early);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void pre90t_v2_64p_f8io(
+    const __grid_constant__ CUtensorMap mw, const T* __restrict__ x, const T* __restrict__ mod,
+    const T* __restrict__ mkv, const float* __restrict__ bq, const float* __restrict__ bs,
+    T* __restrict__ q, T* __restrict__ sg, T* __restrict__ k, T* __restrict__ v,
+    uint8_t* __restrict__ x1s, uint8_t* __restrict__ xkvs, int M, int nmod, float eps, int save, int par, int early) {
+  pre_body_v2<64, true, true>(&mw, x, mod, mkv, bq, bs, q, sg, k, v, x1s, xkvs, M, nmod, eps, save, par, early);
 }

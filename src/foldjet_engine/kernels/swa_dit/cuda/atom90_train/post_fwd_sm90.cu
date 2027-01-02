@@ -9,6 +9,14 @@
 using namespace r90;
 
 namespace {
+constexpr float F8_ACT_SC = 4.f;
+DEVI uint32_t f4_to_e4x4(float4 v, float sc) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y * sc), "f"(v.x * sc));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w * sc), "f"(v.z * sc));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
 constexpr int NCH4 = 4;
 constexpr int STG = 32768 + 16384;  // [Wa; Wb] (or Wo) | Wd
 constexpr int O_WD = 32768;
@@ -23,11 +31,11 @@ template <int NA> struct LayV2 {
   static_assert(NST >= 2 && NA % 8 == 0 && SMEM <= LIMIT, "post90t_v2 tile");
 };
 
-template <int NA>
+template <int NA, bool FP8_X2 = false>
 DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorMap* md,
                   const T* __restrict__ a, const T* __restrict__ o, const T* __restrict__ sg,
                   const T* __restrict__ mod, T* __restrict__ out, T* __restrict__ us,
-                  T* __restrict__ a2s, T* __restrict__ x2s, T* __restrict__ ts,
+                  T* __restrict__ a2s, void* __restrict__ x2s, T* __restrict__ ts,
                   int M, int nmod, float eps, int save) {
   using Y = LayV2<NA>;
   constexpr int NST = Y::NST, XS = Y::XS, RW = NA / 4;
@@ -72,17 +80,27 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
 
   // Prefetch buffers for next tile's (a, sg, o)
   uint2 va_pf[RW], vg_pf[RW], vo_pf[RW];
-  auto prefetch_tile = [&](int b_idx) {
+  auto prefetch_a = [&](int b_idx) {
     const int r0 = min((b_idx * 2 + wg) * NA, M - NA) + warp * RW;
 #pragma unroll
-    for (int r = 0; r < RW; ++r) {
-      va_pf[r] = reinterpret_cast<const uint2*>(a + (size_t)r0 * 128)[r * 32 + lane];
-      vg_pf[r] = reinterpret_cast<const uint2*>(sg + (size_t)r0 * 128)[r * 32 + lane];
-      vo_pf[r] = ldg2(reinterpret_cast<const uint2*>(o + (size_t)r0 * 128) + r * 32 + lane);
-    }
+    for (int r = 0; r < RW; ++r) va_pf[r] = reinterpret_cast<const uint2*>(a + (size_t)r0 * 128)[r * 32 + lane];
+  };
+  auto prefetch_g = [&](int b_idx) {
+    const int r0 = min((b_idx * 2 + wg) * NA, M - NA) + warp * RW;
+#pragma unroll
+    for (int r = 0; r < RW; ++r) vg_pf[r] = reinterpret_cast<const uint2*>(sg + (size_t)r0 * 128)[r * 32 + lane];
+  };
+  auto prefetch_o = [&](int b_idx) {
+    const int r0 = min((b_idx * 2 + wg) * NA, M - NA) + warp * RW;
+#pragma unroll
+    for (int r = 0; r < RW; ++r) vo_pf[r] = ldg2(reinterpret_cast<const uint2*>(o + (size_t)r0 * 128) + r * 32 + lane);
   };
 
-  if ((int)blockIdx.x < ntile) prefetch_tile(blockIdx.x);
+  if ((int)blockIdx.x < ntile) {
+    prefetch_a(blockIdx.x);
+    prefetch_g(blockIdx.x);
+    prefetch_o(blockIdx.x);
+  }
 
   for (int b = blockIdx.x; b < ntile; b += gridDim.x) {
     const int row0 = min((b * 2 + wg) * NA, M - NA) + warp * RW, m0 = row0 % nmod;
@@ -94,7 +112,6 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       va[r] = va_pf[r];
-      vs[r] = rm(256, r);
       const float4 x = up4(vo_pf[r]);
       const float4 y = up4(vg_pf[r]);
       stx<NA>(sX, warp * RW + r, lane, make_uint2(pk(x.x * y.x, x.y * y.y), pk(x.z * y.z, x.w * y.w)));
@@ -111,8 +128,10 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
       gemm_t<NA, 2, false>(u0, w, 16384, uX);
       gemm_t<NA, 2, false>(u1, w + 8192, 16384, uX);
       wg_commit();
-      // Overlap mod_s2/mod_b2 loads with Wo WGMMA execution!
+      // Overlap mod_so/mod_s2/mod_b2 loads with Wo WGMMA execution!
       uint2 vc[RW], vb[RW];
+#pragma unroll
+      for (int r = 0; r < RW; ++r) vs[r] = rm(256, r);
 #pragma unroll
       for (int r = 0; r < RW; ++r) vc[r] = rm(384, r);
 #pragma unroll
@@ -152,7 +171,14 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
           const uint2 p2 = make_uint2(pk((y[i].x - m) * q * sc.x + sh.x, (y[i].y - m) * q * sc.y + sh.y),
                                       pk((y[i].z - m) * q * sc.z + sh.z, (y[i].w - m) * q * sc.w + sh.w));
           stx<NA>(sX, warp * RW + r, lane, p2);
-          if (save) wr(x2s, r, p2);
+          if (save) {
+            if constexpr (FP8_X2) {
+              reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(x2s) + (size_t)row0 * 128)[r * 32 + lane] =
+                  f4_to_e4x4(up4(p2), F8_ACT_SC);
+            } else {
+              wr(reinterpret_cast<T*>(x2s), r, p2);
+            }
+          }
         }
       }
     }
@@ -175,6 +201,15 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
       wg_fence();
       gemm_t<NA, 2, false>(vb, w + 8192, 16384, uX);
       wg_commit();
+      // Stagger next tile's (a, sg, o) + current mod_st HBM prefetch across the 4 FFN chunks while LSU is idle!
+      const bool has_next = (b + (int)gridDim.x < ntile);
+      if (j == 0 && has_next) prefetch_a(b + gridDim.x);
+      else if (j == 1 && has_next) prefetch_g(b + gridDim.x);
+      else if (j == 2 && has_next) prefetch_o(b + gridDim.x);
+      else if (j == 3) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) vs[r] = rm(640, r);
+      }
       wg_waitn<1>();
       fenceF(ga); fenceF(t0); fenceF(t1);
       if (prev >= 0 && (tid & 127) == 0) mb_arrive(empty + 8 * prev);
@@ -207,10 +242,7 @@ DEVI void body_v2(const CUtensorMap* mo, const CUtensorMap* mab, const CUtensorM
       wg_commit();
       prev = s;
     }
-    {  // out = a2 + st t; overlap next tile's (a, sg, o) prefetch with final Wd WGMMA!
-#pragma unroll
-      for (int r = 0; r < RW; ++r) vs[r] = rm(640, r);
-      if (b + (int)gridDim.x < ntile) prefetch_tile(b + gridDim.x);
+    {  // out = a2 + st t (vs = rm(640) and next tile's a/sg/o were already prefetched in j=0..3!)
       wg_wait();
       fenceF(t0); fenceF(t1);
       if ((tid & 127) == 0) mb_arrive(empty + 8 * prev);
@@ -246,5 +278,21 @@ extern "C" __global__ __launch_bounds__(384, 1) void post90t_v2_40(
     const __grid_constant__ CUtensorMap md, const T* __restrict__ a, const T* __restrict__ o,
     const T* __restrict__ sg, const T* __restrict__ mod, T* __restrict__ out, T* __restrict__ us,
     T* __restrict__ a2s, T* __restrict__ x2s, T* __restrict__ ts, int M, int nmod, float eps, int save) {
-  body_v2<40>(&mo, &mab, &md, a, o, sg, mod, out, us, a2s, x2s, ts, M, nmod, eps, save);
+  body_v2<40, false>(&mo, &mab, &md, a, o, sg, mod, out, us, a2s, x2s, ts, M, nmod, eps, save);
+}
+
+extern "C" __global__ __launch_bounds__(384, 1) void post90t_v2_32_f8io(
+    const __grid_constant__ CUtensorMap mo, const __grid_constant__ CUtensorMap mab,
+    const __grid_constant__ CUtensorMap md, const T* __restrict__ a, const T* __restrict__ o,
+    const T* __restrict__ sg, const T* __restrict__ mod, T* __restrict__ out, T* __restrict__ us,
+    T* __restrict__ a2s, uint8_t* __restrict__ x2s, T* __restrict__ ts, int M, int nmod, float eps, int save) {
+  body_v2<32, true>(&mo, &mab, &md, a, o, sg, mod, out, us, a2s, x2s, ts, M, nmod, eps, save);
+}
+
+extern "C" __global__ __launch_bounds__(384, 1) void post90t_v2_40_f8io(
+    const __grid_constant__ CUtensorMap mo, const __grid_constant__ CUtensorMap mab,
+    const __grid_constant__ CUtensorMap md, const T* __restrict__ a, const T* __restrict__ o,
+    const T* __restrict__ sg, const T* __restrict__ mod, T* __restrict__ out, T* __restrict__ us,
+    T* __restrict__ a2s, uint8_t* __restrict__ x2s, T* __restrict__ ts, int M, int nmod, float eps, int save) {
+  body_v2<40, true>(&mo, &mab, &md, a, o, sg, mod, out, us, a2s, x2s, ts, M, nmod, eps, save);
 }

@@ -447,12 +447,27 @@ def _fwd(
         mk = (_n0, None if mask is None else _ld._tkey(mask), None if uid is None else _ld._tkey(uid)) if hoist else None
         also = tuple(t for t in (mask, uid) if t is not None)
         bias2 = _ld._hoisted(_HOIST_BIAS, pair, (wkey, n, mk), pair_bias, also) if hoist else pair_bias()
+        use_fp8_train = (
+            save
+            and (not tf32)
+            and (not sf32)
+            and (not up)
+            and (not ident)
+            and (not noout)
+            and (not pars)
+            and (not kqln)
+            and shared
+            and (a % 4 == 0)
+            and (n % 32 == 0)
+            and (m >= 4096)
+            and (os.environ.get("FJE_ATOM_DIT_FP8", "0") == "1")
+        )
         use_r4_prefwd = (
             (not tf32)
             and (not sf32)
             and (not kqln)
             and (not ident)
-            and (m >= 8192)
+            and (m >= 8192 or use_fp8_train)
             and ("pre" not in f8)
             and os.environ.get("FOLDJET_ATOM90_R4_PREFWD", "1") != "0"
         )
@@ -461,7 +476,7 @@ def _fwd(
                 from foldjet_engine.kernels.swa_dit.cuda import atom90_train
 
                 q, sg, k, v, x1, xkv = atom90_train.pre_fwd_bf16(
-                    s2, mod, mkv, p, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv
+                    s2, mod, mkv, p, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv, fp8_io=use_fp8_train
                 )
                 qkr = s2.new_empty(0, 2 * DS)
             else:
@@ -532,7 +547,7 @@ def _fwd(
             and (not up)
             and (not noout)
             and (not pars)
-            and (m >= 8192)
+            and (m >= 8192 or use_fp8_train)
             and os.environ.get("FOLDJET_ATOM90_R2_POSTFWD", "1") != "0"
         )
         if not save:
@@ -546,7 +561,7 @@ def _fwd(
         if use_r2_postfwd:
             from foldjet_engine.kernels.swa_dit.cuda import atom90_train
 
-            out, u, a2, x2, t = atom90_train.post_fwd_bf16(s2, o, sg, mod, p, save=True, eps=eps, nmod=nmod)
+            out, u, a2, x2, t = atom90_train.post_fwd_bf16(s2, o, sg, mod, p, save=True, eps=eps, nmod=nmod, fp8_io=use_fp8_train)
         else:
             out, u, a2, x2, t = cast(
                 "tuple[torch.Tensor, ...]", k90.post_fwd(s2, o, sg, mod, p, tf32, save=True, eps=eps, nmod=nmod, options=opts)
@@ -666,6 +681,7 @@ def _bwd(
         pw = [*weights, wup] if up else weights  # UP: + W_u chunks (tr_bwd90) and the [Wa; Wb; Wu]^T blocks 4, 5 (post_bwd90)
         p, pb = k90.pack(pw, tf32), k90.pack_bwd(pw, tf32)
         dyp = _ld._padded(dy.to(s2.dtype).contiguous(), n).reshape(m, DS).contiguous()
+        fp8_io = x1.dtype == torch.uint8
         sh = (4, n, 1) if (shared and a % 4 == 0 and n % 32 == 0) else None  # grouped-sample reduction (4 samples per CTA group)
         use_r2_rowbwd = (
             (not tf32)
@@ -772,9 +788,9 @@ def _bwd(
             dx, dmkv, cs_sc1, cs_bs, cs_bq = k90.pre_bwd(
                 dp, x1, s2, mod, mkv, da2, pb, p, dmod, tf32, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv, options=opts
             )
-        if wgrad_ovl_mode != "0":
-            # Launch unified 11-tile wgrad_bf16_sm90 at 1 CTA/SM (s_act=12, 98 KB SMEM, 29K regs) on a side stream so it
-            # truly co-resides on all 132 SMs with cond_bwd_sh90_v2 (0 KB SMEM) and wgrad_cond_f32_sm90 (39 KB SMEM, 13% DRAM).
+        if wgrad_ovl_mode != "0" or fp8_io:
+            # Launch unified 11-tile wgrad (BF16 or FP8 HBM transport) on side stream so it co-resides on all 132 SMs
+            # with cond_bwd_sh90_v2 and wgrad_cond_f32_sm90.
             from foldjet_engine.kernels.swa_dit.cuda import atom90_train
 
             act_partials, s_act, act_subtiles = atom90_train.alloc_wgrad_act_partials(m, up, dev, dev_idx, target_waves=1)
@@ -783,19 +799,33 @@ def _bwd(
             ev_ready = torch.cuda.Event()
             ev_ready.record(main_stream)
             ws.wait_event(ev_ready)
-            all_specs = [
-                (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0),
-                (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4),
-                (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8),
-                (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10),
-                (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18),
-            ]
-            if up:
-                all_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1, 22))
-            for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
-                _t.record_stream(ws)
-            with torch.cuda.stream(ws):
-                atom90_train.launch_wgrad_subset_bf16(act_partials, m, s_act, act_subtiles, all_specs, dev_idx)
+            if fp8_io:
+                f8_specs = [
+                    # (A, B, lda, ldb, ntm128, ntn128, sub_base, af8[0=bf16,1=e4m3,2=e5m2], bf8, ady, bdy, ainv, binv)
+                    (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0, 0, 1, 0, 0, 1.0, 0.25),
+                    (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4, 0, 1, 0, 0, 1.0, 0.25),
+                    (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8, 2, 1, 0, 0, 1.0, 0.25),
+                    (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10, 2, 1, 0, 0, 1.0, 0.25),
+                    (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18, 2, 1, 0, 0, 1.0, 0.25),
+                ]
+                for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
+                    _t.record_stream(ws)
+                with torch.cuda.stream(ws):
+                    atom90_train.launch_wgrad_subset_fp8(act_partials, m, s_act, act_subtiles, f8_specs, dev_idx)
+            else:
+                all_specs = [
+                    (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0),
+                    (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4),
+                    (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8),
+                    (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10),
+                    (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18),
+                ]
+                if up:
+                    all_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1, 22))
+                for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
+                    _t.record_stream(ws)
+                with torch.cuda.stream(ws):
+                    atom90_train.launch_wgrad_subset_bf16(act_partials, m, s_act, act_subtiles, all_specs, dev_idx)
             ev_wgrad_done = torch.cuda.Event()
             ev_wgrad_done.record(ws)
             precomputed_act = (act_partials, s_act, act_subtiles, ev_wgrad_done)

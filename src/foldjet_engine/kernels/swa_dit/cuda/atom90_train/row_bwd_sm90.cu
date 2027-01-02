@@ -7,6 +7,7 @@
 //      eliminates serialized put_f32 barrier by writing sf0/sf1 in parallel into 32KB act, and places
 //      sX (8KB) in disjoint SMEM so no barrier is needed before sX writes.
 // SPDX-License-Identifier: Apache-2.0
+#include <cuda_fp16.h>
 #include "bwd90t.cuh"
 
 using namespace r90;
@@ -22,6 +23,57 @@ using namespace r90;
 #endif
 
 namespace {
+
+constexpr float F8_ACT_SC = 4.f;
+constexpr float F8_ACT_INV = 0.25f;
+
+DEVI uint32_t f4_to_e4x4(float4 v, float sc) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y * sc), "f"(v.x * sc));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w * sc), "f"(v.z * sc));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
+DEVI float4 e4x4_to_f4(uint32_t u, float inv_sc) {
+  uint32_t h0, h1;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"((uint16_t)(u & 0xffffu)));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"((uint16_t)(u >> 16)));
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  return make_float4(a.x * inv_sc, a.y * inv_sc, b.x * inv_sc, b.y * inv_sc);
+}
+
+DEVI uint32_t f4_to_e5x4(float4 v) {
+  uint16_t lo, hi;
+  asm("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y), "f"(v.x));
+  asm("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w), "f"(v.z));
+  return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
+DEVI float4 e5x4_to_f4(uint32_t u) {
+  uint32_t h0, h1;
+  asm("cvt.rn.f16x2.e5m2x2 %0, %1;" : "=r"(h0) : "h"((uint16_t)(u & 0xffffu)));
+  asm("cvt.rn.f16x2.e5m2x2 %0, %1;" : "=r"(h1) : "h"((uint16_t)(u >> 16)));
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+
+DEVI uint2 e5x4_to_bf4(uint32_t u) {
+  const float4 f = e5x4_to_f4(u);
+  return make_uint2(pk(f.x, f.y), pk(f.z, f.w));
+}
+
+DEVI uint2 e4x4_to_bf4(uint32_t u, float inv_sc) {
+  const float4 f = e4x4_to_f4(u, inv_sc);
+  return make_uint2(pk(f.x, f.y), pk(f.z, f.w));
+}
+
+template <class I> DEVI uint32_t rd4_f8(const uint8_t* p, I row, int ld, int col, int lane) {
+  uint32_t v;
+  asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p + (row * ld + col + 4 * lane)) : "memory");
+  return v;
+}
 
 // ==================================================================================================== tr_bwd90t_v2
 constexpr int TR_WAB = 4 * 32768;
@@ -41,10 +93,11 @@ DEVI typename Ix<SH>::T tr_tile_row(int b, int r_idx, int M, int natoms) {
   }
 }
 
-template <int NA, bool SH>
+template <int NA, bool SH, bool FP8_IO = false>
 DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __restrict__ dy, const T* __restrict__ tsv,
-                  const T* __restrict__ mod, const T* __restrict__ x2, T* __restrict__ dt_out, T* __restrict__ dmod,
-                  T* __restrict__ hh, T* __restrict__ dab, float* __restrict__ colpart, int M, int nmod, int natoms) {
+                  const T* __restrict__ mod, const void* __restrict__ x2, void* __restrict__ dt_out, T* __restrict__ dmod,
+                  void* __restrict__ hh, void* __restrict__ dab, float* __restrict__ colpart,
+                  const float* __restrict__ dy_sc, int M, int nmod, int natoms) {
   constexpr int XS = NA * 128, RP = NA / 16;
   extern __shared__ __align__(1024) uint8_t sm[];
   const uint32_t base = su(sm), ua = base + TR_WB, full = ua + 4 * XS;
@@ -69,12 +122,18 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
   float4 cs = make_float4(0.f, 0.f, 0.f, 0.f);
   float4 acc;
   Rows<NA, SH> R;
-  uint2 vy[RP], vt[RP], vs[RP], vx[RP];
+  uint2 vy[RP], vt[RP], vs[RP];
+  uint2 vx[FP8_IO ? 1 : RP];
+  uint32_t vx8[FP8_IO ? RP : 1];
   auto load = [&](int b) {
     R.set(b, wall, M, nmod, natoms);
 #pragma unroll
     for (int r = 0; r < RP; ++r) {
-      vx[r] = rd4(x2, R.row(r), 128, 0, lane);
+      if constexpr (FP8_IO) {
+        vx8[r] = rd4_f8(reinterpret_cast<const uint8_t*>(x2), R.row(r), 128, 0, lane);
+      } else {
+        vx[r] = rd4(reinterpret_cast<const T*>(x2), R.row(r), 128, 0, lane);
+      }
       vy[r] = rd4(dy, R.row(r), 128, 0, lane);
       vt[r] = rd4(tsv, R.row(r), 128, 0, lane);
       const auto mr = R.mrow + r;
@@ -90,9 +149,14 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
       for (int r = 0; r < RP; ++r) {
         const float4 y = up4(vy[r]), s = up4(vs[r]), v = y * s;
         const uint2 p = make_uint2(pk(v.x, v.y), pk(v.z, v.w));
-        stx<NA>(act, wall * RP + r, lane, vx[r]);
+        stx<NA>(act, wall * RP + r, lane, FP8_IO ? e4x4_to_bf4(vx8[r], F8_ACT_INV) : vx[r]);
         stx<NA>(act + 2 * XS, wall * RP + r, lane, p);
-        *reinterpret_cast<uint2*>(dt_out + (R.row(r) * 128 + 4 * lane)) = p;
+        if constexpr (FP8_IO) {
+          *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(dt_out) + (R.row(r) * 128 + 4 * lane)) =
+              f4_to_e5x4(up4(p));
+        } else {
+          *reinterpret_cast<uint2*>(reinterpret_cast<T*>(dt_out) + (R.row(r) * 128 + 4 * lane)) = p;
+        }
         g[r] = y * up4(vt[r]) * dsig(s);
       }
       put_mod(dmod, R, g, acc, 768, 640, lane, &cs);
@@ -125,10 +189,10 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
     }
     allbar();  // act (x2 | dt) is dead; now each WG exclusively owns act + wg * XS!
 
-    // Per-WG independent store of h, da, db (each WG writes its own 64 columns = 128B/row via wgbar(wg) — ZERO allbar()!)
+    // Per-WG independent store of h, da, db (each WG writes its own 64 columns = 128B/64B per row via wgbar(wg) — ZERO allbar()!)
     uint8_t* wg_buf = act + wg * XS;
     const uint32_t wg_u = ua + wg * XS;
-    constexpr int RPAIR = NA / 8;  // 4 pairs of rows per warp (NA=32 -> 8 rows/warp, 2 rows per step via hw=0,1)
+    constexpr int RPAIR = NA / 8;
     typename Ix<SH>::T gr[RPAIR];
 #pragma unroll
     for (int rp = 0; rp < RPAIR; ++rp) {
@@ -140,13 +204,20 @@ DEVI void tr_body(const CUtensorMap* mab, const CUtensorMap* md, const T* __rest
       if (k > 0) wgbar(wg);
       put_t<NA>(wg_u, k == 0 ? h : k == 1 ? da : db, warp, lane);
       wgbar(wg);
-      T* dst = k == 0 ? hh : dab;
       const int ld = k == 0 ? 256 : 512;
       const int col = (k == 2 ? 256 : 0) + col_off;
 #pragma unroll
       for (int rp = 0; rp < RPAIR; ++rp) {
         const int r_idx = warp * (NA / 4) + 2 * rp + hw;
-        *reinterpret_cast<uint2*>(dst + (gr[rp] * ld + col)) = ldx<NA>(wg_buf, r_idx, l16);
+        const uint2 val = ldx<NA>(wg_buf, r_idx, l16);
+        if constexpr (FP8_IO) {
+          uint8_t* dst = reinterpret_cast<uint8_t*>(k == 0 ? hh : dab);
+          *reinterpret_cast<uint32_t*>(dst + (gr[rp] * ld + col)) =
+              (k == 0) ? f4_to_e4x4(up4(val), F8_ACT_SC) : f4_to_e5x4(up4(val));
+        } else {
+          T* dst = reinterpret_cast<T*>(k == 0 ? hh : dab);
+          *reinterpret_cast<uint2*>(dst + (gr[rp] * ld + col)) = val;
+        }
       }
     }
     allbar();  // next tile writes over act
@@ -160,24 +231,28 @@ constexpr int PB_WAB = 4 * 32768;
 constexpr int PB_WB = PB_WAB + (NOOUT ? 0 : 32768);
 
 template <int NA>
-DEVI void put_f32_s128(float* sf, const float (&d)[NA / 2], int half, int warp, int lane) {
+DEVI void put_f32_s128_swz(float* sf, const float (&d)[NA / 2], int half, int warp, int lane) {
   const int c0 = mcolt(half, 0, warp, lane), c1 = mcolt(half, 1, warp, lane), t = lane & 3;
+  const int g0 = c0 >> 2, o0 = c0 & 3;
+  const int g1 = c1 >> 2, o1 = c1 & 3;
 #pragma unroll
   for (int i = 0; i < NA / 8; ++i)
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
-      float* p = sf + (8 * i + 2 * t + e) * 128;
-      p[c0] = d[4 * i + e];
-      p[c1] = d[4 * i + 2 + e];
+      const int row = 8 * i + 2 * t + e;
+      const int sw = row & 7;
+      float* p = sf + row * 128;
+      p[((g0 ^ sw) << 2) | o0] = d[4 * i + e];
+      p[((g1 ^ sw) << 2) | o1] = d[4 * i + 2 + e];
     }
 }
 
-template <int NA, bool SH>
-DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __restrict__ dab, const T* __restrict__ dy,
+template <int NA, bool SH, bool FP8_IO = false>
+DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const void* __restrict__ dab, const T* __restrict__ dy,
                     const T* __restrict__ a2, const T* __restrict__ mod, const T* __restrict__ u, const T* __restrict__ sg,
-                    const T* __restrict__ o, T* __restrict__ da2_out, T* __restrict__ du_out, T* __restrict__ gated_out,
+                    const T* __restrict__ o, T* __restrict__ da2_out, void* __restrict__ du_out, void* __restrict__ gated_out,
                     T* __restrict__ do_out, T* __restrict__ dp, T* __restrict__ dmod, float* __restrict__ dd,
-                    float* __restrict__ colpart, int M, int nmod, int N, float eps, int natoms) {
+                    float* __restrict__ colpart, const float* __restrict__ dy_sc, int M, int nmod, int N, float eps, int natoms) {
   constexpr int XS = NA * 128, RP = NA / 16;
   constexpr int GRP_BYTES = SH ? 3 * 8192 : 0;
   // Keep sX at O_SX = 8 * XS (1024B aligned for wgmma 128B swizzle!), followed by grp, then mbarrier at the end.
@@ -188,10 +263,10 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
   const uint32_t base = su(sm), ua = base + PB_WB, full = ua + O_BAR;
   static_assert(PB_WB + O_BAR + 16 <= 232448, "post_bwd90t_v2 tile");
   uint8_t* act = sm + PB_WB;
-  // Parallel sf0 (16KB) and sf1 (16KB) over dead 32KB act; disjoint sX (8KB) after grp!
   const int tid = threadIdx.x, lane = tid & 31, wall = tid >> 5, wg = tid >> 7, warp = wall & 3;
   const int ntile = (M + NA - 1) / NA, b0 = Rows<NA, SH>::begin(blockIdx.x);
   pdl_wait();
+  (void)dy_sc;
   if (tid == 0) {
     mb_init(full, 1);
     mb_fence_init();
@@ -217,7 +292,13 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
 #pragma unroll
     for (int r = 0; r < RP; ++r)
 #pragma unroll
-      for (int k = 0; k < 4; ++k) v[4 * r + k] = rd4(dab, Q.row(r), 512, 128 * k, lane);
+      for (int k = 0; k < 4; ++k) {
+        if constexpr (FP8_IO) {
+          v[4 * r + k] = e5x4_to_bf4(rd4_f8(reinterpret_cast<const uint8_t*>(dab), Q.row(r), 512, 128 * k, lane));
+        } else {
+          v[4 * r + k] = rd4(reinterpret_cast<const T*>(dab), Q.row(r), 512, 128 * k, lane);
+        }
+      }
   };
   if (!SH) load(b0);
   for (int b = b0, bn; b < ntile; b = bn) {
@@ -253,8 +334,8 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
       wg_wait();
       fenceF(d);
       allbar();
-      // Parallel write of wg<2 into sf0 and wg>=2 into sf1 (eliminates 1 full 512-thread barrier!)
-      put_f32_s128<NA>(reinterpret_cast<float*>(wg < 2 ? act : act + 4 * XS), d, wg & 1, warp, lane);
+      // Parallel bank-conflict-free write of wg<2 into sf0 and wg>=2 into sf1
+      put_f32_s128_swz<NA>(reinterpret_cast<float*>(wg < 2 ? act : act + 4 * XS), d, wg & 1, warp, lane);
     }
     allbar();
     float4 y[RP], c[RP], g[RP], l[RP], s[RP];
@@ -263,7 +344,8 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
     for (int r = 0; r < RP; ++r) { y[r] = up4(ra[r]); s[r] = up4(s2[r]); }
 #pragma unroll
     for (int r = 0; r < RP; ++r) {
-      const int idx = (wall * RP + r) * 128 + 4 * lane;
+      const int row = wall * RP + r;
+      const int idx = row * 128 + ((lane ^ (row & 7)) << 2);
       const float4 a0 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(act) + idx);
       const float4 a1 = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(act + 4 * XS) + idx);
       c[r] = rnd4(a0 + a1);
@@ -293,7 +375,12 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
       g[r] = c[r] * y[r] * dsig(s[r]);
       const float4 v_du = c[r] * s[r];
       const uint2 p = make_uint2(pk(v_du.x, v_du.y), pk(v_du.z, v_du.w));
-      *reinterpret_cast<uint2*>(du_out + (R.row(r) * 128 + 4 * lane)) = p;
+      if constexpr (FP8_IO) {
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(du_out) + (R.row(r) * 128 + 4 * lane)) =
+            f4_to_e5x4(up4(p));
+      } else {
+        *reinterpret_cast<uint2*>(reinterpret_cast<T*>(du_out) + (R.row(r) * 128 + 4 * lane)) = p;
+      }
       stx<NA>(act + O_SX, wall * RP + r, lane, p);
     }
     put_mod_s(dmod, R, g, grp + 1024, 768, 256, lane, &co);
@@ -332,7 +419,12 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
 #endif
       wr4(do_out, R.row(r), 128, 0, lane, v_do);
       wr4(dp, R.row(r), 512, 0, lane, e);
-      wr4(gated_out, R.row(r), 128, 0, lane, q);
+      if constexpr (FP8_IO) {
+        *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(gated_out) + (R.row(r) * 128 + 4 * lane)) =
+            f4_to_e4x4(q, F8_ACT_SC);
+      } else {
+        wr4(reinterpret_cast<T*>(gated_out), R.row(r), 128, 0, lane, q);
+      }
       h[r] = hsum(v_do * y[r]);
     }
 #pragma unroll
@@ -362,7 +454,8 @@ DEVI void post_body(const CUtensorMap* mw, const CUtensorMap* mo, const T* __res
 //   - Adds pdl_trigger() and uses colpart_sum_sm90 instead of PyTorch colpart.sum(0).
 constexpr int PREB_WB = 4 * 32768;
 
-DEVI void pre_bwd_body_32g(const CUtensorMap* mw, const T* __restrict__ dp, const T* __restrict__ x1,
+template <bool FP8_X1 = false>
+DEVI void pre_bwd_body_32g(const CUtensorMap* mw, const T* __restrict__ dp, const void* __restrict__ x1,
                            const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv,
                            const T* __restrict__ da2, const float* __restrict__ bs, T* __restrict__ dmod,
                            T* __restrict__ dmkv, T* __restrict__ dx, float* __restrict__ colpart,
@@ -414,7 +507,13 @@ DEVI void pre_bwd_body_32g(const CUtensorMap* mw, const T* __restrict__ dp, cons
     for (int r = 0; r < RP; ++r) {
       rx[r] = rd4(x, R.row(r), 128, 0, lane);
       ra[r] = rd4(da2, R.row(r), 128, 0, lane);
-      if (kvm == 0) r1[r] = rd4(x1, R.row(r), 128, 0, lane);
+      if (kvm == 0) {
+        if constexpr (FP8_X1) {
+          r1[r] = e4x4_to_bf4(rd4_f8(reinterpret_cast<const uint8_t*>(x1), R.row(r), 128, 0, lane), F8_ACT_INV);
+        } else {
+          r1[r] = rd4(reinterpret_cast<const T*>(x1), R.row(r), 128, 0, lane);
+        }
+      }
     }
     proxy_fence();
     allbar();
@@ -504,21 +603,45 @@ extern "C" __global__ __launch_bounds__(512, 1) void pre_bwd90t_v2_32g(
     const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv, const T* __restrict__ da2,
     const float* __restrict__ bs, T* __restrict__ dmod, T* __restrict__ dmkv, T* __restrict__ dx,
     float* __restrict__ colpart, int M, int nmod, float eps, int natoms, int kvm) {
-  pre_bwd_body_32g(&mw, dp, x1, x, mod, mkv, da2, bs, dmod, dmkv, dx, colpart, M, nmod, eps, natoms, kvm);
+  pre_bwd_body_32g<false>(&mw, dp, x1, x, mod, mkv, da2, bs, dmod, dmkv, dx, colpart, M, nmod, eps, natoms, kvm);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void pre_bwd90t_v2_32g_f8io(
+    const __grid_constant__ CUtensorMap mw, const T* __restrict__ dp, const uint8_t* __restrict__ x1,
+    const T* __restrict__ x, const T* __restrict__ mod, const T* __restrict__ mkv, const T* __restrict__ da2,
+    const float* __restrict__ bs, T* __restrict__ dmod, T* __restrict__ dmkv, T* __restrict__ dx,
+    float* __restrict__ colpart, int M, int nmod, float eps, int natoms, int kvm) {
+  pre_bwd_body_32g<true>(&mw, dp, x1, x, mod, mkv, da2, bs, dmod, dmkv, dx, colpart, M, nmod, eps, natoms, kvm);
 }
 
 extern "C" __global__ __launch_bounds__(512, 1) void tr_bwd90t_v2_32(
     const __grid_constant__ CUtensorMap mab, const __grid_constant__ CUtensorMap md, const T* __restrict__ dy,
     const T* __restrict__ t, const T* __restrict__ mod, const T* __restrict__ x2, T* __restrict__ dt, T* __restrict__ dmod,
     T* __restrict__ hh, T* __restrict__ dab, float* __restrict__ colpart, int M, int nmod, int natoms) {
-  tr_body<32, false>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, M, nmod, natoms);
+  tr_body<32, false, false>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, nullptr, M, nmod, natoms);
 }
 
 extern "C" __global__ __launch_bounds__(512, 1) void tr_bwd90t_v2_32g(
     const __grid_constant__ CUtensorMap mab, const __grid_constant__ CUtensorMap md, const T* __restrict__ dy,
     const T* __restrict__ t, const T* __restrict__ mod, const T* __restrict__ x2, T* __restrict__ dt, T* __restrict__ dmod,
     T* __restrict__ hh, T* __restrict__ dab, float* __restrict__ colpart, int M, int nmod, int natoms) {
-  tr_body<32, true>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, M, nmod, natoms);
+  tr_body<32, true, false>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, nullptr, M, nmod, natoms);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void tr_bwd90t_v2_32_f8io(
+    const __grid_constant__ CUtensorMap mab, const __grid_constant__ CUtensorMap md, const T* __restrict__ dy,
+    const T* __restrict__ t, const T* __restrict__ mod, const uint8_t* __restrict__ x2, uint8_t* __restrict__ dt, T* __restrict__ dmod,
+    uint8_t* __restrict__ hh, uint8_t* __restrict__ dab, float* __restrict__ colpart, const float* __restrict__ dy_sc,
+    int M, int nmod, int natoms) {
+  tr_body<32, false, true>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, dy_sc, M, nmod, natoms);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void tr_bwd90t_v2_32g_f8io(
+    const __grid_constant__ CUtensorMap mab, const __grid_constant__ CUtensorMap md, const T* __restrict__ dy,
+    const T* __restrict__ t, const T* __restrict__ mod, const uint8_t* __restrict__ x2, uint8_t* __restrict__ dt, T* __restrict__ dmod,
+    uint8_t* __restrict__ hh, uint8_t* __restrict__ dab, float* __restrict__ colpart, const float* __restrict__ dy_sc,
+    int M, int nmod, int natoms) {
+  tr_body<32, true, true>(&mab, &md, dy, t, mod, x2, dt, dmod, hh, dab, colpart, dy_sc, M, nmod, natoms);
 }
 
 extern "C" __global__ __launch_bounds__(512, 1) void post_bwd90t_v2_32g(
@@ -527,7 +650,16 @@ extern "C" __global__ __launch_bounds__(512, 1) void post_bwd90t_v2_32g(
     const T* __restrict__ sg, const T* __restrict__ o, T* __restrict__ da2, T* __restrict__ du, T* __restrict__ gated,
     T* __restrict__ do_, T* __restrict__ dp, T* __restrict__ dmod, float* __restrict__ dd, float* __restrict__ colpart,
     int M, int nmod, int N, float eps, int natoms) {
-  post_body<32, true>(&mw, &mo, dab, dy, a2, mod, u, sg, o, da2, du, gated, do_, dp, dmod, dd, colpart, M, nmod, N, eps, natoms);
+  post_body<32, true, false>(&mw, &mo, dab, dy, a2, mod, u, sg, o, da2, du, gated, do_, dp, dmod, dd, colpart, nullptr, M, nmod, N, eps, natoms);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void post_bwd90t_v2_32g_f8io(
+    const __grid_constant__ CUtensorMap mw, const __grid_constant__ CUtensorMap mo, const uint8_t* __restrict__ dab,
+    const T* __restrict__ dy, const T* __restrict__ a2, const T* __restrict__ mod, const T* __restrict__ u,
+    const T* __restrict__ sg, const T* __restrict__ o, T* __restrict__ da2, uint8_t* __restrict__ du, uint8_t* __restrict__ gated,
+    T* __restrict__ do_, T* __restrict__ dp, T* __restrict__ dmod, float* __restrict__ dd, float* __restrict__ colpart,
+    const float* __restrict__ dy_sc, int M, int nmod, int N, float eps, int natoms) {
+  post_body<32, true, true>(&mw, &mo, dab, dy, a2, mod, u, sg, o, da2, du, gated, do_, dp, dmod, dd, colpart, dy_sc, M, nmod, N, eps, natoms);
 }
 
 // Fast multi-CTA row-parallel PDL column-partial reduction: [ctas, cols] fp32 -> [cols] fp32 (32 cols/CTA, 8 warps/CTA!)
