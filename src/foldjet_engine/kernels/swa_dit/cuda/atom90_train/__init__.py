@@ -197,6 +197,8 @@ class _CondBwdShArgs(ctypes.Structure):
         ("inv_a", ctypes.c_float),
         ("wbf_mask", ctypes.c_uint32),
         ("ident", ctypes.c_int),
+        ("dc_acc", ctypes.c_void_p),
+        ("acc_mode", ctypes.c_int),
     ]
 
 
@@ -221,7 +223,7 @@ def _cond_cubin() -> str:
     from foldjet_engine.kernels import _nvcc
 
     flags = ("-std=c++17", "-O3", "-arch=sm_90a", "-cubin", "-lineinfo", f"-I{_DIR}")
-    return str(_nvcc.cubin("atom90_train/cond_bwd_sm90_v2", flags, source=_DIR / "cond_bwd_sm90.cu"))
+    return str(_nvcc.cubin("atom90_train/cond_bwd_sm90_v3", flags, source=_DIR / "cond_bwd_sm90.cu"))
 
 
 @functools.lru_cache(maxsize=None)
@@ -738,11 +740,11 @@ def _attn_kernel(name: str, device_index: int):
 
 
 @functools.lru_cache(maxsize=None)
-def _cond_kernel(device_index: int):
+def _cond_kernel(device_index: int, name: str = "cond_bwd_sh90_v2"):
     from foldjet_engine.kernels.augmented_attention.cuda.sm100 import driver
 
     with torch.cuda.device(device_index):
-        return driver.Kernel(_cond_cubin(), "cond_bwd_sh90_v2", 0, pdl=True)
+        return driver.Kernel(_cond_cubin(), name, 0, pdl=True)
 
 
 _COND_W_IDXS = (1, 3, 15, 17, 24, 26, 12, 21)  # sc1_w, bi1_w, sc2_w, bi2_w, kv_sc_w, kv_bi_w, so_w, st_w
@@ -759,15 +761,17 @@ def cond_bwd_shared_bf16(
     n0: int,
     eps: float = 1e-5,
     ident: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Shared conditioning backward + fused vectorized dcond[A, 1, n0, 128] bf16 expand."""
+    dc_acc: torch.Tensor | None = None,
+    acc_mode: int = 0,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared conditioning backward + fused vectorized dcond[A, 1, n0, 128] bf16 expand (or fp32 dc_acc accumulation)."""
     P, N = dmodp.shape[0], dmodp.shape[1]
     dev = c2.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     ds = torch.empty(N, 768, device=dev, dtype=torch.float32)
     dk = torch.empty(N, 256, device=dev, dtype=torch.float32)
     nrm = torch.empty(N, 128, device=dev, dtype=torch.float32)
-    dcond_exp = torch.empty(a, 1, n0, 128, device=dev, dtype=torch.bfloat16)
+    dcond_exp = torch.empty(a, 1, n0, 128, device=dev, dtype=torch.bfloat16) if acc_mode in (0, 3) else None
 
     args = _CondBwdShArgs()
     args.dmodp = dmodp.data_ptr()
@@ -785,7 +789,7 @@ def cond_bwd_shared_bf16(
     args.ds_out = ds.data_ptr()
     args.dk_out = dk.data_ptr()
     args.n_out = nrm.data_ptr()
-    args.dcond_exp = dcond_exp.data_ptr()
+    args.dcond_exp = dcond_exp.data_ptr() if dcond_exp is not None else 0
     args.N = int(N)
     args.n0 = int(n0)
     args.P = int(P)
@@ -794,9 +798,48 @@ def cond_bwd_shared_bf16(
     args.inv_a = float(1.0 / a)
     args.wbf_mask = wbf
     args.ident = int(ident)
+    args.dc_acc = dc_acc.data_ptr() if dc_acc is not None else 0
+    args.acc_mode = int(acc_mode)
 
     _cond_kernel(dev_idx)((N // 16, 1, 1), (256, 1, 1), args)
     return dcond_exp, nrm, ds, dk
+
+
+def pair_bias_bwd_bf16(
+    z: torch.Tensor,
+    gamma: torch.Tensor,
+    wb: torch.Tensor,
+    dbias: torch.Tensor,
+    dz_out: torch.Tensor,
+    *,
+    accum: bool = False,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pair bias backward for bf16 trunked pair with optional in-place accumulation into ``dz_out``."""
+    dev = z.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    rows = z.numel() // 16
+    nb = min(2 * _sm_count(dev_idx), (rows + 255) // 256)
+    part = torch.empty(nb, 64, device=dev, dtype=torch.float32)
+    dgamma = torch.empty(16, device=dev, dtype=torch.float32)
+    dwb = torch.empty(4, 16, device=dev, dtype=torch.float32)
+    wbf = wb.float().contiguous()
+    gf = gamma.float().contiguous()
+    _cond_kernel(dev_idx, "pair_bias_bwd_acc_sm90")(
+        (nb, 1, 1),
+        (256, 1, 1),
+        z,
+        wbf,
+        gf,
+        dbias.contiguous(),
+        dz_out,
+        part,
+        int(rows),
+        float(eps),
+        int(accum),
+    )
+    _cond_kernel(dev_idx, "pair_bias_fin_sm90")((1, 1, 1), (64, 1, 1), part, int(nb), wbf, gf, dgamma, dwb)
+    return dgamma, dwb
 
 
 def _choose_attn_spc(A: int, base_ctas: int, target_ctas: int, min_spc: int = 2) -> int:
@@ -987,6 +1030,7 @@ def wgrad_and_finalize_bf16(
     out_dwu: torch.Tensor | None,
     device_index: int,
     precomputed_act: tuple[torch.Tensor, int, int, torch.cuda.Event] | None = None,
+    defer_finalize_on_ws: bool = False,
 ) -> None:
     """Compute all 10 (+ optional dwu) weight-gradient GEMMs and finalize all 27 (+ optional dwu) parameter gradients."""
     dev = dp.device
@@ -1068,7 +1112,7 @@ def wgrad_and_finalize_bf16(
         cond_stride_tiles = total_subtiles
         cond_tile_off = act_subtiles
 
-    if ev_wgrad_done is not None:
+    if ev_wgrad_done is not None and not defer_finalize_on_ws:
         torch.cuda.current_stream(dev).wait_event(ev_wgrad_done)
 
     gamma_parts = torch.empty(3, 4, 128, device=dev, dtype=torch.float32)
@@ -1109,8 +1153,6 @@ def wgrad_and_finalize_bf16(
     fin.bf = bf
 
     n_fin_ctas = 43 if up else 39
-    _kernel("finalize_reduce90", device_index)((n_fin_ctas, 1, 1), (256, 1, 1), fin)
-
     gf = _GammaFinArgs(
         gamma_parts.data_ptr(),
         outs[0].data_ptr(),
@@ -1118,4 +1160,31 @@ def wgrad_and_finalize_bf16(
         outs[23].data_ptr(),
         ((bf >> 0) & 1) | (((bf >> 14) & 1) << 1) | (((bf >> 23) & 1) << 2),
     )
-    _kernel("finalize_gamma90", device_index)((3, 1, 1), (128, 1, 1), gf)
+    if defer_finalize_on_ws and ev_wgrad_done is not None:
+        ws = wgrad_side_stream(device_index)
+        ev_cond = torch.cuda.Event()
+        ev_cond.record(torch.cuda.current_stream(dev))
+        ws.wait_event(ev_cond)
+        for _t in (
+            act_partials,
+            cond_partials,
+            gamma_parts,
+            cs_sc1,
+            cs_bq,
+            cs_so,
+            cs_sc2,
+            cs_st,
+            cs_bs,
+            dgamma_pair,
+            dwb,
+            *outs,
+        ):
+            _t.record_stream(ws)
+        if out_dwu is not None:
+            out_dwu.record_stream(ws)
+        with torch.cuda.stream(ws):
+            _kernel("finalize_reduce90", device_index)((n_fin_ctas, 1, 1), (256, 1, 1), fin)
+            _kernel("finalize_gamma90", device_index)((3, 1, 1), (128, 1, 1), gf)
+    else:
+        _kernel("finalize_reduce90", device_index)((n_fin_ctas, 1, 1), (256, 1, 1), fin)
+        _kernel("finalize_gamma90", device_index)((3, 1, 1), (128, 1, 1), gf)

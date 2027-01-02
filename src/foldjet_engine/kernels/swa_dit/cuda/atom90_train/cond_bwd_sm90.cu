@@ -29,6 +29,8 @@ struct CondBwdShArgs {
   float inv_a;
   uint32_t wbf_mask;       // bits 0..7: w[0..7] is bf16; bits 8..10: g[0..2] is bf16
   int ident;               // 1: identity AdaLN (Chai-1)
+  float* dc_acc;           // [n0, 128] fp32 cross-block accumulator (when acc_mode != 0)
+  int acc_mode;            // 0: single-block, 1: stack first (store dc_acc), 2: stack mid (add dc_acc), 3: stack last (add dc_acc & expand)
 };
 
 namespace {
@@ -252,21 +254,161 @@ extern "C" __global__ __launch_bounds__(256, 4) void cond_bwd_sh90_v2(const __gr
     }
   }
 
-  // Final epilogue: scale sF by inv_a, pack to bf16 uint4 (1 uint4/thread), and write dcond_exp[0..A-1, row0..row0+15, 0..127]!
+  // Final epilogue: either accumulate into fp32 dc_acc[n0, 128] (modes 1/2) or expand to dcond_exp[A, n0, 128] bf16 (modes 0/3).
   const int out_r = row0 + r_t;
   if (out_r < args.n0) {
-    const float4 v0 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t);
-    const float4 v1 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t + 4);
-    const uint4 out_v = make_uint4(
-        pk(v0.x * args.inv_a, v0.y * args.inv_a),
-        pk(v0.z * args.inv_a, v0.w * args.inv_a),
-        pk(v1.x * args.inv_a, v1.y * args.inv_a),
-        pk(v1.z * args.inv_a, v1.w * args.inv_a));
-    const size_t a_stride = (size_t)args.n0 * 128;
-    bf16* dst = args.dcond_exp + (size_t)out_r * 128 + c8_t;
+    float4 v0 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t);
+    float4 v1 = *reinterpret_cast<const float4*>(sF + r_t * 132 + c8_t + 4);
+    if (args.acc_mode == 1) {
+      float4* acc4 = reinterpret_cast<float4*>(args.dc_acc + (size_t)out_r * 128 + c8_t);
+      acc4[0] = v0;
+      acc4[1] = v1;
+    } else if (args.acc_mode == 2) {
+      float4* acc4 = reinterpret_cast<float4*>(args.dc_acc + (size_t)out_r * 128 + c8_t);
+      const float4 p0 = acc4[0], p1 = acc4[1];
+      acc4[0] = make_float4(p0.x + v0.x, p0.y + v0.y, p0.z + v0.z, p0.w + v0.w);
+      acc4[1] = make_float4(p1.x + v1.x, p1.y + v1.y, p1.z + v1.z, p1.w + v1.w);
+    } else {
+      if (args.acc_mode == 3) {
+        const float4* acc4 = reinterpret_cast<const float4*>(args.dc_acc + (size_t)out_r * 128 + c8_t);
+        const float4 p0 = acc4[0], p1 = acc4[1];
+        v0 = make_float4(p0.x + v0.x, p0.y + v0.y, p0.z + v0.z, p0.w + v0.w);
+        v1 = make_float4(p1.x + v1.x, p1.y + v1.y, p1.z + v1.z, p1.w + v1.w);
+      }
+      const uint4 out_v = make_uint4(
+          pk(v0.x * args.inv_a, v0.y * args.inv_a),
+          pk(v0.z * args.inv_a, v0.w * args.inv_a),
+          pk(v1.x * args.inv_a, v1.y * args.inv_a),
+          pk(v1.z * args.inv_a, v1.w * args.inv_a));
+      const size_t a_stride = (size_t)args.n0 * 128;
+      bf16* dst = args.dcond_exp + (size_t)out_r * 128 + c8_t;
 #pragma unroll 4
-    for (int a = 0; a < args.A; ++a) {
-      *reinterpret_cast<uint4*>(dst + (size_t)a * a_stride) = out_v;
+      for (int a = 0; a < args.A; ++a) {
+        *reinterpret_cast<uint4*>(dst + (size_t)a * a_stride) = out_v;
+      }
     }
+  }
+}
+
+// Fused pair-bias backward with optional in-place bf16 dz accumulation across stack blocks.
+// z [rows, 16] bf16, wb [4, 16] fp32, gamma [16] fp32, dbias [4, rows] fp32 -> dz [rows, 16] bf16, part [gridDim.x, 64] fp32.
+extern "C" __global__ __launch_bounds__(256) void pair_bias_bwd_acc_sm90(
+    const bf16* __restrict__ z,
+    const float* __restrict__ wb,
+    const float* __restrict__ gamma,
+    const float* __restrict__ dbias,
+    bf16* __restrict__ dz,
+    float* __restrict__ part,
+    int rows,
+    float eps,
+    int accum) {
+  pdl_wait();
+  pdl_trigger();
+  __shared__ float sw[64], red[8][64];
+  if (threadIdx.x < 64) sw[threadIdx.x] = wb[threadIdx.x] * gamma[threadIdx.x & 15];
+  __syncthreads();
+  float G[64];
+#pragma unroll
+  for (int i = 0; i < 64; ++i) G[i] = 0.f;
+  for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x) {
+    float x[16];
+    const uint4* pz = reinterpret_cast<const uint4*>(z + (size_t)r * 16);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint4 u = pz[i];
+      const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        x[8 * i + 2 * e] = __uint_as_float(w[e] << 16);
+        x[8 * i + 2 * e + 1] = __uint_as_float(w[e] & 0xffff0000u);
+      }
+    }
+    float mean = 0.f;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) mean += x[c];
+    mean *= 0.0625f;
+    float var = 0.f;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      x[c] -= mean;
+      var += x[c] * x[c];
+    }
+    const float rstd = rsqrtf(var * 0.0625f + eps);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) x[c] *= rstd;
+    float db[4], dzh[16];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) db[h] = dbias[(size_t)h * rows + r];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      dzh[c] = db[0] * sw[c] + db[1] * sw[16 + c] + db[2] * sw[32 + c] + db[3] * sw[48 + c];
+#pragma unroll
+      for (int h = 0; h < 4; ++h) G[h * 16 + c] += db[h] * x[c];
+    }
+    float m1 = 0.f, m2 = 0.f;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      m1 += dzh[c];
+      m2 += dzh[c] * x[c];
+    }
+    m1 *= 0.0625f;
+    m2 *= 0.0625f;
+    float o[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) o[c] = rstd * (dzh[c] - m1 - x[c] * m2);
+    uint4* pdz = reinterpret_cast<uint4*>(dz + (size_t)r * 16);
+    if (accum) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint4 u = pdz[i];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          o[8 * i + 2 * e] += __uint_as_float(w[e] << 16);
+          o[8 * i + 2 * e + 1] += __uint_as_float(w[e] & 0xffff0000u);
+        }
+      }
+    }
+    uint32_t wout[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wout[i] = pk(o[2 * i], o[2 * i + 1]);
+    pdz[0] = make_uint4(wout[0], wout[1], wout[2], wout[3]);
+    pdz[1] = make_uint4(wout[4], wout[5], wout[6], wout[7]);
+  }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+  for (int i = 0; i < 64; ++i) {
+    float v = G[i];
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    if (lane == 0) red[warp][i] = v;
+  }
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w][threadIdx.x];
+    part[(size_t)blockIdx.x * 64 + threadIdx.x] = s;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(64) void pair_bias_fin_sm90(
+    const float* __restrict__ part,
+    int nb,
+    const float* __restrict__ wb,
+    const float* __restrict__ gamma,
+    float* __restrict__ dgamma,
+    float* __restrict__ dwb) {
+  pdl_wait();
+  pdl_trigger();
+  __shared__ float sg[64];
+  const int tid = threadIdx.x;  // 0..63 = h*16 + c
+  float s = 0.f;
+  for (int b = 0; b < nb; ++b) s += part[(size_t)b * 64 + tid];
+  dwb[tid] = s * gamma[tid & 15];
+  sg[tid] = s * wb[tid];
+  __syncthreads();
+  if (tid < 16) {
+    dgamma[tid] = sg[tid] + sg[16 + tid] + sg[32 + tid] + sg[48 + tid];
   }
 }

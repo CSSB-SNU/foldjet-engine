@@ -231,6 +231,19 @@ class AtomDiTStack(_DiTStack):
         mask: torch.Tensor | None = None,
         uid: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            len(self.blocks) > 1
+            and self.backend == "cuda"
+            and single.is_cuda
+            and single.dtype is torch.bfloat16
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_device_capability(single.device) == (9, 0)
+        ):
+            from foldjet_engine.kernels.integrations import local_dit_h100
+
+            if local_dit_h100.serves_stack(self.blocks, single, cond, pair, mask, uid):
+                return local_dit_h100.run_stack(self.blocks, single, cond, pair, mask, uid)
         for block in self.blocks:
             single = block(single, cond, pair, mask) if uid is None else block(single, cond, pair, mask, uid=uid)
         return single

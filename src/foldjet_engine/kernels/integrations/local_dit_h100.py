@@ -235,7 +235,7 @@ def _slid_edges_bwd(do, dd, q, k, v, tables, a, n):
     return dqe, dke, dve, dbp
 
 
-def _slid_edges_add(edges, tables, dp, dz, z, gamma, wb, a, n):
+def _slid_edges_add(edges, tables, dp, dz, z, gamma, wb, a, n, *, z_edge=None):
     """Add ``_slid_edges_bwd``'s gradients: dq / dk / dv into ``dp[:, 128:512]`` (``edge_bwd_apply``: one CTA per (sample, head, 8 columns)
     adds the five windows in order, deterministic), and the pair LayerNorm / projection backward of the edge windows' bias
     (``edge_bias_bwd``) into ``dz`` at the edge windows. -> dz, the extra d gamma_pair [16] and d Wb [h, 16]."""
@@ -250,7 +250,8 @@ def _slid_edges_add(edges, tables, dp, dz, z, gamma, wb, a, n):
     else:
         ext.edge_bwd_apply(dp[:, DS:], keys, idx, dqe, dke, dve, a, n)
         dbp_sum = dbp.sum(0)
-    dz_e, part = ext.edge_bias_bwd(z[idx].contiguous(), gamma.float().contiguous(), wb.float().contiguous(), dbp_sum, _ld.EPS)
+    ze = z[idx].contiguous() if z_edge is None else z_edge
+    dz_e, part = ext.edge_bias_bwd(ze, gamma.float().contiguous(), wb.float().contiguous(), dbp_sum, _ld.EPS)
     dz.index_add_(0, idx, dz_e.to(dz.dtype))
     tot = part.sum(0)
     return dz, tot[:DP], tot[DP:].view(NH, DP)
@@ -1182,3 +1183,699 @@ def run_block(module, single, cond, pair, mask=None, uid=None):
     if torch.is_grad_enabled() and any(t.requires_grad for t in (single, cond, pair, *weights)):
         return _H100Block.apply(mask, uid, flags, single, cond, pair, *weights)
     return _fwd(single, cond, pair, mask, weights, False, *flags, uid=uid)[0]
+
+
+# ------------------------------------------------------------------------------------------------ multi-block H100 stack training
+TRAIN_STACK: bool = True
+
+
+def _block_flags(module) -> tuple:
+    opts = options(module)
+    assert opts is not None
+    kvm, ident, pars, noout, up, kqln, kq_eps, eps = opts
+    return (
+        kvm,
+        module.key_window in ("slide", "slide_qblock"),
+        module.key_window == "slide_qblock",
+        ident,
+        pars,
+        noout,
+        up,
+        kqln,
+        kq_eps,
+        eps,
+    )
+
+
+def serves_stack(blocks, single, cond, pair, mask=None, uid=None) -> bool:
+    """Whether ``run_stack`` serves this multi-block H100 bf16 training call."""
+    if not TRAIN_STACK or len(blocks) < 2 or not torch.is_grad_enabled():
+        return False
+    if not (single.is_cuda and torch.cuda.get_device_capability(single.device) == (9, 0)):
+        return False
+    if (single.dtype, cond.dtype, pair.dtype) != (BF, BF, BF):
+        return False
+    if single.ndim != 4 or single.shape[1] != 1:
+        return False
+    if any(b._supports_cuda(single, cond, pair, mask, uid) is not None for b in blocks):
+        return False
+    if not (
+        any(t.requires_grad for t in (single, cond, pair))
+        or any(p.requires_grad for b in blocks for p in b.parameters())
+    ):
+        return False
+    f0 = _block_flags(blocks[0])
+    return not any(_block_flags(b) != f0 for b in blocks[1:])
+
+
+def _launch_act_wgrad_on_ws(
+    dp, x1, xkv, du, gated, dab, x2, dt, hh, *, m: int, up: bool, fp8_io: bool, dev: torch.device, dev_idx: int, ws
+):
+    from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+    act_partials, s_act, act_subtiles = atom90_train.alloc_wgrad_act_partials(m, up, dev, dev_idx, target_waves=1)
+    if fp8_io:
+        f8_specs = [
+            (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0, 0, 1, 0, 0, 1.0, 0.25),
+            (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4, 0, 1, 0, 0, 1.0, 0.25),
+            (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8, 2, 1, 0, 0, 1.0, 0.25),
+            (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10, 2, 1, 0, 0, 1.0, 0.25),
+            (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18, 2, 1, 0, 0, 1.0, 0.25),
+        ]
+        for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
+            _t.record_stream(ws)
+        with torch.cuda.stream(ws):
+            atom90_train.launch_wgrad_subset_fp8(act_partials, m, s_act, act_subtiles, f8_specs, dev_idx)
+    else:
+        all_specs = [
+            (dp.data_ptr(), x1.data_ptr(), dp.stride(0), x1.stride(0), 2, 1, 0),
+            (dp.data_ptr() + 256 * 2, xkv.data_ptr(), dp.stride(0), xkv.stride(0), 2, 1, 4),
+            (du.data_ptr(), gated.data_ptr(), du.stride(0), gated.stride(0), 1, 1, 8),
+            (dab.data_ptr(), x2.data_ptr(), dab.stride(0), x2.stride(0), 4, 1, 10),
+            (dt.data_ptr(), hh.data_ptr(), dt.stride(0), hh.stride(0), 1, 2, 18),
+        ]
+        if up:
+            all_specs.append((dab.data_ptr() + 512 * 2, x2.data_ptr(), dab.stride(0), x2.stride(0), 2, 1, 22))
+        for _t in (act_partials, dp, x1, xkv, du, gated, dab, x2, dt, hh):
+            _t.record_stream(ws)
+        with torch.cuda.stream(ws):
+            atom90_train.launch_wgrad_subset_bf16(act_partials, m, s_act, act_subtiles, all_specs, dev_idx)
+    ev_wgrad_done = torch.cuda.Event()
+    ev_wgrad_done.record(ws)
+    return act_partials, s_act, act_subtiles, ev_wgrad_done
+
+
+class _H100Stack(torch.autograd.Function):
+    """Fused multi-block H100 AtomDiT training stack.
+
+    Eliminates cross-block boundaries:
+    - Pads ``single``, ``cond``, ``pair``, ``mask``/``uid`` once and keeps ``s2`` / ``dyp`` padded across all K blocks.
+    - Computes ``slide`` ``edge_index``, ``z_edge = z[e_idx]``, and ``tail_info`` once and shares them across all K blocks.
+    - Accumulates ``dpair`` in-place via ``pair_bias_bwd_acc_sm90`` (zero autograd ``dpair`` adds).
+    - Accumulates shared ``dcond`` in fp32 across K blocks and expands to ``[A, 1, n0, 128]`` bf16 once on block 0.
+    - Overlaps Block ``i``'s ``wgrad`` + ``finalize`` on the side stream into Block ``i-1``'s backward.
+    """
+
+    @staticmethod
+    def forward(ctx, mask, uid, flags, n_blocks: int, n_w_per_block: int, single, cond, pair, *all_weights):
+        from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom as k90
+        from foldjet_engine.kernels.augmented_attention.cuda import sm100_atom_local as local
+        from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+        parallel_kv, slide, qblock, ident, pars, noout, up, kqln, kq_eps, eps = flags
+        opts = (
+            (("IDENT",) if ident else ())
+            + (("PARS",) if pars else ())
+            + (("NOOUT",) if noout else ())
+            + (("KQLN",) if kqln else ())
+            + (("UP",) if up else ())
+        )
+        a, n0, n, m = _dims(single)
+        dev = single.device
+        shared = _shared(cond)
+        nmod = n if shared else m
+        opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+        has_tail = slide and ((mask is not None) or (not opt_on))
+
+        use_fp8_train = (
+            (not up)
+            and (not ident)
+            and (not noout)
+            and (not pars)
+            and (not kqln)
+            and shared
+            and (a % 4 == 0)
+            and (n % 32 == 0)
+            and (m >= 4096)
+            and (os.environ.get("FJE_ATOM_DIT_FP8", "0") == "1")
+        )
+        use_r4_prefwd = (
+            (not kqln)
+            and (not ident)
+            and (m >= 8192 or use_fp8_train)
+            and os.environ.get("FOLDJET_ATOM90_R4_PREFWD", "1") != "0"
+        )
+        use_r2_attn = (a >= 2) and os.environ.get("FOLDJET_ATOM90_R2_ATTN", "1") != "0"
+        use_r2_postfwd = (
+            (not up)
+            and (not noout)
+            and (not pars)
+            and (m >= 8192 or use_fp8_train)
+            and os.environ.get("FOLDJET_ATOM90_R2_POSTFWD", "1") != "0"
+        )
+
+        with torch.cuda.device(dev), torch.autocast("cuda", enabled=False):
+            s2 = _ld._padded(single.contiguous(), n).reshape(m, DS).contiguous()
+            c2 = (_ld._padded(cond[:1], n).reshape(n, DC) if shared else _ld._padded(cond, n).reshape(m, DC)).contiguous()
+            z = _ld._trunk(pair.contiguous(), n).contiguous()
+            kmask, u = _padded_keys(mask, uid, n0, n)
+            same_conf = _same_conformer(u, kmask, n) if u is not None else None
+
+            if slide:
+                ext = _edge_ext()
+                e_idx, e_keys, e_valid = ext.edge_index(kmask, u, n, n0, qblock, z)
+                e_keys = e_keys.contiguous()
+                z_edge = z[e_idx].contiguous()
+                t_info = tail_info(kmask, n0, qblock, z) if has_tail else s2.new_empty(0, dtype=torch.int64)
+            else:
+                e_idx = s2.new_empty(0, dtype=torch.int64)
+                e_keys = s2.new_empty(0, DS, dtype=torch.int64)
+                e_valid = None
+                z_edge = s2.new_empty(0, 32, DS, DP, dtype=z.dtype)
+                t_info = s2.new_empty(0, dtype=torch.int64)
+
+            use_fwd_ovl = (
+                (os.environ.get("FOLDJET_ATOM90_STACK_FWD_OVL", "1") != "0")
+                and (n_blocks > 1)
+                and (m >= 8192)
+            )
+            dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            ws = atom90_train.wgrad_side_stream(dev_idx) if use_fwd_ovl else None
+            main_stream = torch.cuda.current_stream(dev) if use_fwd_ovl else None
+            ev_shared = None
+            if use_fwd_ovl:
+                ev_shared = torch.cuda.Event()
+                ev_shared.record(main_stream)
+                for _t in (c2, z, kmask, same_conf, e_idx, e_keys, e_valid, z_edge, t_info):
+                    if _t is not None:
+                        _t.record_stream(ws)
+
+            def _prep_block(bi_idx: int):
+                bw_i = list(all_weights[bi_idx * n_w_per_block : (bi_idx + 1) * n_w_per_block])
+                wup_i = bw_i[_NW + (4 if kqln else 0)] if up else None
+                kq_i = torch.stack([w.float() for w in bw_i[_NW : _NW + 4]]).contiguous() if kqln else None
+                w27_i = bw_i[:_NW]
+                p_i = k90.pack([*w27_i, wup_i] if up else w27_i, False)
+                mod_i, mkv_i = k90.cond_fwd(c2, p_i, False, options=opts)
+                bias2_i = local.pair_bias_mma(z, p_i["gamma"], p_i["wbias"], kmask, n)
+                if same_conf is not None:
+                    bias2_i.masked_fill_(~same_conf[None], float("-inf"))
+                if slide:
+                    ext_i = _edge_ext()
+                    gamma_f = w27_i[_ld._GAMMA].float().contiguous()
+                    wb_f = w27_i[_ld._WBIAS].float().contiguous()
+                    e_bias_i = ext_i.edge_bias_fwd(z_edge, gamma_f, wb_f, e_valid, _ld.EPS)
+                    if has_tail:
+                        t_tb_i = torch.empty(1, tail_loop(n0), NH, 32, DS, device=dev, dtype=F32)
+                        ext_i.tail_bias_fwd(z, gamma_f, wb_f, t_info, _ld.EPS, t_tb_i[0])
+                    else:
+                        t_tb_i = s2.new_empty(0, 0, NH, 32, DS, dtype=F32)
+                else:
+                    e_bias_i = s2.new_empty(0, NH, 32, DS, dtype=F32)
+                    t_tb_i = s2.new_empty(0, 0, NH, 32, DS, dtype=F32)
+                return p_i, kq_i, mod_i, mkv_i, bias2_i, e_bias_i, t_tb_i
+
+            prefetched = None
+            ev_pref = None
+            if use_fwd_ovl:
+                assert ws is not None and main_stream is not None and ev_shared is not None
+                ws.wait_event(ev_shared)
+                # Block 0 prep on main_stream; Block 1..K-1 prefetched on ws during previous block's compute
+                cur_prep = _prep_block(0)
+                with torch.cuda.stream(ws):
+                    prefetched = _prep_block(1)
+                    for _t in prefetched[1:]:
+                        if isinstance(_t, torch.Tensor):
+                            _t.record_stream(main_stream)
+                ev_pref = torch.cuda.Event()
+                ev_pref.record(ws)
+            else:
+                cur_prep = None
+
+            per_block_saved: list[torch.Tensor] = []
+            for bi in range(n_blocks):
+                if use_fwd_ovl:
+                    assert ws is not None and main_stream is not None
+                    if bi == 0:
+                        p, kq, mod, mkv, bias2, e_bias, t_tb = cast("tuple", cur_prep)
+                    else:
+                        assert ev_pref is not None
+                        main_stream.wait_event(ev_pref)
+                        p, kq, mod, mkv, bias2, e_bias, t_tb = cast("tuple", prefetched)
+                        if bi + 1 < n_blocks:
+                            with torch.cuda.stream(ws):
+                                prefetched = _prep_block(bi + 1)
+                                for _t in prefetched[1:]:
+                                    if isinstance(_t, torch.Tensor):
+                                        _t.record_stream(main_stream)
+                            ev_pref = torch.cuda.Event()
+                            ev_pref.record(ws)
+                else:
+                    p, kq, mod, mkv, bias2, e_bias, t_tb = _prep_block(bi)
+
+                s2_in = s2
+                if use_r4_prefwd:
+                    q, sg, k, v, x1, xkv = atom90_train.pre_fwd_bf16(
+                        s2_in, mod, mkv, p, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv, fp8_io=use_fp8_train
+                    )
+                    qkr = s2_in.new_empty(0, 2 * DS)
+                else:
+                    q, sg, k, v, x1, xkv, *rest = cast(
+                        "tuple[torch.Tensor, ...]",
+                        k90.pre_fwd(
+                            s2_in, mod, mkv, p, False, save=True, eps=eps, nmod=nmod, parallel_kv=parallel_kv, options=opts, kq=kq, kq_eps=kq_eps
+                        ),
+                    )
+                    qkr = rest[0] if kqln else s2_in.new_empty(0, 2 * DS)
+
+                if use_r2_attn:
+                    o, lse = atom90_train.attn_fwd_bf16(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2, groups=1)
+                else:
+                    o, lse = local.attn_fwd_mma(q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), bias2)
+
+                if slide:
+                    _slid_edges(o, q, k, v, [(e_idx, e_keys, e_bias)], a, 1, n)
+                    if has_tail:
+                        _slid_tail(o, q, k, v, (t_info, t_tb), a, n)
+
+                o = o.view(m, DS)
+                if use_r2_postfwd:
+                    out, u_act, a2, x2, t_act = atom90_train.post_fwd_bf16(
+                        s2_in, o, sg, mod, p, save=True, eps=eps, nmod=nmod, fp8_io=use_fp8_train
+                    )
+                else:
+                    out, u_act, a2, x2, t_act = cast(
+                        "tuple[torch.Tensor, ...]",
+                        k90.post_fwd(s2_in, o, sg, mod, p, False, save=True, eps=eps, nmod=nmod, options=opts),
+                    )
+                if parallel_kv == 2:
+                    xkv = x1.new_empty(0, DS)
+
+                per_block_saved.extend(
+                    [s2_in, bias2, mod, mkv, q, k, v, sg, x1, xkv, o, lse, u_act, a2, x2, t_act, qkr, e_bias, t_tb]
+                )
+                s2 = out
+
+            y = _ld._unpadded(s2.view(a, 1, n, DS), single.shape)
+
+        ctx.flags = flags
+        ctx.n_blocks = n_blocks
+        ctx.n_w_per_block = n_w_per_block
+        ctx.single_shape = single.shape
+        ctx.cond_shape = cond.shape
+        ctx.pair_shape = pair.shape
+        ctx.shared = shared
+        ctx.has_tail = has_tail
+        ctx.save_for_backward(c2, z, e_idx, e_keys, z_edge, t_info, *per_block_saved, *all_weights)
+        if y._is_view():
+            y = torch.empty(0, dtype=y.dtype, device=y.device).set_(
+                y.untyped_storage(), y.storage_offset(), y.size(), y.stride()
+            )
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        from foldjet_engine.kernels.augmented_attention.cuda import sm90_atom as k90
+        from foldjet_engine.kernels.augmented_attention.cuda import sm100_atom_local as local
+        from foldjet_engine.kernels.swa_dit.cuda import atom90_train
+
+        parallel_kv, slide, _qblock, ident, pars, noout, up, kqln, kq_eps, eps = ctx.flags
+        opts = (
+            (("IDENT",) if ident else ())
+            + (("PARS",) if pars else ())
+            + (("NOOUT",) if noout else ())
+            + (("KQLN",) if kqln else ())
+            + (("UP",) if up else ())
+        )
+        n_blocks = ctx.n_blocks
+        n_w_per_block = ctx.n_w_per_block
+        shared = ctx.shared
+        has_tail = ctx.has_tail
+        single_shape = ctx.single_shape
+        cond_shape = ctx.cond_shape
+        pair_shape = ctx.pair_shape
+
+        saved_all = ctx.saved_tensors
+        c2, z, e_idx, e_keys, z_edge, t_info = saved_all[:6]
+        n_per_blk = 19
+        blk_start = 6
+        w_start = blk_start + n_blocks * n_per_blk
+        all_weights = saved_all[w_start:]
+
+        a = single_shape[0]
+        n0 = single_shape[2]
+        n = _ld._padded_length(n0)
+        m = a * n
+        nmod = n if shared else m
+        dev = dy.device
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+
+        opt_on = os.environ.get("FOLDJET_ATOM90_FUSED_WGRAD", "1") != "0"
+        use_fused_wgrad = opt_on
+        sh = (4, n, 1) if (shared and a % 4 == 0 and n % 32 == 0) else None
+        use_r2_rowbwd = (
+            (not up)
+            and (not ident)
+            and (not noout)
+            and (not pars)
+            and (m >= 4096)
+            and os.environ.get("FOLDJET_ATOM90_R2_ROWBWD", "1") != "0"
+        )
+        use_r2_attn = (a >= 2) and os.environ.get("FOLDJET_ATOM90_R2_ATTN", "1") != "0"
+        use_r4_prebwd = (
+            (not ident)
+            and (sh is not None)
+            and (m >= 4096)
+            and os.environ.get("FOLDJET_ATOM90_R4_PREBWD", "1") != "0"
+        )
+        use_r2_cond = shared and (c2.dtype == BF) and (n % 16 == 0) and os.environ.get("FOLDJET_ATOM90_R2_COND", "1") != "0"
+        ovl_mode = (
+            os.environ.get("FOLDJET_ATOM90_STACK_OVL", "full")
+            if (use_fused_wgrad and shared and m >= 8192)
+            else "0"
+        )
+        wgrad_ovl_mode = (
+            os.environ.get("FOLDJET_ATOM90_R4_WGRAD_OVERLAP", "cond_s12")
+            if (use_fused_wgrad and shared and m >= 8192)
+            else "0"
+        )
+
+        all_w_grads: list[list[torch.Tensor] | None] = [None] * n_blocks
+
+        with torch.cuda.device(dev), torch.autocast("cuda", enabled=False):
+            dyp = _ld._padded(dy.to(BF).contiguous(), n).reshape(m, DS).contiguous()
+            dz_acc = torch.empty_like(z)
+            dc_acc = torch.empty(n0, DC, device=dev, dtype=F32) if use_r2_cond else None
+            dc_fallback_acc: torch.Tensor | None = None
+            dcond_fused: torch.Tensor | None = None
+            ws = atom90_train.wgrad_side_stream(dev_idx)
+            main_stream = torch.cuda.current_stream(dev)
+            ws_used = False
+            ev_dc_ws: torch.cuda.Event | None = None
+
+            for bi in range(n_blocks - 1, -1, -1):
+                off = blk_start + bi * n_per_blk
+                s2, bias2, mod, mkv, q, k, v, sg, x1, xkv, o, lse, u_act, a2, x2, t_act, qkr, e_bias, t_tb = saved_all[
+                    off : off + n_per_blk
+                ]
+                if parallel_kv == 2:
+                    xkv = x1
+                bw = list(all_weights[bi * n_w_per_block : (bi + 1) * n_w_per_block])
+                wup = bw[_NW + (4 if kqln else 0)] if up else None
+                kq = torch.stack([w.float() for w in bw[_NW : _NW + 4]]).contiguous() if kqln else None
+                kq_leaves = bw[_NW : _NW + 4] if kqln else []
+                weights = bw[:_NW]
+                pw = [*weights, wup] if up else weights
+                p, pb = k90.pack(pw, False), k90.pack_bwd(pw, False)
+                fp8_io = x1.dtype == torch.uint8
+
+                if use_r2_rowbwd:
+                    dt, hh, dab, dmod, cs_st = atom90_train.tr_bwd_bf16(dyp, t_act, mod, x2, p, pb, nmod=nmod, shared=sh)
+                else:
+                    dt, hh, dab, dmod, cs_st = k90.tr_bwd(dyp, t_act, mod, x2, p, pb, False, nmod=nmod, shared=sh, options=opts)
+
+                dp = torch.empty(m, 512, device=dev, dtype=BF)
+                if use_r2_rowbwd and sh is not None:
+                    da2, du, gated, do, dd, cs_so, cs_sc2 = atom90_train.post_bwd_bf16(
+                        dab, dyp, a2, mod, u_act, sg, o, pb, dmod, dp, n, eps=eps, nmod=nmod, shared=sh
+                    )
+                else:
+                    da2, du, gated, do, dd, cs_so, cs_sc2 = k90.post_bwd(
+                        dab, dyp, s2 if pars else a2, mod, u_act, sg, o, pb, dmod, dp, n, False, eps=eps, nmod=nmod, shared=sh, options=opts
+                    )
+
+                if slide:
+                    etab = (e_idx, e_keys, e_bias)
+                    edges = _slid_edges_bwd(do, dd, q, k, v, etab, a, n)
+                    if has_tail:
+                        ttab = (t_info, t_tb)
+                        tails = _slid_tail_bwd(do, dd, q, k, v, ttab, a, n)
+
+                if use_r2_attn:
+                    dbias = atom90_train.attn_bwd_bf16(
+                        q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), do.view(a, n, DS), bias2, lse, dd, dp[:, DS:]
+                    )
+                else:
+                    dbias = local.attn_bwd_mma(
+                        q.view(a, n, DS), k.view(a, n, DS), v.view(a, n, DS), do.view(a, n, DS), bias2, lse, dd, dp[:, DS:], False
+                    )
+
+                dgamma_pair, dwb = atom90_train.pair_bias_bwd_bf16(
+                    z, p["gamma"], p["wbias"], dbias, dz_acc, accum=(bi < n_blocks - 1), eps=_ld.EPS
+                )
+                if slide:
+                    _, dg_e, dwb_e = _slid_edges_add(
+                        edges, etab, dp, dz_acc, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n, z_edge=z_edge
+                    )
+                    if has_tail:
+                        dg_t, dwb_t = _slid_tail_add(tails, ttab, dp, dz_acc, z, weights[_ld._GAMMA], weights[_ld._WBIAS], a, n)
+                        dgamma_pair, dwb = dgamma_pair + dg_e + dg_t, dwb + dwb_e + dwb_t
+                    else:
+                        dgamma_pair, dwb = dgamma_pair + dg_e, dwb + dwb_e
+
+                if kqln:
+                    cs_kq = k90.kqln_bwd(dp, qkr, kq, False, kq_eps)
+
+                if use_r4_prebwd:
+                    dx, dmkv, cs_sc1, cs_bs, cs_bq = atom90_train.pre_bwd_bf16(
+                        dp, x1, s2, mod, mkv, da2, pb, p, dmod, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv
+                    )
+                else:
+                    dx, dmkv, cs_sc1, cs_bs, cs_bq = k90.pre_bwd(
+                        dp, x1, s2, mod, mkv, da2, pb, p, dmod, False, eps=eps, nmod=nmod, shared=sh, parallel_kv=parallel_kv, options=opts
+                    )
+
+                # Feed dx directly as dyp to block bi-1 (zero pad/unpad copy!)
+                dyp = dx
+
+                outs = [torch.empty(w.shape, device=dev, dtype=w.dtype) for w in weights]
+                out_dwu = torch.empty(wup.shape, device=dev, dtype=wup.dtype) if up and wup is not None else None
+                acc_mode = 1 if bi == n_blocks - 1 else (3 if bi == 0 else 2)
+
+                run_full_on_ws = (ovl_mode == "full") and (bi > 0) and use_r2_cond and use_fused_wgrad
+                if run_full_on_ws:
+                    ev_ready = torch.cuda.Event()
+                    ev_ready.record(main_stream)
+                    ws.wait_event(ev_ready)
+                    ws_used = True
+                    precomputed_act = _launch_act_wgrad_on_ws(
+                        dp, x1, xkv, du, gated, dab, x2, dt, hh, m=m, up=up, fp8_io=fp8_io, dev=dev, dev_idx=dev_idx, ws=ws
+                    )
+                    for _t in (dmod, dmkv, c2, dc_acc, cs_sc1, cs_bq, cs_so, cs_sc2, cs_st, cs_bs, dgamma_pair, dwb, *outs):
+                        if _t is not None:
+                            _t.record_stream(ws)
+                    if out_dwu is not None:
+                        out_dwu.record_stream(ws)
+                    with torch.cuda.stream(ws):
+                        _, nc, dmod_f, dmkv_f = atom90_train.cond_bwd_shared_bf16(
+                            dmod.view(-1, n, 768),
+                            dmkv.view(-1, n, 256),
+                            c2,
+                            weights,
+                            a=a,
+                            n0=n0,
+                            eps=_ld.EPS,
+                            ident=ident,
+                            dc_acc=dc_acc,
+                            acc_mode=acc_mode,
+                        )
+                        if bi == 1:
+                            ev_dc_ws = torch.cuda.Event()
+                            ev_dc_ws.record(ws)
+                        c2g = c2.float()
+                        atom90_train.wgrad_and_finalize_bf16(
+                            dp=dp,
+                            x1=x1,
+                            xkv=xkv,
+                            du=du,
+                            gated=gated,
+                            dab=dab,
+                            x2=x2,
+                            dt=dt,
+                            hh=hh,
+                            dmod=dmod_f,
+                            dmkv=dmkv_f,
+                            nc=nc,
+                            c2g=c2g,
+                            shared=True,
+                            up=up,
+                            cs_sc1=cs_sc1,
+                            cs_bq=cs_bq,
+                            cs_so=cs_so,
+                            cs_sc2=cs_sc2,
+                            cs_st=cs_st,
+                            cs_bs=cs_bs,
+                            dgamma_pair=dgamma_pair,
+                            dwb=dwb,
+                            weights=weights,
+                            outs=outs,
+                            out_dwu=out_dwu,
+                            device_index=dev_idx,
+                            precomputed_act=precomputed_act,
+                            defer_finalize_on_ws=False,
+                        )
+                    dwu = out_dwu
+                else:
+                    precomputed_act = None
+                    if wgrad_ovl_mode != "0" or fp8_io:
+                        ev_ready = torch.cuda.Event()
+                        ev_ready.record(main_stream)
+                        ws.wait_event(ev_ready)
+                        ws_used = True
+                        precomputed_act = _launch_act_wgrad_on_ws(
+                            dp, x1, xkv, du, gated, dab, x2, dt, hh, m=m, up=up, fp8_io=fp8_io, dev=dev, dev_idx=dev_idx, ws=ws
+                        )
+
+                    if use_r2_cond:
+                        if bi == 0 and ev_dc_ws is not None:
+                            main_stream.wait_event(ev_dc_ws)
+                        dcond_out, nc, dmod, dmkv = atom90_train.cond_bwd_shared_bf16(
+                            dmod.view(-1, n, 768),
+                            dmkv.view(-1, n, 256),
+                            c2,
+                            weights,
+                            a=a,
+                            n0=n0,
+                            eps=_ld.EPS,
+                            ident=ident,
+                            dc_acc=dc_acc,
+                            acc_mode=acc_mode,
+                        )
+                        if bi == 0:
+                            dcond_fused = dcond_out
+                        c2g = c2.float()
+                    elif shared:
+                        if n % k90.ROWS == 0:
+                            dc, nc, dmod, dmkv = k90.cond_bwd_shared(dmod.view(-1, n, 768), dmkv.view(-1, n, 256), c2, pb, False, a, options=opts)
+                            c2g = c2.float()
+                        else:
+                            dc, nc, dmod, dmkv, c2g = _cond_bwd_shared(dmod, dmkv, c2, weights, a, n)
+                        dc_fallback_acc = dc.float() if dc_fallback_acc is None else dc_fallback_acc.add_(dc)
+                    else:
+                        dc, nc = k90.cond_bwd(dmod, dmkv, c2, pb, False, options=opts)
+                        c2g = c2
+                        dc_fallback_acc = dc if dc_fallback_acc is None else dc_fallback_acc.add_(dc)
+
+                    if use_fused_wgrad:
+                        defer_fin = (ovl_mode == "finalize") and (bi > 0) and (precomputed_act is not None)
+                        atom90_train.wgrad_and_finalize_bf16(
+                            dp=dp,
+                            x1=x1,
+                            xkv=xkv,
+                            du=du,
+                            gated=gated,
+                            dab=dab,
+                            x2=x2,
+                            dt=dt,
+                            hh=hh,
+                            dmod=dmod,
+                            dmkv=dmkv,
+                            nc=nc,
+                            c2g=c2g,
+                            shared=shared,
+                            up=up,
+                            cs_sc1=cs_sc1,
+                            cs_bq=cs_bq,
+                            cs_so=cs_so,
+                            cs_sc2=cs_sc2,
+                            cs_st=cs_st,
+                            cs_bs=cs_bs,
+                            dgamma_pair=dgamma_pair,
+                            dwb=dwb,
+                            weights=weights,
+                            outs=outs,
+                            out_dwu=out_dwu,
+                            device_index=dev_idx,
+                            precomputed_act=precomputed_act,
+                            defer_finalize_on_ws=defer_fin,
+                        )
+                        dwu = out_dwu
+                    else:
+                        mm = lambda x, y: _mmT(x, y, False)
+                        dwgq = mm(dp[:, 0:256], x1)
+                        dwkv = mm(dp[:, 256:512], xkv)
+                        dwo = mm(du, gated)
+                        dwab = mm(dab[:, :512], x2)
+                        dwu = mm(dab[:, 512:], x2) if up else None
+                        dwd = mm(dt, hh)
+                        dc1 = mm(dmod[:, 0:256], nc)
+                        dc2 = mm(dmod[:, 384:640], nc)
+                        dckv = mm(dmkv, nc)
+                        dwso = mm(dmod[:, 256:384], c2g)
+                        dwst = mm(dmod[:, 640:768], c2g)
+                        k90.finalize(
+                            {
+                                "dwgq": dwgq,
+                                "dwkv": dwkv,
+                                "dwo": dwo,
+                                "dwab": dwab,
+                                "dwd": dwd,
+                                "dc1": dc1,
+                                "dc2": dc2,
+                                "dckv": dckv,
+                                "dwso": dwso,
+                                "dwst": dwst,
+                                "cs_sc1": cs_sc1,
+                                "cs_bq": cs_bq,
+                                "cs_so": cs_so,
+                                "cs_sc2": cs_sc2,
+                                "cs_st": cs_st,
+                                "cs_bs": cs_bs,
+                                "dgamma_pair": dgamma_pair,
+                                "dwb": dwb,
+                            },
+                            weights,
+                            outs,
+                            dev_idx,
+                        )
+
+                kq_grads = [cs_kq[128 * i : 128 * (i + 1)].to(w.dtype).clone() for i, w in enumerate(kq_leaves)] if kqln else []
+                up_grads = (
+                    [cast(torch.Tensor, dwu).to(cast(torch.Tensor, wup).dtype)]
+                    if (up and not use_fused_wgrad)
+                    else ([cast(torch.Tensor, dwu)] if up else [])
+                )
+                all_w_grads[bi] = [*outs, *kq_grads, *up_grads]
+
+            if ws_used:
+                ev_ws_end = torch.cuda.Event()
+                ev_ws_end.record(ws)
+                main_stream.wait_event(ev_ws_end)
+
+            dsingle = _ld._unpadded(dyp.view(a, 1, n, DS), single_shape)
+            if dcond_fused is not None:
+                dcond = dcond_fused
+            elif shared:
+                dcond = _ld._unpadded(
+                    cast(torch.Tensor, dc_fallback_acc).view(1, 1, n, DC).to(BF).expand(a, 1, n, DC).contiguous(),
+                    cond_shape,
+                )
+            else:
+                dcond = _ld._unpadded(cast(torch.Tensor, dc_fallback_acc).view(a, 1, n, DC), cond_shape)
+            dpair = dz_acc[: pair_shape[1]].reshape(pair_shape)
+
+        flat_w_grads: list[torch.Tensor] = []
+        for g_list in all_w_grads:
+            assert g_list is not None
+            flat_w_grads.extend(g_list)
+        return (None, None, None, None, None, dsingle, dcond, dpair, *flat_w_grads)
+
+
+def run_stack(blocks, single, cond, pair, mask=None, uid=None):
+    """Run ``blocks`` through the fused multi-block H100 training stack; ``serves_stack`` must have accepted the call."""
+    flags = _block_flags(blocks[0])
+    if not (cond.is_contiguous() or _shared(cond)):
+        cond = cond.contiguous()
+    if mask is not None and mask.shape[0] > 1:
+        mask = mask[:1]
+    if uid is not None and uid.shape[0] > 1:
+        uid = uid[:1]
+    all_weights: list[torch.Tensor] = []
+    n_w_per_block = 0
+    for b in blocks:
+        bw = _weights_of(b)
+        n_w_per_block = len(bw)
+        all_weights.extend(bw)
+    with torch.autocast("cuda", enabled=False):
+        return _H100Stack.apply(
+            None if mask is None else mask.contiguous(),
+            uid,
+            flags,
+            len(blocks),
+            n_w_per_block,
+            single.contiguous(),
+            cond,
+            pair.contiguous(),
+            *all_weights,
+        )
