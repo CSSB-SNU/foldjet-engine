@@ -76,6 +76,11 @@ def ext_tail_front_train():
 
 
 @functools.lru_cache(maxsize=None)
+def ext_tail_transition_train():
+    return _load("pair_block_tail_transition_train_sm90_v3", "tail_transition_train_sm90.cu", f"-I{_pdl.INCLUDE}")
+
+
+@functools.lru_cache(maxsize=None)
 def ext_trimul_k3_transition_train():
     return _load("pair_block_trimul_k3_transition_train_sm90_v2", "trimul_k3_transition_train_sm90.cu")
 
@@ -103,6 +108,7 @@ def trimul_k3_transition_train(
     """MiniWorld training boundary fusion: Bidirectional TriMul K3 + Pair Transition forward in one BF16 kernel.
     Returns (out, y, xn_tm, ro_tm, xn_tr, rstd_tr, c1_tr) without reading y back from HBM.
     When norm_mode=4 (GroupRMSNorm G=4), ro_tm and rstd_tr have shape [M, 4] fp32."""
+    extra = (int(k1_groups), int(tr_groups), int(norm_mode)) if (k1_groups != 1 or tr_groups != 1 or norm_mode != 0) else ()
     return ext_trimul_k3_transition_train().trimul_k3_transition_train(
         x,
         tri,
@@ -119,17 +125,38 @@ def trimul_k3_transition_train(
         tgb,
         float(eps_tm),
         float(eps_tr),
-        int(k1_groups),
-        int(tr_groups),
-        int(norm_mode),
+        *extra,
     )
 
 
-def tail_front_train(x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, length: int, eps2: float, scale: float, flip: bool, h16: bool = False):
+def tail_front_train(
+    x,
+    o,
+    g1,
+    wo1,
+    w4,
+    wb16,
+    lnw2,
+    lnb2,
+    mask,
+    length: int,
+    eps2: float,
+    scale: float,
+    flip: bool,
+    h16: bool = False,
+):
     """Training Boundary C fusion: starting-node TriAttn tail + ending-node TriAttn front in one BF16/H16 kernel.
     Returns (y, q2, k2, v2, g2, sbias2) without reading y back from HBM; when h16=True, q2/k2/v2/sbias2 are FP16."""
     return ext_tail_front_train().tail_front_train(
         x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, int(length), float(eps2), float(scale), bool(flip), bool(h16)
+    )
+
+
+def tail_transition_train(y1, o2, g2, wo2, wa, wb, wst, tgw, tgb, length: int, eps_tr: float):
+    """Training Boundary D fusion: ending-node TriAttn tail + pair Transition forward in one BF16 kernel.
+    Returns (out, z, xn_tr, rstd_tr, c1_tr) without reading z back from HBM."""
+    return ext_tail_transition_train().tail_transition_train(
+        y1, o2, g2, wo2, wa, wb, wst, tgw, tgb, int(length), float(eps_tr), PDL
     )
 
 

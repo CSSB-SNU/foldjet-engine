@@ -499,9 +499,166 @@ class _AttentionPairTrainFn(torch.autograd.Function):
         return (None, None, None, dx, None, *s_pgrads, *e_pgrads)
 
 
-def forward_attention_pair_train(starting, ending, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
-    """Training ``ending(starting(pair, mask), mask)`` with Boundary C fused via ``tail_front_train_sm90``."""
+def train_ending_transition_refusal(trans, pair: torch.Tensor) -> str | None:
+    """None when training Boundary D fusion (ending TriAttn tail + pair Transition) serves ``trans`` on ``pair``."""
+    if not TRAIN_FUSE:
+        return "disabled"
+    if trans.dead or trans.d_hidden != 128 or trans.n != 4 or getattr(trans, "backend", "pytorch") != "cuda":
+        return "pair Transition must be live d 128 / n 4 on cuda backend"
+    if getattr(trans, "groups", 1) != 1 or getattr(trans, "norm", "layernorm") != "layernorm":
+        return "standard LayerNorm + dense Transition required"
+    if trans.ln_in.weight is None or trans.ln_in.bias is None:
+        return "Transition LayerNorm has no affine"
+    mats = (trans.expand_a.weight, trans.expand_b.weight, trans.squeeze.weight)
+    if any(p.dtype not in (torch.bfloat16, torch.float32) for p in mats) or len({p.dtype for p in mats}) != 1:
+        return "Transition projections must share one dtype, bfloat16 or float32"
+    from foldjet_engine.kernels.transition.cuda import fp8_sm90a, fused_sm90a
+
+    if fp8_sm90a.POLICY is not None:
+        return "opt-in FP8 Transition route is armed"
+    if not fused_sm90a.supported(pair, mats[0], mats[2]):
+        return "fused sm90a Transition does not support this call"
+    return None
+
+
+class _AttentionPairTransitionTrainFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, eps_s: float, eps_e: float, eps_tr: float, flip_e: bool, pair: torch.Tensor, mask: torch.Tensor, *params):
+        from foldjet_engine.kernels.pair_block import cuda as pbc
+        from foldjet_engine.kernels.transition.cuda import fused_sm90a
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+        s_params = params[:8]
+        e_params = params[8:16]
+        tgw, tgb, wa_orig, wb_orig, ws_orig = params[16:21]
+        B, L, _, C = pair.shape
+        x = pair.contiguous()
+        m = hs._mod()
+        sw4, swb16, swo16 = hs._pack_params(*s_params[2:])
+        ew4, ewb16, ewo16 = hs._pack_params(*e_params[2:])
+        slw, slb = s_params[0].float().contiguous(), s_params[1].float().contiguous()
+        elw, elb = e_params[0].float().contiguous(), e_params[1].float().contiguous()
+        wa, wb, ws, wst = fused_sm90a._cuda_prepare(wa_orig, wb_orig, ws_orig)
+        wa, wb, ws = wa.contiguous(), wb.contiguous(), ws.contiguous()
+        tgw_f, tgb_f = tgw.float().contiguous(), tgb.float().contiguous()
+        empty = torch.empty(0, device=x.device)
+        m_arg = mask.contiguous() if mask.numel() > 0 else empty.bool()
+        shp = (B, L, L, hs.H, hs.D)
+
+        sparse_on = hs.SPARSE_TOPK > 0 and 128 <= L <= 2048 and L % 64 == 0 and hs.SPARSE_TOPK < L // 64
+        qkv_win_on = hs.BWD_QKV_WIN and L in (256, 512)
+        use_fp8 = hs.TRAIN_FP8 and L >= 384 and L % 128 == 0 and not sparse_on and not qkv_win_on
+        use_h16 = not use_fp8 and hs.TRAIN_H16 and L >= 384 and L % 128 == 0 and not sparse_on and not qkv_win_on
+
+        # 1. Starting front + core
+        if use_fp8:
+            vscale1, vinv1 = m.tri_f8_vscale(sw4)
+            ovf1 = hs._OVF.setdefault(x.device, torch.zeros(1, dtype=torch.int32, device=x.device))
+            q1, k1, v1, g1, sbias1, vt1 = m.tri_front_vt(
+                x.view(-1, C), slw, slb, eps_s, sw4, swb16, m_arg, B, L, hs.D**-0.5, False, vinv1, ovf1, 1, flip=False, gate=True
+            )
+            o1, lse1 = hs._core_h16(("TA_F8PV=1",)).triattn_fwd_h16(
+                q1.view(shp), k1.view(shp), k1.view(shp), sbias1, hs.D**-0.5, True, vt=vt1, vscale=vscale1.repeat(B)
+            )[:2]
+        else:
+            q1, k1, v1, g1, sbias1 = m.tri_front(
+                x.view(-1, C), slw, slb, eps_s, sw4, swb16, m_arg, B, L, hs.D**-0.5, False, use_h16, True, False
+            )
+            o1, lse1 = _train_core_fwd(hs, q1, k1, v1, sbias1, B, L, use_h16=use_h16)
+
+        # 2. Boundary C: starting tail + ending front (+ core)
+        if use_fp8:
+            y1 = m.tri_tail(g1, o1.view(-1, C), x.view(-1, C), swo16, empty.bfloat16(), L, False).view(B, L, L, C)
+            front_flip = flip_e and L <= 384
+            vscale2, vinv2 = m.tri_f8_vscale(ew4)
+            ovf2 = hs._OVF.setdefault(x.device, torch.zeros(1, dtype=torch.int32, device=x.device))
+            m_e = m_arg if (not flip_e or front_flip) else empty.bool()
+            q2, k2, v2, g2, sbias2, vt2 = m.tri_front_vt(
+                y1.view(-1, C), elw, elb, eps_e, ew4, ewb16, m_e, B, L, hs.D**-0.5, True, vinv2, ovf2, 1, flip=front_flip, gate=True
+            )
+            if flip_e and not front_flip:
+                sbias2 = hs.flip_bias(sbias2, mask if mask.numel() > 0 else None)
+            o2, lse2 = hs._core_h16(("TA_F8PV=1",)).triattn_fwd_h16(
+                q2.view(shp), k2.view(shp), k2.view(shp), sbias2, hs.D**-0.5, True, vt=vt2, vscale=vscale2.repeat(B)
+            )[:2]
+        else:
+            y1, q2, k2, v2, g2, sbias2 = pbc.tail_front_train(
+                x, o1.view(-1, C), g1, swo16, ew4, ewb16, elw, elb, m_arg, L, eps_e, hs.D**-0.5, flip_e, use_h16
+            )
+            o2, lse2 = _train_core_fwd(hs, q2, k2, v2, sbias2, B, L, use_h16=use_h16)
+
+        # 3. Fused Boundary D: Ending TriAttn tail + Pair Transition forward (eliminates 151 MB z HBM read!)
+        out, z, xn_tr, rstd_tr, c1_tr = pbc.tail_transition_train(
+            y1, o2.view(-1, C), g2, ewo16, wa, wb, wst, tgw_f, tgb_f, L, eps_tr
+        )
+
+        ctx.cfg = (eps_s, eps_e, flip_e, (tgw.dtype, tgb.dtype, wa_orig.dtype, wb_orig.dtype, ws_orig.dtype))
+        ctx.save_for_backward(
+            x, y1, *s_params, *e_params,
+            q1, k1, v1, g1, sbias1, o1, lse1, sw4, swo16,
+            q2, k2, v2, g2, sbias2, o2, lse2, ew4, ewo16,
+            z, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        from foldjet_engine.kernels.transition.cuda import fused_sm90a
+        from foldjet_engine.kernels.triangle_attention.cuda import h100_sm90 as hs
+
+        eps_s, eps_e, flip_e, tr_dtypes = ctx.cfg
+        gdt, bdt, adt, bwdt, sdt = tr_dtypes
+        saved = ctx.saved_tensors
+        x, y1 = saved[0], saved[1]
+        s_params = saved[2:10]
+        e_params = saved[10:18]
+        saved_s = saved[18:27]
+        saved_e = saved[27:36]
+        z, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws = saved[36:44]
+
+        need_s = any(ctx.needs_input_grad[6:14])
+        need_e = any(ctx.needs_input_grad[14:22])
+        need_tr = any(ctx.needs_input_grad[22:27])
+
+        dy_flat = dy.reshape(-1, dy.shape[-1]).contiguous()
+        if fused_sm90a.FROZEN_BWD and not need_tr:
+            (dz,) = fused_sm90a._bwd_frozen_launch(dy_flat, z, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws)
+            tr_pgrads = (None, None, None, None, None)
+        else:
+            dz, dgam, dbeta, dwa, dwb, dws = fused_sm90a._bwd_launch(
+                dy_flat, z, xn_tr, rstd_tr, c1_tr, tgw_f, wa, wb, ws, adt == torch.float32
+            )
+            tr_pgrads = (dgam.to(gdt), dbeta.to(bdt), dwa.to(adt), dwb.to(bwdt), dws.to(sdt))
+
+        e_grads = hs.train_backward(
+            dz.view_as(x), y1, *e_params, eps_e, None, saved_e, trans=True, flip=flip_e, wgrad=need_e
+        )
+        dy1 = e_grads[0]
+        s_grads = hs.train_backward(
+            dy1, x, *s_params, eps_s, None, saved_s, trans=False, flip=False, wgrad=need_s
+        )
+        dx = s_grads[0]
+        s_pgrads = [g if g.numel() else None for g in s_grads[1:]]
+        e_pgrads = [g if g.numel() else None for g in e_grads[1:]]
+        return (None, None, None, None, dx, None, *s_pgrads, *e_pgrads, *tr_pgrads)
+
+
+def forward_attention_pair_train(starting, ending, pair: torch.Tensor, mask: torch.Tensor | None, trans=None) -> torch.Tensor:
+    """Training ``ending(starting(pair, mask), mask)`` with Boundary C fused via ``tail_front_train_sm90``,
+    and optionally Boundary D (ending tail + pair Transition) fused via ``tail_transition_train_sm90``."""
     m = mask if mask is not None else pair.new_empty(0, dtype=torch.bool)
+    if trans is not None:
+        return _AttentionPairTransitionTrainFn.apply(
+            starting.ln_pair.eps,
+            ending.ln_pair.eps,
+            trans.ln_in.eps,
+            not ending.transposed_bias,
+            pair.contiguous(),
+            m,
+            *ta._params(starting),
+            *ta._params(ending),
+            *_transition_args(trans),
+        )
     return _AttentionPairTrainFn.apply(
         starting.ln_pair.eps,
         ending.ln_pair.eps,
