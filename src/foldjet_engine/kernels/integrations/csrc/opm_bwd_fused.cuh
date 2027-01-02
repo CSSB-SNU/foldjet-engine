@@ -744,8 +744,8 @@ __global__ void __launch_bounds__(384) opm_bwd_dside_dual_kernel(const __grid_co
 }  // namespace bwd_zero_do
 }  // namespace
 
-// Zero-dO fused OPM backward from pre-scaled dzp [N, N, 128] bf16: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32}
-std::vector<torch::Tensor> opm_bwd_fused_zero_do_prescaled(
+// Zero-dO fused OPM dual-side dA/dB from pre-scaled dzp [N, N, 128] bf16: returns {dA [S, N*32] bf16, dB [S, N*32] bf16}
+std::vector<torch::Tensor> opm_bwd_dside_prescaled(
     torch::Tensor dzp, torch::Tensor wot, torch::Tensor a2, torch::Tensor bt,
     int64_t N, int64_t S) {
   using namespace bwd_zero_do;
@@ -844,9 +844,16 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do_prescaled(
     }
   }
 
-  // 3. dWo (reuses 0-bank-conflict opm_bwd_dwo_prescaled directly on dzp!)
+  return {dA, dB};
+}
+
+// Zero-dO fused OPM backward from pre-scaled dzp [N, N, 128] bf16: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32}
+std::vector<torch::Tensor> opm_bwd_fused_zero_do_prescaled(
+    torch::Tensor dzp, torch::Tensor wot, torch::Tensor a2, torch::Tensor bt,
+    int64_t N, int64_t S) {
+  auto side = opm_bwd_dside_prescaled(dzp, wot, a2, bt, N, S);
   auto dWo = opm_bwd_dwo_prescaled(dzp, a2, bt, N, S);
-  return {dA, dB, dWo};
+  return {side[0], side[1], dWo};
 }
 
 // Zero-dO fused OPM backward: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32, dbo [128] fp32}

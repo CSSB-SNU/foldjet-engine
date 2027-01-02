@@ -3550,9 +3550,14 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     p.n = (int)N; p.Sp = (int)S; p.bw = is_norm ? 0 : (int)bits.size(1);
     p.tilesI = (int)((N + 15) / 16); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
     p.dmin = (float)dmin; p.doff = (float)doff; p.after = after != 0;
-    static bool ready = false;
-    if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
-    cf16::opm16FusedK<<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    static bool ready = false, ready_s64 = false;
+    if (p.Sp == 64) {
+      if (!ready_s64) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK_s64, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::LayS64::SMEM)); ready_s64 = true; }
+      cf16::opm16FusedK_s64<<<std::min(mw::sm_count(), p.tiles), 384, cf16::LayS64::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    } else {
+      if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
+      cf16::opm16FusedK<<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return z;
   }
@@ -3636,6 +3641,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("dzp"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
   m.def("opm_bwd_fused_zero_do", &opm_bwd_fused_zero_do, "Zero-dO, Zero-dzp Hopper WGMMA+TMA OPM backward (dA, dB, dWo, dbo)",
         py::arg("dz"), py::arg("norm"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"), py::arg("after") = 0);
+  m.def("opm_bwd_dside_prescaled", &opm_bwd_dside_prescaled, "Zero-dO Hopper WGMMA+TMA dual-side dA/dB from prescaled dzp",
+        py::arg("dzp"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("N"), py::arg("S"));
   m.def("opm_bwd_fused_zero_do_prescaled", &opm_bwd_fused_zero_do_prescaled, "Zero-dO Hopper WGMMA+TMA OPM backward from prescaled dzp (dA, dB, dWo)",
         py::arg("dzp"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
 #endif

@@ -153,14 +153,15 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
   const int stride = (int)gridDim.x;
 
   if (wg == 0) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     if (warp == 0 && lane == 0) {
       int lrStep = 0, wStep = 0;
       for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
         int ti, tj;
         decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
         const int i0 = ti * 16, j0 = tj * 8;
-        for (int cg = 0; cg < 4; ++cg) {
+    #pragma unroll 1
+    for (int cg = 0; cg < 4; ++cg) {
           for (int ks = 0; ks < nStepsS; ++ks) {
             const int sl = lrStep % NST;
             const uint32_t ph = ((lrStep / NST) & 1) ^ 1;
@@ -243,6 +244,7 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
                         // serialize every wgmma of this kernel - C7515, a DEPBAR 0 after each; 13.0 does not)
 #pragma unroll
     for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
+#pragma unroll 1
     for (int cg = 0; cg < 4; ++cg) {
       float accP[128];
 #pragma unroll
@@ -384,6 +386,291 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
       }
     }
     asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");   // the slabs are free for the next tile's products
+  }
+}
+
+// 4-slab specialized S == 64 (nStepsS == 1) fused OPM forward:
+//   - SLABS_P = 4 (32 KiB/WG): all 4 warps write their 8 KiB P slab simultaneously via stmatrix (no pk[64], 2x faster stmatrix).
+//   - Cuts bar.sync per tile from 19 -> 7 and wgWait<0>() drains from 12 -> 4.
+//   - Loads R (32 KiB) ONCE per tile instead of 4x across cg=0..3.
+//   - Overlaps cg+1's mmaN256 with cg's kw=3 mmaN128, and prefetches p.residual into L2 during cg=3's mmaN128.
+struct LayS64 {
+  static constexpr int NST_R = 2, NST_L = 2, NST_W = 4, SLABS = 4;
+  static constexpr int LB = 128 * BK_S * 2;          // 16 KiB
+  static constexpr int RB = 256 * BK_S * 2;          // 32 KiB
+  static constexpr int WB = C * BK_W * 2;            // 16 KiB
+  static constexpr int PB_WG = SLABS * 8192;         // 32 KiB / WG
+  static constexpr int R_O = 0;
+  static constexpr int L_O = R_O + NST_R * RB;       // 64 KiB
+  static constexpr int P_O = L_O + NST_L * LB;       // 96 KiB
+  static constexpr int W_O = P_O + 2 * PB_WG;        // 160 KiB
+  static constexpr int BIAS_O = W_O + NST_W * WB;    // 224 KiB
+  static constexpr int BAR_O = BIAS_O + C * 4;
+  static constexpr int SMEM = BAR_O + (2 * NST_R + 2 * NST_L + 2 * NST_W) * 8 + 64;
+  static_assert(SMEM <= 232448, "opm16FusedK_s64 SMEM exceeds H100 227 KiB limit");
+};
+
+__global__ void __launch_bounds__(384) opm16FusedK_s64(const __grid_constant__ Params p) {
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sR = sm + LayS64::R_O;
+  uint8_t* sL = sm + LayS64::L_O;
+  uint8_t* sP = sm + LayS64::P_O;
+  uint8_t* sW = sm + LayS64::W_O;
+  float* sBias = reinterpret_cast<float*>(sm + LayS64::BIAS_O);
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + LayS64::BAR_O);
+  uint64_t *rFull = bars, *rEmpty = bars + LayS64::NST_R;
+  uint64_t *lFull = rEmpty + LayS64::NST_R, *lEmpty = lFull + LayS64::NST_L;
+  uint64_t *wFull = lEmpty + LayS64::NST_L, *wEmpty = wFull + LayS64::NST_W;
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wg = __shfl_sync(~0u, tid >> 7, 0);
+  if (tid < C) sBias[tid] = p.bias[tid];
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < LayS64::NST_R; ++s) { barInit(rFull + s, 1); barInit(rEmpty + s, 8); }
+#pragma unroll
+    for (int s = 0; s < LayS64::NST_L; ++s) { barInit(lFull + s, 1); barInit(lEmpty + s, 8); }
+#pragma unroll
+    for (int s = 0; s < LayS64::NST_W; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, 8); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+
+  const int stride = (int)gridDim.x;
+
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    if (warp == 0 && lane == 0) {
+      int rStep = 0, lStep = 0, wStep = 0;
+      for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
+        int ti, tj;
+        decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
+        const int i0 = ti * 16, j0 = tj * 8;
+        {
+          const int sl = rStep & 1;
+          const uint32_t ph = ((rStep >> 1) & 1) ^ 1;
+          if (rStep >= LayS64::NST_R) barWait(rEmpty + sl, ph);
+          uint8_t* dst = sR + sl * LayS64::RB;
+          barExpect(rFull + sl, LayS64::RB);
+          tma3(dst,         &p.mR, rFull + sl, 0, j0 * 32,       0);
+          tma3(dst + 16384, &p.mR, rFull + sl, 0, (j0 + 4) * 32, 0);
+          ++rStep;
+        }
+    #pragma unroll 1
+    for (int cg = 0; cg < 4; ++cg) {
+          {
+            const int sl = lStep & 1;
+            const uint32_t ph = ((lStep >> 1) & 1) ^ 1;
+            if (lStep >= LayS64::NST_L) barWait(lEmpty + sl, ph);
+            uint8_t* dst = sL + sl * LayS64::LB;
+            barExpect(lFull + sl, LayS64::LB);
+            tma3(dst,        &p.mL, lFull + sl, 0, i0,     cg * 8);
+            tma3(dst + 8192, &p.mL, lFull + sl, 0, i0 + 8, cg * 8);
+            ++lStep;
+          }
+          for (int kw = 0; kw < 4; ++kw) {
+            const int sl = wStep & 3;
+            const uint32_t ph = ((wStep >> 2) & 1) ^ 1;
+            if (wStep >= LayS64::NST_W) barWait(wEmpty + sl, ph);
+            uint8_t* dst = sW + sl * LayS64::WB;
+            barExpect(wFull + sl, LayS64::WB);
+            tma3(dst, &p.mW, wFull + sl, cg * 256 + kw * 64, 0, 0);
+            ++wStep;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
+  const int cw = wg - 1;
+  const int wiw = (tid >> 5) & 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const bool wlead = (lane == 0);
+  uint8_t* myP = sP + cw * LayS64::PB_WG;
+  const uint32_t myP_u = su(myP);
+  const uint32_t lBase0 = su(sL + cw * 8192);
+  const uint32_t rBase0 = su(sR);
+  const uint32_t wBase0 = su(sW);
+
+  int rStep = 0, lStep = 0, wStep = 0;
+  for (int tile = (int)blockIdx.x; tile < p.tiles; tile += stride) {
+    int ti, tj;
+    decodeTile(tile, p.tilesI, p.tilesJ, ti, tj);
+    const int iBase = ti * 16 + cw * 8, jBase = tj * 8;
+    float inv0, inv1;
+    if (p.norm != nullptr) {
+      const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
+      inv0 = __frcp_rn(__ldg(p.norm + (size_t)(iBase + (pr0 & 7)) * p.n + jBase + (pr0 >> 3)));
+      inv1 = __frcp_rn(__ldg(p.norm + (size_t)(iBase + (pr1 & 7)) * p.n + jBase + (pr1 >> 3)));
+    } else {
+      const int pr0 = wiw * 16 + g, pr1 = pr0 + 8;
+      int c0 = 0, c1 = 0;
+      if (p.bw >= 4) {
+        const uint4* bi = reinterpret_cast<const uint4*>(p.bits + (size_t)(iBase + (pr0 & 7)) * p.bw);
+        const uint4* bj0 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr0 >> 3)) * p.bw);
+        const uint4* bj1 = reinterpret_cast<const uint4*>(p.bits + (size_t)(jBase + (pr1 >> 3)) * p.bw);
+        for (int k = tig; k < p.bw / 4; k += 4) {
+          const uint4 x = __ldg(bi + k), y0 = __ldg(bj0 + k), y1 = __ldg(bj1 + k);
+          c0 += __popc(x.x & y0.x) + __popc(x.y & y0.y) + __popc(x.z & y0.z) + __popc(x.w & y0.w);
+          c1 += __popc(x.x & y1.x) + __popc(x.y & y1.y) + __popc(x.z & y1.z) + __popc(x.w & y1.w);
+        }
+      } else {
+        const unsigned* bi = p.bits + (size_t)(iBase + (pr0 & 7)) * p.bw;
+        const unsigned* bj0 = p.bits + (size_t)(jBase + (pr0 >> 3)) * p.bw;
+        const unsigned* bj1 = p.bits + (size_t)(jBase + (pr1 >> 3)) * p.bw;
+        for (int k = tig; k < p.bw; k += 4) {
+          const unsigned x = __ldg(bi + k);
+          c0 += __popc(x & __ldg(bj0 + k));
+          c1 += __popc(x & __ldg(bj1 + k));
+        }
+      }
+      c0 += __shfl_xor_sync(~0u, c0, 1); c0 += __shfl_xor_sync(~0u, c0, 2);
+      c1 += __shfl_xor_sync(~0u, c1, 1); c1 += __shfl_xor_sync(~0u, c1, 2);
+      inv0 = __frcp_rn(fmaxf((float)c0, p.dmin) + p.doff);
+      inv1 = __frcp_rn(fmaxf((float)c1, p.dmin) + p.doff);
+    }
+
+    const int r_sl = rStep & 1;
+    const uint32_t r_ph = (rStep >> 1) & 1;
+    barWait(rFull + r_sl, r_ph);
+    const uint64_t dB = desc128(rBase0 + (uint32_t)(r_sl * LayS64::RB));
+
+    float accOut[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) accOut[i] = 0.f;
+    int pendingW = -1;
+
+#pragma unroll 1
+    for (int cg = 0; cg < 4; ++cg) {
+      const int l_sl = lStep & 1;
+      const uint32_t l_ph = (lStep >> 1) & 1;
+      barWait(lFull + l_sl, l_ph);
+      const uint64_t dA = desc128(lBase0 + (uint32_t)(l_sl * LayS64::LB));
+
+      float accP[128];
+#pragma unroll
+      for (int i = 0; i < 128; ++i) accP[i] = 0.f;
+      wgFence();
+      mmaN256<0>(accP, dA, dB);
+      mmaN256<1>(accP, dA + 2ull, dB + 2ull);
+      mmaN256<1>(accP, dA + 4ull, dB + 4ull);
+      mmaN256<1>(accP, dA + 6ull, dB + 6ull);
+      wgCommit();
+      wgWait<0>();
+      if (pendingW >= 0) {
+        if (wlead) barArrive(wEmpty + pendingW);
+        pendingW = -1;
+      }
+      if (wlead) barArrive(lEmpty + l_sl);
+      if (cg == 3 && wlead) barArrive(rEmpty + r_sl);
+      ++lStep;
+
+      if (cg > 0) asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+      // All 4 warps pack & stmatrix directly into their own 8 KiB slab simultaneously!
+      {
+        const uint32_t slab_u = myP_u + (uint32_t)(wiw * 8192);
+        const int st_r = lane & 7, st_mq = lane >> 3;
+        const uint32_t aLo = slab_u + (uint32_t)(st_r * 128 + ((st_mq ^ st_r) << 4));
+        const uint32_t aHi = slab_u + (uint32_t)(st_r * 128 + (((st_mq + 4) ^ st_r) << 4));
+#pragma unroll
+        for (int jl = 0; jl < 8; ++jl) {
+          uint32_t lo[4], hi[4];
+#pragma unroll
+          for (int db = 0; db < 4; ++db) {
+            const int cb = jl * 4 + db;
+            const __nv_bfloat162 h0 = __floats2bfloat162_rn(accP[cb * 4 + 0], accP[cb * 4 + 1]);
+            const __nv_bfloat162 h1 = __floats2bfloat162_rn(accP[cb * 4 + 2], accP[cb * 4 + 3]);
+            lo[db] = *reinterpret_cast<const uint32_t*>(&h0);
+            hi[db] = *reinterpret_cast<const uint32_t*>(&h1);
+          }
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(aLo + (uint32_t)(jl * 1024)), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                       :: "r"(aHi + (uint32_t)(jl * 1024)), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
+        }
+      }
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+
+      if (cg == 3 && p.residual != nullptr) {
+        // Prefetch all 64 pairs x 256B = 128 cache lines of p.residual into L2 while kw=0..3 mmaN128 runs!
+        const int pr = (tid & 127) >> 1, ch_half = (tid & 1) * 64;
+        const int i = iBase + (pr & 7), j = jBase + (pr >> 3);
+        if (i < p.n && j < p.n) {
+          const void* rp = p.residual + ((size_t)i * p.n + j) * C + ch_half;
+          asm volatile("prefetch.global.L2 [%0];\n" :: "l"(rp));
+        }
+      }
+
+      int prevW = 0;
+#pragma unroll 1
+      for (int kw = 0; kw < 4; ++kw) {
+        const int sl = wStep & 3;
+        const uint32_t ph = (wStep >> 2) & 1;
+        barWait(wFull + sl, ph);
+        ++wStep;
+        const uint64_t dAk = desc128(myP_u + (uint32_t)(kw * 8192));
+        const uint64_t dWk = desc128(wBase0 + (uint32_t)(sl * LayS64::WB));
+        wgFence();
+        if (cg == 0 && kw == 0) {
+          mmaN128<0>(accOut, dAk, dWk);
+          mmaN128<1>(accOut, dAk + 2ull, dWk + 2ull);
+          mmaN128<1>(accOut, dAk + 4ull, dWk + 4ull);
+          mmaN128<1>(accOut, dAk + 6ull, dWk + 6ull);
+        } else {
+          mmaN128<1>(accOut, dAk, dWk);
+          mmaN128<1>(accOut, dAk + 2ull, dWk + 2ull);
+          mmaN128<1>(accOut, dAk + 4ull, dWk + 4ull);
+          mmaN128<1>(accOut, dAk + 6ull, dWk + 6ull);
+        }
+        wgCommit();
+        if (kw > 0) {
+          wgWait<1>();
+          if (wlead) barArrive(wEmpty + prevW);
+        }
+        prevW = sl;
+      }
+      if (cg == 3) {
+        wgWait<0>();
+        if (wlead) barArrive(wEmpty + prevW);
+      } else {
+        pendingW = prevW;
+      }
+    }
+    ++rStep;
+
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const float2 bv = *reinterpret_cast<const float2*>(sBias + nb * 8 + tig * 2);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float a0 = accOut[nb * 4 + 2 * r], a1 = accOut[nb * 4 + 2 * r + 1], iv = r ? inv1 : inv0;
+        *reinterpret_cast<__nv_bfloat162*>(myP + (wiw * 16 + g + 8 * r) * 256 + ((nb ^ g) << 4) + tig * 4) =
+            p.after ? __floats2bfloat162_rn((a0 + bv.x) * iv, (a1 + bv.y) * iv) : __floats2bfloat162_rn(fmaf(a0, iv, bv.x), fmaf(a1, iv, bv.y));
+      }
+    }
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const int idx = v * 128 + (tid & 127), pr = idx >> 4, ch = idx & 15;
+      const int i = iBase + (pr & 7), j = jBase + (pr >> 3);
+      if (i < p.n && j < p.n) {
+        uint4 val = *reinterpret_cast<const uint4*>(myP + pr * 256 + ((ch ^ (pr & 7)) << 4));
+        const size_t zi = ((size_t)i * p.n + j) * C + ch * 8;
+        if (p.residual != nullptr) {
+          const uint4 q = *reinterpret_cast<const uint4*>(p.residual + zi);
+          __nv_bfloat162* a = reinterpret_cast<__nv_bfloat162*>(&val);
+          const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&q);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) a[e] = __hadd2(a[e], b[e]);
+        }
+        *reinterpret_cast<uint4*>(p.z + zi) = val;
+      }
+    }
+    asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
   }
 }
 }  // namespace cf16

@@ -1905,19 +1905,26 @@ def msa_block(
     pair: torch.Tensor,
     msa_mask: torch.Tensor | None = None,
     pair_mask: torch.Tensor | None = None,
+    *,
+    pair_transition: Transition | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Full MSA block: ``z = opm(m, msa_mask, residual=z); m = transition(attention(m, z, pair_mask)); return m, z``.
+    """Full MSA block: ``z = opm(m, msa_mask, residual=z); m = transition(attention(m, z, pair_mask));``
+    and when ``pair_transition`` is given, ``z = pair_transition(z)``; returns ``(m, z)``.
 
     On H100 CUDA training (bf16, ``d_msa=64, d_pair=128, c in {8, 32}, S <= 128``), routes through
     ``kernels.integrations.msa_attention_transition_h100.msa_block_forward`` to fuse the ``dz_out + dz_pwa`` +
-    ``opm_prescale_dz_dbo`` boundary into ``pair_bwd3_opm`` and fuse ``dm_pwa + dm_opm`` into ``opm_prologue_bwd``.
+    ``opm_prescale_dz_dbo`` boundary into ``pair_bwd3_opm``, fuse ``dm_pwa + dm_opm`` into ``opm_prologue_bwd``,
+    overlap independent MSA/pair backward streams, and (when ``pair_transition`` is provided) fuse the
+    ``pair_transition`` boundary directly into the block autograd function.
     In inference, routes ``attention -> transition`` through :func:`msa_attention_transition`.
     """
     if msa.is_cuda and opm.backend == "cuda" and attention.backend == "cuda":
         from foldjet_engine.kernels.integrations import msa_attention_transition_h100 as fused
 
-        if fused.msa_block_refusal(opm, attention, transition, msa, pair, msa_mask, pair_mask) is None:
-            return fused.msa_block_forward(opm, attention, transition, msa, pair, msa_mask, pair_mask)
+        if fused.msa_block_refusal(opm, attention, transition, msa, pair, msa_mask, pair_mask, pair_transition=pair_transition) is None:
+            return fused.msa_block_forward(opm, attention, transition, msa, pair, msa_mask, pair_mask, pair_transition=pair_transition)
     z1 = opm(msa, msa_mask, residual=pair)
     m2 = msa_attention_transition(attention, transition, msa, z1, pair_mask)
+    if pair_transition is not None:
+        z1 = pair_transition(z1)
     return m2, z1
