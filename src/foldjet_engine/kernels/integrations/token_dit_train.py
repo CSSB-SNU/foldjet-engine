@@ -2410,6 +2410,8 @@ class _Stack(torch.autograd.Function):
         dc_acc = None
         dpair_acc = None
         dextra_acc = None
+        dp_side = _Side(cond.device, 1) if L >= 512 else None
+        dp_keep: list[torch.Tensor] = []
         with _tf32(False), torch.autocast("cuda", enabled=False):
             for i in range(n_blocks - 1, -1, -1):
                 pi = list(all_params[i * npar : (i + 1) * npar])
@@ -2465,6 +2467,10 @@ class _Stack(torch.autograd.Function):
                         dc_acc.add_(dc_i)
                 if dpair_acc is None:
                     dpair_acc = dpair_i
+                elif dp_side is not None:
+                    # Overlap dpair_acc += dpair_i on a side stream beside block i-1's transition GEMMs (L >= 512).
+                    dp_keep.append(dpair_i)
+                    dp_side.run(0, lambda acc=dpair_acc, src=dpair_i: acc.add_(src))
                 else:
                     dpair_acc.add_(dpair_i)
                 if xgrad:
@@ -2479,6 +2485,9 @@ class _Stack(torch.autograd.Function):
                 dc_acc = torch.empty(L, cond.shape[-1], device=cond.device, dtype=cond.dtype)
                 T.cond_bwd90(dchat_acc, dcg_acc, cond, cst, dc_acc)
                 dc_acc = dc_acc.view(cond.shape)
+            if dp_side is not None:
+                dp_side.join()
+                dp_keep.clear()
         _activate_native_caller(force=True)
         flat_pg = [
             g if ctx.needs_input_grad[12 + i * npar + j] else None

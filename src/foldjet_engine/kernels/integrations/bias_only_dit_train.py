@@ -637,6 +637,7 @@ def _fwd_impl(
     pending_res_c=None,
     defer_res_c=False,
     bias_stream=None,
+    pair_stats=True,
 ):
     """``_fwd`` (``bias`` None: the bias from the pair) or ``_fwdh`` (the given bias; the saved list then ends before pst)."""
     DC = cond.shape[-1]
@@ -661,7 +662,7 @@ def _fwd_impl(
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
             wf32 = W["Wb"].float() * W["wp"].float()[None, :]
-            lg32, pst = HK.pair_logits(p2, wf32, stats=True)  # one fused pass for 16 heads (no LN0 in memory), else LN0 + FMA GEMM
+            lg32, pst = HK.pair_logits(p2, wf32, stats=pair_stats)  # one fused pass for 16 heads (no LN0 in memory), else LN0 + FMA GEMM
             logits = lg32.view(H * L, L)  # [H, R] fp32, head-major, not overwritten
         else:
             pst, logits = (
@@ -2148,29 +2149,15 @@ class _Stack(torch.autograd.Function):
     @staticmethod
     def forward(ctx, single, cond, pair, mask, n_blocks, *all_params):
         from foldjet_engine.kernels.bias_only_dit.cuda.train import ext as bo_ext
-        from foldjet_engine.kernels.integrations.bias_only_dit_hoist import _hoist_fwd
 
         BT = bo_ext()
         npar = len(NAMES)
         A, _, L, _ = single.shape
         DC = cond.shape[-1]
         dp = pair.shape[-1]
-        R = L * L
         dev = single.device
         Mc = L if _shared_cond(single, cond) else A * L
-        # Hoist pair bias once across all n_blocks (1 LN0 + 1 exact fp32 GEMM); overlap with cond_ln + Block 0 on H100 side stream
-        from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
-
-        Ws = [_pack(dict(zip(NAMES, all_params[i * npar : (i + 1) * npar], strict=True)), dev) for i in range(n_blocks)]
-        H = Ws[0]["Wb"].shape[0]
-        wf_all = torch.cat([W["Wb"].float() * W["wp"].float()[None, :] for W in Ws], 0).contiguous()
-        p2 = pair.reshape(R, dp).contiguous()
-        hs_hoist = SD.fork(dev, caps=((9, 0),)) if _H100_SIDE else None
-        if hs_hoist is not None:
-            with SD.on(hs_hoist):
-                bias_all = _hoist_fwd(p2, wf_all, EPS).view(n_blocks, 1, H, L, L)
-        else:
-            bias_all = _hoist_fwd(p2, wf_all, EPS).view(n_blocks, 1, H, L, L)
+        H = all_params[NAMES.index("attention.to_bias.weight")].shape[0]
 
         c2 = cond.reshape(Mc, DC).contiguous()
         chat = torch.empty(Mc, DC, device=dev, dtype=BF)
@@ -2178,6 +2165,9 @@ class _Stack(torch.autograd.Function):
         BT.cond_ln_cuda(c2, chat, cst, EPS)
         cond_prep = (c2, chat, cst)
 
+        # Each block runs its own fused TC logits_tc_k + softmax_t overlapped on a side stream (85 us/block hidden
+        # behind G + Gg + res_c_adaln_a + Wvg, avoiding the 517 us FMA _hoist_fwd stall on Block 0), while saving
+        # exact fp32 logits in slot 7 so backward still runs ONE hoisted hoist_bwd_exact across all n_blocks.
         cur = single
         pending = None
         block_inputs = []
@@ -2187,20 +2177,21 @@ class _Stack(torch.autograd.Function):
             block_inputs.append(cur)
             if i < n_blocks - 1:
                 res, pending = _fwd_impl(
-                    cur, cond, None, bias_all[i], mask, pi,
+                    cur, cond, pair, None, mask, pi,
                     cond_prep=cond_prep, pending_res_c=pending, defer_res_c=True,
-                    bias_stream=hs_hoist if i == 0 else None,
+                    pair_stats=False,
                 )
             else:
                 res = _fwd_impl(
-                    cur, cond, None, bias_all[i], mask, pi,
+                    cur, cond, pair, None, mask, pi,
                     cond_prep=cond_prep, pending_res_c=pending, defer_res_c=False,
+                    pair_stats=False,
                 )
             cur = res[0]
             block_saved.append(res[1:])
         nsaved = len(block_saved[0])
         flat_saved = [t for s in block_saved for t in s]
-        ctx.save_for_backward(cond, pair, c2, cst, wf_all, bias_all, *block_inputs, *all_params, *flat_saved)
+        ctx.save_for_backward(cond, pair, c2, cst, *block_inputs, *all_params, *flat_saved)
         ctx.meta = (mask, n_blocks, npar, nsaved, H, dp)
         return cur
 
@@ -2210,8 +2201,8 @@ class _Stack(torch.autograd.Function):
 
         mask, n_blocks, npar, nsaved, H, dp = ctx.meta
         vals = ctx.saved_tensors
-        cond, pair, c2, cst, wf_all, bias_all = vals[:6]
-        off = 6
+        cond, pair, c2, cst = vals[:4]
+        off = 4
         block_inputs = vals[off : off + n_blocks]
         off += n_blocks
         all_params = vals[off : off + n_blocks * npar]
@@ -2225,8 +2216,8 @@ class _Stack(torch.autograd.Function):
         dev = cond.device
         shared_c = _shared_cond(block_inputs[0], cond)
 
-        # Saved indices in bias_only_dit_train._fwd_impl (hoisted):
-        # 0:chat, 1:cst, 2:G, 3:Gg, 4:xst, 5:xa, 6:vg, 7:P, 8:Pt, 9:og, 10:y, 11:x1st, 12:xt, 13:ab, 14:h, 15:z
+        # Saved indices in bias_only_dit_train._fwd_impl (pair_stats=False):
+        # 0:chat, 1:cst, 2:G, 3:Gg, 4:xst, 5:xa, 6:vg, 7:lgt(fp32), 8:Pt, 9:og, 10:y, 11:x1st, 12:xt, 13:ab, 14:h, 15:z
         IDX_GG = 3
         IDX_Z = 15
         idx_bg2 = NAMES.index("transition.to_scale.bias")
@@ -2265,7 +2256,7 @@ class _Stack(torch.autograd.Function):
                 si,
                 cur_dout,
                 dball[i],
-                bias_all[i],
+                None,
                 pre_res_c=pre_res_c,
                 prev_res_c=prev_res_c,
                 defer_cond_bwd=shared_c,
@@ -2295,16 +2286,26 @@ class _Stack(torch.autograd.Function):
             BT.cond_bwd_cuda(dchat_acc, dcg_acc, c2, cst, dc_acc)
             dc_acc = dc_acc.view(1, 1, L, DC)
 
-        # One hoisted pair backward across all n_blocks
+        # One hoisted pair backward across all n_blocks (vectorized wf_all build & dwf unfold)
+        wb_all = torch.stack([all_params[i * npar + idx_tob].detach().float() for i in range(n_blocks)], 0)
+        wp_all = torch.stack([all_params[i * npar + idx_lnp].detach().float() for i in range(n_blocks)], 0)
+        wf_all = (wb_all * wp_all[:, None, :]).reshape(n_blocks * H, dp).contiguous()
         p2 = pair.reshape(R, dp).contiguous()
         dpair, dwf_all = hoist_bwd_exact(p2, wf_all, dball.view(n_blocks * H, R), EPS, _hsplit(R))
         dwf_b = dwf_all.view(n_blocks, H, dp)
+        dlnp_all = (dwf_b * wb_all).sum(1)
+        dtob_all = dwf_b * wp_all[:, None, :]
+        lnp_dt = all_params[idx_lnp].dtype
+        tob_dt = all_params[idx_tob].dtype
+        if dlnp_all.dtype != lnp_dt:
+            dlnp_all = dlnp_all.to(lnp_dt)
+        if dtob_all.dtype != tob_dt:
+            dtob_all = dtob_all.to(tob_dt)
+        dlnp_list = dlnp_all.unbind(0)
+        dtob_list = dtob_all.unbind(0)
         for i in range(n_blocks):
-            pi = all_params[i * npar : (i + 1) * npar]
-            p_lnp = pi[idx_lnp]
-            p_tob = pi[idx_tob]
-            all_param_grads[i][idx_lnp] = (dwf_b[i] * p_tob.float()).sum(0).to(p_lnp.dtype)
-            all_param_grads[i][idx_tob] = (dwf_b[i] * p_lnp.float()[None, :]).to(p_tob.dtype)
+            all_param_grads[i][idx_lnp] = dlnp_list[i]
+            all_param_grads[i][idx_tob] = dtob_list[i]
 
         from foldjet_engine.kernels.integrations.token_dit_train import _activate_native_caller
 

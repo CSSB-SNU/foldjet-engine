@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(NT8, 4) res_c_k(const XT* __restrict__ X1, con
 // optionally writes fp32 XO_next, and immediately computes LN(out_i) + adaln_a_{i+1} (xa_next, xst_next, and xa8_next/sxa_next if Q8).
 // Eliminates the [M, D] HBM read of out_i and 1 kernel launch per layer boundary; bitwise identical to res_c + adaln_a(_q8).
 template <typename OT, typename AT, typename XT = float, bool RX = false, bool Q8 = false>
-__global__ void __launch_bounds__(NT8, 4) res_c_adaln_a_k(
+__global__ void __launch_bounds__(NT8, 8) res_c_adaln_a_k(
     const XT* __restrict__ X1, const AT* __restrict__ Z, const AT* __restrict__ GG, long sgg, const float* __restrict__ BG2,
     OT* __restrict__ OUT, float* __restrict__ XO, const AT* __restrict__ G_NEXT, long sg_next, const float* __restrict__ BS1_NEXT,
     AT* __restrict__ XA_NEXT, float2* __restrict__ XST_NEXT, int M, int rpb, float eps, int opt, int Lg_gg, int Lg_g,
@@ -469,9 +469,10 @@ __global__ void __launch_bounds__(NT8, 4) res_c_adaln_a_k(
   const f4x2 bs1 = V8<float>::load(BS1_NEXT + col);
   f4x2 bg1 = {zero4(), zero4()};
   if constexpr (RX) bg1 = V8<float>::load(BG1 + col);
-  for (long r = (long)blockIdx.x * rpb, re = min((long)M, r + rpb); r < re; ++r) {
-    const long gr_gg = Lg_gg ? r % Lg_gg : r;
-    const long gr_g = Lg_g ? r % Lg_g : r;
+  const long r0 = (long)blockIdx.x * rpb, re = min((long)M, r0 + rpb);
+  long gr_gg = Lg_gg ? (r0 % Lg_gg) : r0;
+  long gr_g = Lg_g ? (r0 % Lg_g) : r0;
+  for (long r = r0; r < re; ++r) {
     f4x2 x1;
     if constexpr (RX) {
       const f4x2 xv = V8<XT>::load(X1 + r * D + col);
@@ -504,6 +505,8 @@ __global__ void __launch_bounds__(NT8, 4) res_c_adaln_a_k(
     } else {
       if (threadIdx.x == 0) XST_NEXT[r] = make_float2(mean, rstd);
     }
+    if (Lg_gg) { if (++gr_gg == Lg_gg) gr_gg = 0; } else { ++gr_gg; }
+    if (Lg_g) { if (++gr_g == Lg_g) gr_g = 0; } else { ++gr_g; }
   }
 }
 
@@ -1308,7 +1311,7 @@ __global__ void __launch_bounds__(NT8, 4) adaln_a_res_c_bwd_k(
 }
 
 template <typename OT, typename AT, typename XI = float, bool Q8 = false, bool E5 = false>
-__global__ void __launch_bounds__(NT8, 4) adaln_a_res_c_bwd_shared_k(
+__global__ void __launch_bounds__(NT8, 6) adaln_a_res_c_bwd_shared_k(
     const AT* __restrict__ DXA, long sxa, const XI* __restrict__ X, const float2* __restrict__ XST,
     const AT* __restrict__ G, long sg, const float* __restrict__ BS1, const float* __restrict__ DX1, OT* __restrict__ DX,
     AT* __restrict__ DGS, long sdg, float* __restrict__ PS1, long sp1,
@@ -1316,9 +1319,16 @@ __global__ void __launch_bounds__(NT8, 4) adaln_a_res_c_bwd_shared_k(
     AT* __restrict__ DZ, AT* __restrict__ DGGS, long sdgg, float* __restrict__ PG2, long sp2,
     int A, int L, int opt,
     uint8_t* __restrict__ DZ8 = nullptr, float* __restrict__ SDZ = nullptr) {
+  if ((int)blockIdx.x >= L) {
+    part_store8(PS1, sp1, {zero4(), zero4()});
+    part_store8(PG2, sp2, {zero4(), zero4()});
+    return;
+  }
   __shared__ float2 red2[2][NT8 / 32];
   __shared__ float redm[2][NT8 / 32];
   alignas(16) __shared__ float s_acc[2][D];
+  alignas(16) __shared__ float s_sum[3][D];
+  alignas(16) __shared__ float s_g2[D];
   const int col = threadIdx.x * 8;
   V8<float>::store(&s_acc[0][col], {zero4(), zero4()});
   V8<float>::store(&s_acc[1][col], {zero4(), zero4()});
@@ -1327,21 +1337,40 @@ __global__ void __launch_bounds__(NT8, 4) adaln_a_res_c_bwd_shared_k(
     const f4x2 bs1 = V8<float>::load(BS1 + col);
     const f4x2 g0 = V8<AT>::load(G + (long)l * sg + col);
     const float4 sa = ascale(add4(g0.a, bs1.a), opt), sb = ascale(add4(g0.b, bs1.b), opt);
-    const f4x2 bg2 = V8<float>::load(BG2 + col);
-    const f4x2 gg = V8<AT>::load(GG + (long)l * sgg + D + col);
-    const float4 g2a = sig4(add4(gg.a, bg2.a)), g2b = sig4(add4(gg.b, bg2.b));
-    f4x2 sum_ds1 = {zero4(), zero4()}, sum_dxa = {zero4(), zero4()}, sum_dg2 = {zero4(), zero4()};
+    {
+      const f4x2 bg2 = V8<float>::load(BG2 + col);
+      const f4x2 gg = V8<AT>::load(GG + (long)l * sgg + D + col);
+      V8<float>::store(&s_g2[col], {sig4(add4(gg.a, bg2.a)), sig4(add4(gg.b, bg2.b))});
+    }
+    V8<float>::store(&s_sum[0][col], {zero4(), zero4()});
+    V8<float>::store(&s_sum[1][col], {zero4(), zero4()});
+    V8<float>::store(&s_sum[2][col], {zero4(), zero4()});
     for (int a = 0; a < A; ++a) {
       const long r = (long)a * L + l;
       const f4x2 dxa = V8<AT>::load(DXA + r * sxa + col), x = V8<XI>::load(X + r * D + col);
       const f4x2 dx1 = V8<float>::load(DX1 + r * D + col);
+      uint4 z_raw{};
+      f4x2 z_f{};
+      if constexpr (std::is_same_v<AT, __nv_bfloat16>) {
+        z_raw = *reinterpret_cast<const uint4*>(Z + r * D + col);
+      } else {
+        z_f = V8<AT>::load(Z + r * D + col);
+      }
       const float2 st = XST[r];
       const float4 xha = make_float4((x.a.x - st.x) * st.y, (x.a.y - st.x) * st.y, (x.a.z - st.x) * st.y, (x.a.w - st.x) * st.y);
       const float4 xhb = make_float4((x.b.x - st.x) * st.y, (x.b.y - st.x) * st.y, (x.b.z - st.x) * st.y, (x.b.w - st.x) * st.y);
-      sum_dxa.a = add4(sum_dxa.a, dxa.a); sum_dxa.b = add4(sum_dxa.b, dxa.b);
+      {
+        f4x2 sd = V8<float>::load(&s_sum[1][col]);
+        sd.a = add4(sd.a, dxa.a); sd.b = add4(sd.b, dxa.b);
+        V8<float>::store(&s_sum[1][col], sd);
+      }
       const float4 ds1a = rnd<AT>(dascale(mul4(dxa.a, xha), sa, opt));
       const float4 ds1b = rnd<AT>(dascale(mul4(dxa.b, xhb), sb, opt));
-      sum_ds1.a = add4(sum_ds1.a, ds1a); sum_ds1.b = add4(sum_ds1.b, ds1b);
+      {
+        f4x2 s1 = V8<float>::load(&s_sum[0][col]);
+        s1.a = add4(s1.a, ds1a); s1.b = add4(s1.b, ds1b);
+        V8<float>::store(&s_sum[0][col], s1);
+      }
       const float4 dxha = mul4(dxa.a, sa), dxhb = mul4(dxa.b, sb);
       const float2 m12 = block_sum2_s<NT8>(sum4(dxha) + sum4(dxhb),
                                            sum4(mul4(dxha, xha)) + sum4(mul4(dxhb, xhb)), red2[slot]);
@@ -1352,18 +1381,32 @@ __global__ void __launch_bounds__(NT8, 4) adaln_a_res_c_bwd_shared_k(
                                       dx1.b.z + st.y * (dxhb.z - m1 - xhb.z * m2), dx1.b.w + st.y * (dxhb.w - m1 - xhb.w * m2));
       V8<OT>::store(DX + r * D + col, {dx_a, dx_b});
       const float4 dout_a = rnd<OT>(dx_a), dout_b = rnd<OT>(dx_b);
-      const f4x2 z = V8<AT>::load(Z + r * D + col);
-      const float4 dza = mul4(dout_a, g2a), dzb = mul4(dout_b, g2b);
+      const f4x2 g2 = V8<float>::load(&s_g2[col]);
+      const float4 dza = mul4(dout_a, g2.a), dzb = mul4(dout_b, g2.b);
       V8<AT>::store(DZ + r * D + col, {dza, dzb});
       if constexpr (Q8) {
         const float sc = quant_store_v8<E5>(DZ8 + r * D + col, dza, dzb, redm[slot]);
         if (threadIdx.x == 0) SDZ[r] = sc;
       }
       slot ^= 1;
-      const float4 dga = rnd<AT>(dsig4(mul4(dout_a, z.a), g2a));
-      const float4 dgb = rnd<AT>(dsig4(mul4(dout_b, z.b), g2b));
-      sum_dg2.a = add4(sum_dg2.a, dga); sum_dg2.b = add4(sum_dg2.b, dgb);
+      if constexpr (std::is_same_v<AT, __nv_bfloat16>) {
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&z_raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&z_raw.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&z_raw.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&z_raw.w));
+        z_f = {make_float4(f0.x, f0.y, f1.x, f1.y), make_float4(f2.x, f2.y, f3.x, f3.y)};
+      }
+      const float4 dga = rnd<AT>(dsig4(mul4(dout_a, z_f.a), g2.a));
+      const float4 dgb = rnd<AT>(dsig4(mul4(dout_b, z_f.b), g2.b));
+      {
+        f4x2 s2 = V8<float>::load(&s_sum[2][col]);
+        s2.a = add4(s2.a, dga); s2.b = add4(s2.b, dgb);
+        V8<float>::store(&s_sum[2][col], s2);
+      }
     }
+    const f4x2 sum_ds1 = V8<float>::load(&s_sum[0][col]);
+    const f4x2 sum_dxa = V8<float>::load(&s_sum[1][col]);
+    const f4x2 sum_dg2 = V8<float>::load(&s_sum[2][col]);
     store_hi_lo8<AT>(DGS, l, L, sdg, col, sum_ds1);
     store_hi_lo8<AT>(DGS, l, L, sdg, D + col, sum_dxa);
     store_hi_lo8<AT>(DGGS, l, L, sdgg, D + col, sum_dg2);
