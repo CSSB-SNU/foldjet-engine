@@ -1895,3 +1895,29 @@ def msa_attention_transition(
         if fused.refusal(attention, transition, msa, pair, mask) is None:
             return fused.forward(attention, transition, msa, pair, mask)
     return transition(attention(msa, pair, mask))
+
+
+def msa_block(
+    opm: OuterProductMean,
+    attention: MSAPairWeightedAveraging,
+    transition: Transition,
+    msa: torch.Tensor,
+    pair: torch.Tensor,
+    msa_mask: torch.Tensor | None = None,
+    pair_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Full MSA block: ``z = opm(m, msa_mask, residual=z); m = transition(attention(m, z, pair_mask)); return m, z``.
+
+    On H100 CUDA training (bf16, ``d_msa=64, d_pair=128, c in {8, 32}, S <= 128``), routes through
+    ``kernels.integrations.msa_attention_transition_h100.msa_block_forward`` to fuse the ``dz_out + dz_pwa`` +
+    ``opm_prescale_dz_dbo`` boundary into ``pair_bwd3_opm`` and fuse ``dm_pwa + dm_opm`` into ``opm_prologue_bwd``.
+    In inference, routes ``attention -> transition`` through :func:`msa_attention_transition`.
+    """
+    if msa.is_cuda and opm.backend == "cuda" and attention.backend == "cuda":
+        from foldjet_engine.kernels.integrations import msa_attention_transition_h100 as fused
+
+        if fused.msa_block_refusal(opm, attention, transition, msa, pair, msa_mask, pair_mask) is None:
+            return fused.msa_block_forward(opm, attention, transition, msa, pair, msa_mask, pair_mask)
+    z1 = opm(msa, msa_mask, residual=pair)
+    m2 = msa_attention_transition(attention, transition, msa, z1, pair_mask)
+    return m2, z1

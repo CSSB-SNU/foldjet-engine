@@ -326,7 +326,11 @@ def _backward_op(
     if big:  # the gate is the forward's g (no Wg on chip)
         do, go = kv.gate_bwd_big_w(o, g, dout, wo16.t().contiguous(), dgv)
     else:
-        do, go = kv.gate_bwd_w(o, y, dout, wg16, wo16.t().contiguous(), dgv)
+        if FUSED_BWD_AUX:
+            wot16, wgvt16 = _aux().pack_bwd_w(wg16, wv16, wo16)
+        else:
+            wot16, wgvt16 = wo16.t().contiguous(), torch.cat([wg16, wv16], 0).t().contiguous()
+        do, go = kv.gate_bwd_w(o, y, dout, wg16, wot16, dgv)
     dwo = torch.mm(dout.view(s * n, d_msa).t(), go.view(s * n, hc))  # [D, HC]
     dv = torch.bmm(w16.transpose(1, 2), do)  # head-major [H, N, S*C]
     dw = torch.bmm(do, v.transpose(1, 2))  # [H, N, N]; PyTorch's dw is bf16 too
@@ -347,7 +351,7 @@ def _backward_op(
             m,
             stats,
             dres,
-            torch.cat([wg16, wv16], 0).t().contiguous(),
+            wgvt16,
             lnm_w.detach().float().contiguous(),
         )
     dwgv = torch.mm(dgv.view(s * n, 2 * hc).t(), y.view(s * n, d_msa))  # [2 HC, D]: dWg over dWv

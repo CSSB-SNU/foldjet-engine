@@ -205,9 +205,12 @@ __device__ __forceinline__ void ldm_at(uint32_t tile, int mt, int lane, uint32_t
   const int m = lane >> 3, jrow = (lane & 7) + ((m >> 1) << 3), ch = 2 * mt + (m & 1);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n" : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(tile + tile_off(jrow, ch)));
 }
+template <bool FUSE_OPM = false, bool AFTER = false>
 __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_bfloat16* __restrict__ Z, const __nv_bfloat16* __restrict__ W16, const __nv_bfloat16* __restrict__ DW,
                                                               const float* __restrict__ LNW, const float* __restrict__ LNB, const __nv_bfloat16* __restrict__ WB,
-                                                              __nv_bfloat16* __restrict__ DZO, float* __restrict__ PWB, float* __restrict__ PLN, int N, float eps) {
+                                                              __nv_bfloat16* __restrict__ DZO, float* __restrict__ PWB, float* __restrict__ PLN, int N, float eps,
+                                                              const __nv_bfloat16* __restrict__ DZ_IN = nullptr, const float* __restrict__ NORM = nullptr,
+                                                              __nv_bfloat16* __restrict__ DZP = nullptr, float* __restrict__ PBO = nullptr) {
   // Per row i.  db = bf16(w (dw - sum_j w dw)); dzn = db . Wb (mma, K = 8 heads padded to 16, computed twice: once for the
   // row sums, once for dz); dz = LN_bwd(dzn).  The parameter gradients come from two per-row reductions instead of
   // per-element accumulators:  M^T[d][h] = sum_j xhat[j][d] db[j][h] (mma, A = the xhat tile read transposed) and
@@ -223,11 +226,15 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
   uint2* sPt = reinterpret_cast<uint2*>(sdb + (size_t)N * H);           // [2][KS_][32]: B fragments of P =
                                                                         // gamma . Wb, hi then lo bf16 parts
   float* sc = reinterpret_cast<float*>(sPt + 2 * KS_ * 32);             // [H]: c_h = sum_d P[h][d]
+  float* sbo = sc + H;                                                  // [NWARP][128] when FUSE_OPM && DZ == 128
   float* sdw = reinterpret_cast<float*>(tiles);                         // staging of dw / w rows [H][N] fp32 each, aliased on the tile area
   float* sw = sdw + H * N;
   const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, q = lane & 3, r = lane >> 2;
   for (int k = tid; k < DZ; k += THREADS) { sg[k] = LNW[k]; sg[DZ + k] = LNB[k]; }
   for (int k = tid; k < H * DZ + DZ + H; k += THREADS) acc[k] = 0.f;
+  if constexpr (FUSE_OPM && DZ == 128) {
+    for (int k = tid; k < NWARP * 128; k += THREADS) sbo[k] = 0.f;
+  }
   for (int k = tid; k < DZ * 4; k += THREADS) { const int d = k >> 2, qq = k & 3; wbt2[k] = pack2(__bfloat162float(WB[(2 * qq) * DZ + d]), __bfloat162float(WB[(2 * qq + 1) * DZ + d])); }
   // Vectorized 128-bit (8 bf16) loads of DW and W16 rows (N is a multiple of 16 -> 16B aligned per head row)
   const int nvec = (H * N) >> 3;
@@ -357,12 +364,50 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
       }
     }
     __syncwarp();
+    if constexpr (FUSE_OPM && DZ == 128) {
+      float bo[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int qq = 0; qq < KS_; ++qq) {                                  // dz tile -> global (coalesced 16-byte chunks)
-      const int v = qq * 32 + lane, rr = v / CPR, ch = v % CPR;
-      uint4 u;
-      asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "r"(tile + tile_off(rr, ch)));
-      *reinterpret_cast<uint4*>(DZO + ((long)i * N + j0 + rr) * DZ + ch * 8) = u;
+      for (int qq = 0; qq < 8; ++qq) {
+        const int v = qq * 32 + lane, rr = v >> 4, ch = v & 15;
+        uint4 u;
+        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "r"(tile + tile_off(rr, ch)));
+        const long pidx = (long)i * N + j0 + rr;
+        const uint4 din = *reinterpret_cast<const uint4*>(DZ_IN + pidx * 128 + ch * 8);
+        const float inv = 1.0f / __ldg(NORM + pidx);
+        const __nv_bfloat162* hu = reinterpret_cast<const __nv_bfloat162*>(&u);
+        const __nv_bfloat162* hd = reinterpret_cast<const __nv_bfloat162*>(&din);
+        uint4 utot, udzp;
+        __nv_bfloat162* htot = reinterpret_cast<__nv_bfloat162*>(&utot);
+        __nv_bfloat162* hdzp = reinterpret_cast<__nv_bfloat162*>(&udzp);
+#pragma unroll
+        for (int uq = 0; uq < 4; ++uq) {
+          float2 f0 = __bfloat1622float2(hu[uq]);
+          const float2 f1 = __bfloat1622float2(hd[uq]);
+          f0.x += f1.x; f0.y += f1.y;
+          htot[uq] = __float22bfloat162_rn(f0);
+          if constexpr (!AFTER) { bo[uq * 2] += f0.x; bo[uq * 2 + 1] += f0.y; }
+          f0.x *= inv; f0.y *= inv;
+          if constexpr (AFTER)  { bo[uq * 2] += f0.x; bo[uq * 2 + 1] += f0.y; }
+          hdzp[uq] = __float22bfloat162_rn(f0);
+        }
+        if (DZO != nullptr) *reinterpret_cast<uint4*>(DZO + pidx * 128 + ch * 8) = utot;
+        *reinterpret_cast<uint4*>(DZP + pidx * 128 + ch * 8) = udzp;
+      }
+#pragma unroll
+      for (int k = 0; k < 8; ++k) bo[k] += __shfl_xor_sync(0xffffffffu, bo[k], 16);
+      if (lane < 16) {
+        float* dst = sbo + warp * 128 + lane * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dst[k] += bo[k];
+      }
+    } else {
+#pragma unroll
+      for (int qq = 0; qq < KS_; ++qq) {                                  // dz tile -> global (coalesced 16-byte chunks)
+        const int v = qq * 32 + lane, rr = v / CPR, ch = v % CPR;
+        uint4 u;
+        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "r"(tile + tile_off(rr, ch)));
+        *reinterpret_cast<uint4*>(DZO + ((long)i * N + j0 + rr) * DZ + ch * 8) = u;
+      }
     }
     __syncwarp();
   }
@@ -396,30 +441,49 @@ __global__ void __launch_bounds__(THREADS, PW_MINB) pair_bwd_kernel(const __nv_b
     for (int h = 0; h < H; ++h) { const float wv = __bfloat162float(WB[h * DZ + d]); pg += wv * acc[h * DZ + d]; pb += wv * S[h]; }
     PLN[(long)i * 2 * DZ + d] = pg; PLN[(long)i * 2 * DZ + DZ + d] = pb;
   }
+  if constexpr (FUSE_OPM && DZ == 128) {
+    if (tid < 128) {
+      float sum = 0.f;
+#pragma unroll
+      for (int w = 0; w < NWARP; ++w) sum += sbo[w * 128 + tid];
+      PBO[(long)i * 128 + tid] = sum;
+    }
+  }
 }
-// Deterministic two-stage column reduction of PWB [N, H*DZ] and PLN [N, 2*DZ] in one pass (replaces two ATen .sum(0) calls).
+// Deterministic two-stage column reduction of PWB [N, H*DZ], PLN [N, 2*DZ], and optional PBO [N, DZ] in one pass.
 constexpr int RCOLS = H * DZ + 2 * DZ;
-__global__ void pw_pair_reduce1(const float* __restrict__ pw, const float* __restrict__ pl, float* __restrict__ part, int rows, int rpb) {
+constexpr int RCOLS_OPM = RCOLS + DZ;
+template <bool HAS_BO = false>
+__global__ void pw_pair_reduce1(const float* __restrict__ pw, const float* __restrict__ pl, float* __restrict__ part, int rows, int rpb,
+                                const float* __restrict__ pbo = nullptr) {
+  constexpr int RC = HAS_BO ? RCOLS_OPM : RCOLS;
   const int c = blockIdx.x * 256 + threadIdx.x;
-  if (c >= RCOLS) return;
+  if (c >= RC) return;
   const int r0 = blockIdx.y * rpb, r1 = min(rows, r0 + rpb);
   float v = 0.f;
   if (c < H * DZ) {
     for (int r = r0; r < r1; ++r) v += pw[(long)r * (H * DZ) + c];
-  } else {
+  } else if (c < RCOLS) {
     const int cc = c - H * DZ;
     for (int r = r0; r < r1; ++r) v += pl[(long)r * (2 * DZ) + cc];
+  } else if constexpr (HAS_BO) {
+    const int cc = c - RCOLS;
+    for (int r = r0; r < r1; ++r) v += pbo[(long)r * DZ + cc];
   }
-  part[(long)blockIdx.y * RCOLS + c] = v;
+  part[(long)blockIdx.y * RC + c] = v;
 }
-__global__ void pw_pair_reduce2(const float* __restrict__ part, float* __restrict__ dw, float* __restrict__ dg, float* __restrict__ db, int chunks) {
+template <bool HAS_BO = false>
+__global__ void pw_pair_reduce2(const float* __restrict__ part, float* __restrict__ dw, float* __restrict__ dg, float* __restrict__ db, int chunks,
+                                float* __restrict__ dbo = nullptr) {
+  constexpr int RC = HAS_BO ? RCOLS_OPM : RCOLS;
   const int c = blockIdx.x * 256 + threadIdx.x;
-  if (c >= RCOLS) return;
+  if (c >= RC) return;
   float v = 0.f;
-  for (int y = 0; y < chunks; ++y) v += part[(long)y * RCOLS + c];
+  for (int y = 0; y < chunks; ++y) v += part[(long)y * RC + c];
   if (c < H * DZ) dw[c] = v;
   else if (c < H * DZ + DZ) dg[c - H * DZ] = v;
-  else db[c - H * DZ - DZ] = v;
+  else if (c < RCOLS) db[c - H * DZ - DZ] = v;
+  else if constexpr (HAS_BO) dbo[c - RCOLS] = v;
 }
 }  // namespace
 
@@ -470,9 +534,9 @@ std::vector<torch::Tensor> pair_bwd3(torch::Tensor z, torch::Tensor w16, torch::
   TORCH_CHECK(2 * H * N * 4 <= NWARP * 2 * TILEB, "the w / dw staging must fit in the tile area");
   const int smem = NWARP * 2 * TILEB + (2 * DZ + H * DZ + DZ + H) * 4 + DZ * 4 * 4 + N * H * 2 + 2 * KS_ * 32 * 8 + H * 4;
   static bool attr = false;
-  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(pair_bwd_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, NWARP * 2 * TILEB + (2 * DZ + H * DZ + DZ + H) * 4 + DZ * 4 * 4 + 1024 * H * 2 + 2 * KS_ * 32 * 8 + H * 4)); attr = true; }
+  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(pair_bwd_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, NWARP * 2 * TILEB + (2 * DZ + H * DZ + DZ + H) * 4 + DZ * 4 * 4 + 1024 * H * 2 + 2 * KS_ * 32 * 8 + H * 4)); attr = true; }
   auto stream = at::cuda::getCurrentCUDAStream();
-  pair_bwd_kernel<<<N, THREADS, smem, stream>>>(
+  pair_bwd_kernel<false, false><<<N, THREADS, smem, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(z.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(w16.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(dwc.data_ptr<at::BFloat16>()),
       ln_w.data_ptr<float>(), ln_b.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(wb16.data_ptr<at::BFloat16>()),
       reinterpret_cast<__nv_bfloat16*>(dz.data_ptr<at::BFloat16>()), pwb.data_ptr<float>(), pln.data_ptr<float>(), N, (float)eps);
@@ -485,13 +549,76 @@ std::vector<torch::Tensor> pair_bwd3(torch::Tensor z, torch::Tensor w16, torch::
   const int chunks = (N + rpb - 1) / rpb;
   const int bx = (RCOLS + 255) / 256;
   auto part = torch::empty({chunks, RCOLS}, fo);
-  pw_pair_reduce1<<<dim3(bx, chunks), 256, 0, stream>>>(pwb.data_ptr<float>(), pln.data_ptr<float>(), part.data_ptr<float>(), N, rpb);
-  pw_pair_reduce2<<<bx, 256, 0, stream>>>(part.data_ptr<float>(), dwb.data_ptr<float>(), dgam.data_ptr<float>(), dbet.data_ptr<float>(), chunks);
+  pw_pair_reduce1<false><<<dim3(bx, chunks), 256, 0, stream>>>(pwb.data_ptr<float>(), pln.data_ptr<float>(), part.data_ptr<float>(), N, rpb);
+  pw_pair_reduce2<false><<<bx, 256, 0, stream>>>(part.data_ptr<float>(), dwb.data_ptr<float>(), dgam.data_ptr<float>(), dbet.data_ptr<float>(), chunks);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dz, dwb, dgam, dbet};
+}
+
+std::vector<torch::Tensor> pair_bwd3_opm(
+    torch::Tensor z, torch::Tensor w16, torch::Tensor dw, torch::Tensor ln_w, torch::Tensor ln_b, double eps, torch::Tensor wb,
+    torch::Tensor dz_in, torch::Tensor norm, int64_t after, bool write_dzo) {
+  TORCH_CHECK(DZ == 128, "pair_bwd3_opm is built for DZ == 128");
+  TORCH_CHECK(z.is_cuda() && z.scalar_type() == torch::kBFloat16 && z.is_contiguous() && z.dim() == 3 && z.size(2) == DZ && z.size(0) == z.size(1), "z: [N, N, 128] bf16");
+  const int N = (int)z.size(0);
+  TORCH_CHECK(N % GJ == 0 && N <= 1024, "N must be a multiple of 16 (and <= 1024)");
+  TORCH_CHECK(w16.scalar_type() == torch::kBFloat16 && w16.is_contiguous() && w16.sizes() == torch::IntArrayRef({H, N, N}), "w16: [8, N, N] bf16");
+  auto dwc = dw.contiguous();
+  TORCH_CHECK(dwc.scalar_type() == torch::kBFloat16 && dwc.sizes() == torch::IntArrayRef({H, N, N}), "dw: [8, N, N] bf16");
+  TORCH_CHECK(dz_in.is_cuda() && dz_in.scalar_type() == torch::kBFloat16 && dz_in.is_contiguous() && dz_in.numel() == (long)N * N * DZ, "dz_in: [N, N, 128] bf16");
+  TORCH_CHECK(norm.is_cuda() && norm.scalar_type() == torch::kFloat && norm.is_contiguous() && norm.numel() == (long)N * N, "norm: [N, N] fp32");
+  auto wb16 = (wb.scalar_type() == torch::kBFloat16 && wb.is_contiguous()) ? wb : wb.to(torch::kBFloat16).contiguous();
+  auto dz = write_dzo ? torch::empty_like(z) : torch::empty({0}, z.options());
+  auto dzp = torch::empty_like(z);
+  auto fo = z.options().dtype(torch::kFloat);
+  auto pwb = torch::empty({N, H, DZ}, fo);
+  auto pln = torch::empty({N, 2 * DZ}, fo);
+  auto pbo = torch::empty({N, DZ}, fo);
+  TORCH_CHECK(2 * H * N * 4 <= NWARP * 2 * TILEB, "the w / dw staging must fit in the tile area");
+  const int smem = NWARP * 2 * TILEB + (2 * DZ + H * DZ + DZ + H) * 4 + DZ * 4 * 4 + N * H * 2 + 2 * KS_ * 32 * 8 + (H + NWARP * 128) * 4;
+  const int max_smem = NWARP * 2 * TILEB + (2 * DZ + H * DZ + DZ + H) * 4 + DZ * 4 * 4 + 1024 * H * 2 + 2 * KS_ * 32 * 8 + (H + NWARP * 128) * 4;
+  static bool attr_opm = false;
+  if (!attr_opm) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(pair_bwd_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(pair_bwd_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_smem));
+    attr_opm = true;
+  }
+  auto stream = at::cuda::getCurrentCUDAStream();
+  __nv_bfloat16* dzo_ptr = write_dzo ? reinterpret_cast<__nv_bfloat16*>(dz.data_ptr<at::BFloat16>()) : nullptr;
+  if (after) {
+    pair_bwd_kernel<true, true><<<N, THREADS, smem, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(z.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(w16.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(dwc.data_ptr<at::BFloat16>()),
+        ln_w.data_ptr<float>(), ln_b.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(wb16.data_ptr<at::BFloat16>()),
+        dzo_ptr, pwb.data_ptr<float>(), pln.data_ptr<float>(), N, (float)eps,
+        reinterpret_cast<const __nv_bfloat16*>(dz_in.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), pbo.data_ptr<float>());
+  } else {
+    pair_bwd_kernel<true, false><<<N, THREADS, smem, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(z.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(w16.data_ptr<at::BFloat16>()), reinterpret_cast<const __nv_bfloat16*>(dwc.data_ptr<at::BFloat16>()),
+        ln_w.data_ptr<float>(), ln_b.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(wb16.data_ptr<at::BFloat16>()),
+        dzo_ptr, pwb.data_ptr<float>(), pln.data_ptr<float>(), N, (float)eps,
+        reinterpret_cast<const __nv_bfloat16*>(dz_in.data_ptr<at::BFloat16>()), norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()), pbo.data_ptr<float>());
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  auto dwb = torch::empty({H, DZ}, fo);
+  auto dgam = torch::empty({DZ}, fo);
+  auto dbet = torch::empty({DZ}, fo);
+  auto dbo = torch::empty({DZ}, fo);
+  const int rpb = N >= 128 ? 32 : N;
+  const int chunks = (N + rpb - 1) / rpb;
+  const int bx = (RCOLS_OPM + 255) / 256;
+  auto part = torch::empty({chunks, RCOLS_OPM}, fo);
+  pw_pair_reduce1<true><<<dim3(bx, chunks), 256, 0, stream>>>(pwb.data_ptr<float>(), pln.data_ptr<float>(), part.data_ptr<float>(), N, rpb, pbo.data_ptr<float>());
+  pw_pair_reduce2<true><<<bx, 256, 0, stream>>>(part.data_ptr<float>(), dwb.data_ptr<float>(), dgam.data_ptr<float>(), dbet.data_ptr<float>(), chunks, dbo.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {dz, dzp, dbo, dwb, dgam, dbet};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("pair_fwd3", &pair_fwd3, "pair LN -> proj_z -> mask -> softmax (tensor cores)", py::arg("z"), py::arg("mask"), py::arg("ln_w"), py::arg("ln_b"), py::arg("eps"), py::arg("wb"), py::arg("glob") = -1);
   mod.def("pair_bwd3", &pair_bwd3, "pair backward (tensor cores): (dz, dWb, dgamma, dbeta)", py::arg("z"), py::arg("w16"), py::arg("dw"), py::arg("ln_w"), py::arg("ln_b"), py::arg("eps"), py::arg("wb"));
+  mod.def("pair_bwd3_opm", &pair_bwd3_opm, "fused pair backward + dz_in add + OPM prescale/dbo",
+          py::arg("z"), py::arg("w16"), py::arg("dw"), py::arg("ln_w"), py::arg("ln_b"), py::arg("eps"), py::arg("wb"),
+          py::arg("dz_in"), py::arg("norm"), py::arg("after") = 0, py::arg("write_dzo") = true);
 }

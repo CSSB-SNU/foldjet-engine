@@ -1928,8 +1928,8 @@ constexpr int PB_RED = CM_MSA + 12;      // padded stride of the cross-warpgroup
 // PB_BAL: a persistent grid of one CTA per SM over the (4-token tile, 32-row s block) units, unit u = blockIdx.x + k gridDim.x (tile fastest, so
 // the CTAs in flight read neighbouring tokens of the same rows). dW sums over all rows, so a CTA keeps one accumulator across units of different
 // tiles. The fixed grid gives the SMs equal unit counts at every multiple of 64; a grid of (N / 4, S / 256) CTAs runs whole waves of 8 units.
-template <int PB_SBT, bool PB_BAL = false>
-__global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
+template <int PB_SBT, bool PB_BAL = false, bool HAS_DM_ADD = false>
+__global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? (HAS_DM_ADD ? 2 : 3) : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
                                           // instead spills 48 more bytes per thread and loses:
                                           // 0.143 -> 0.165 ms   // three blocks per SM (asking
     const __nv_bfloat16* __restrict__ DA,     // [S, N*CH]: a row's channels lie next to each other
@@ -2155,9 +2155,18 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
         h[u] = __float22bfloat162_rn(make_float2(fmaf(-x[tt], rb, fmaf(dy[tt], rstd, ra)),
                                                  fmaf(-x[tt + 1], rb, fmaf(dy[tt + 1], rstd, ra))));
       }
+      v0 = vn; st0 = stn;
+      if constexpr (HAS_DM_ADD) {
+        uint4 va;
+        const __nv_bfloat16* p_dm = dptr + pass * PB_GSTEP * N * CM_MSA;
+        asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(va.x), "=r"(va.y), "=r"(va.z), "=r"(va.w) : "l"(p_dm) : "memory");
+        const __nv_bfloat162* ha = reinterpret_cast<const __nv_bfloat162*>(&va);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) h[u] = __hadd2(h[u], ha[u]);
+      }
       *reinterpret_cast<uint4*>(dptr + pass * PB_GSTEP * N * CM_MSA) = v;
     }
-    v0 = vn; st0 = stn;
   }
   __syncthreads();
 
@@ -2467,17 +2476,23 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
                                             torch::Tensor stats, torch::Tensor mask, torch::Tensor gamma, torch::Tensor beta,
                                             double eps, torch::Tensor bwp, int64_t N, int64_t S,
                                             bool native_finish = false,
-                                            std::vector<torch::Tensor> raw_weights = {}) {
+                                            std::vector<torch::Tensor> raw_weights = {},
+                                            c10::optional<torch::Tensor> dm_add = c10::nullopt) {
   TORCH_CHECK(dA.is_contiguous() && dB.is_contiguous() && m.is_contiguous(), "inputs must be contiguous");
   TORCH_CHECK(stats.is_contiguous() && stats.scalar_type() == torch::kFloat32 && stats.numel() == S * N * 2,
               "stats: contiguous fp32 [S, N, 2] (mean, rstd) from the forward prologue");
   TORCH_CHECK(mask.is_contiguous() && mask.scalar_type() == torch::kBFloat16, "mask: contiguous bf16 [S, N]");
+  const bool has_dm_add = dm_add.has_value() && dm_add->numel() > 0;
+  if (has_dm_add) {
+    TORCH_CHECK(dm_add->is_cuda() && dm_add->is_contiguous() && dm_add->scalar_type() == torch::kBFloat16 &&
+                dm_add->numel() == S * N * CM_MSA, "dm_add: contiguous bf16 [S, N, CM]");
+  }
   // 8 s blocks of 32 rows a CTA (S % 256 == 0), 4 (S % 128 == 0), or 2 (S % 64 == 0: AF3 depth 64 runs unpadded)
   const int sbt = (S % (PB_BS * PB_SB) == 0) ? PB_SB : (S % (PB_BS * PB_SB / 2) == 0) ? (PB_SB / 2) : (PB_SB / 4);
   TORCH_CHECK(N % PB_BI == 0 && S % (PB_BS * sbt) == 0,
               "the kernel tiles ", PB_BI, " tokens x ", PB_BS * (PB_SB / 4), " rows");
   auto opts = m.options();
-  auto dm = torch::empty({1, S, N, (long)CM_MSA}, opts);
+  auto dm = has_dm_add ? dm_add->view({1, S, N, (long)CM_MSA}) : torch::empty({1, S, N, (long)CM_MSA}, opts);
   dim3 grid(N / PB_BI, S / (PB_BS * sbt));
   // d_msa 256 (one CTA per SM): the persistent balanced grid, at every length
   if constexpr (CM_MSA == 256) {
@@ -2493,11 +2508,15 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   if (!pb_attr) {
     // d_msa 256 needs 146 KiB (four xh blocks); the narrower builds keep their 128 KiB carve-out
     if constexpr (CM_MSA == 256) {
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
     } else {
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
     }
     pb_attr = true;
   }
@@ -2519,11 +2538,18 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
       pbase, pbase + W, (int)N, (int)S);
   };
   if constexpr (CM_MSA == 256) {
-    pb_launch(opm_prologue_bwd_kernel<PB_SB, true>);
+    if (has_dm_add) pb_launch(opm_prologue_bwd_kernel<PB_SB, true, true>);
+    else pb_launch(opm_prologue_bwd_kernel<PB_SB, true, false>);
   } else {
-    if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB>);
-    else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
-    else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4>);
+    if (has_dm_add) {
+      if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB, false, true>);
+      else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2, false, true>);
+      else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4, false, true>);
+    } else {
+      if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB, false, false>);
+      else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2, false, false>);
+      else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4, false, false>);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
@@ -3610,13 +3636,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("dzp"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
   m.def("opm_bwd_fused_zero_do", &opm_bwd_fused_zero_do, "Zero-dO, Zero-dzp Hopper WGMMA+TMA OPM backward (dA, dB, dWo, dbo)",
         py::arg("dz"), py::arg("norm"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"), py::arg("after") = 0);
+  m.def("opm_bwd_fused_zero_do_prescaled", &opm_bwd_fused_zero_do_prescaled, "Zero-dO Hopper WGMMA+TMA OPM backward from prescaled dzp (dA, dB, dWo)",
+        py::arg("dzp"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
 #endif
 #endif
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",
         py::arg("dA"),py::arg("dB"),py::arg("m"),py::arg("stats"),py::arg("mask"),py::arg("gamma"),py::arg("beta"),
         py::arg("eps"),py::arg("bwp"),py::arg("N"),py::arg("S"),py::arg("native_finish")=false,
-        py::arg("raw_weights")=std::vector<torch::Tensor>{});
+        py::arg("raw_weights")=std::vector<torch::Tensor>{},py::arg("dm_add")=py::none());
   m.def("opm_prologue_wide", &opm_prologue_wide, "persistent TMA OPM prologue at this build's d_msa (64 / 128 / 256) + exact mask count",
         py::arg("m"), py::arg("mask"), py::arg("gamma"), py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("eps"), py::arg("save_stats"),
         py::arg("pbias") = py::none(), py::arg("with_norm") = true, py::arg("dmin") = 1.0, py::arg("doff") = 0.0

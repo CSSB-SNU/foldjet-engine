@@ -744,44 +744,22 @@ __global__ void __launch_bounds__(384) opm_bwd_dside_dual_kernel(const __grid_co
 }  // namespace bwd_zero_do
 }  // namespace
 
-// Zero-dO fused OPM backward: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32, dbo [128] fp32}
-std::vector<torch::Tensor> opm_bwd_fused_zero_do(
-    torch::Tensor dz, torch::Tensor norm, torch::Tensor wot, torch::Tensor a2, torch::Tensor bt,
-    int64_t N, int64_t S, int64_t after) {
+// Zero-dO fused OPM backward from pre-scaled dzp [N, N, 128] bf16: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32}
+std::vector<torch::Tensor> opm_bwd_fused_zero_do_prescaled(
+    torch::Tensor dzp, torch::Tensor wot, torch::Tensor a2, torch::Tensor bt,
+    int64_t N, int64_t S) {
   using namespace bwd_zero_do;
-  TORCH_CHECK(CZ == 128 && CM_MSA == 64, "opm_bwd_fused_zero_do is built for CM=64, CZ=128");
-  TORCH_CHECK(dz.is_cuda() && dz.scalar_type() == torch::kBFloat16 && dz.is_contiguous() && dz.numel() == N * N * 128, "dz: bf16 [N, N, 128]");
-  TORCH_CHECK(norm.scalar_type() == torch::kFloat32 && norm.is_contiguous() && norm.numel() == N * N, "norm: fp32 [N, N]");
+  TORCH_CHECK(CZ == 128 && CM_MSA == 64, "opm_bwd_fused_zero_do_prescaled is built for CM=64, CZ=128");
+  TORCH_CHECK(dzp.is_cuda() && dzp.scalar_type() == torch::kBFloat16 && dzp.is_contiguous() && dzp.numel() == N * N * 128, "dzp: bf16 [N, N, 128]");
   TORCH_CHECK(wot.scalar_type() == torch::kBFloat16 && wot.is_contiguous() && wot.numel() == 1024 * 128, "wot: bf16 [1024, 128]");
   TORCH_CHECK(a2.scalar_type() == torch::kBFloat16 && a2.is_contiguous() && a2.sizes() == torch::IntArrayRef({N * 32, S}), "a2: bf16 [N*32, S]");
   TORCH_CHECK(bt.scalar_type() == torch::kBFloat16 && bt.is_contiguous() && bt.sizes() == torch::IntArrayRef({N * 32, S}), "bt: bf16 [N*32, S]");
-  TORCH_CHECK(N % 16 == 0 && (S == 64 || S == 128), "opm_bwd_fused_zero_do: N % 16, S in {64, 128}");
+  TORCH_CHECK(N % 16 == 0 && (S == 64 || S == 128), "opm_bwd_fused_zero_do_prescaled: N % 16, S in {64, 128}");
 
-  C10_CUDA_CHECK(cudaSetDevice(dz.device().index()));
+  C10_CUDA_CHECK(cudaSetDevice(dzp.device().index()));
   auto stream = at::cuda::getCurrentCUDAStream();
-  auto bf_opt = dz.options();
-  auto fp_opt = dz.options().dtype(torch::kFloat32);
-
-  // 0. Prescale dz -> dzp + deterministic dbo in ONE HBM3-SOL vectorized pass
-  auto dzp = torch::empty({N, N, 128L}, bf_opt);
-  const int64_t npairs = N * N;
-  const int prescale_grid = (int)std::min<int64_t>(528, (npairs + 15) / 16);
-  auto dbo_part = torch::empty({(long)prescale_grid, 128L}, fp_opt);
-  if (after) {
-    opm_prescale_dz_dbo_kernel<true><<<prescale_grid, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()),
-        norm.data_ptr<float>(),
-        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()),
-        dbo_part.data_ptr<float>(), npairs);
-  } else {
-    opm_prescale_dz_dbo_kernel<false><<<prescale_grid, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()),
-        norm.data_ptr<float>(),
-        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()),
-        dbo_part.data_ptr<float>(), npairs);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  auto dbo = reduce_partials(dbo_part);
+  auto bf_opt = dzp.options();
+  auto fp_opt = dzp.options().dtype(torch::kFloat32);
 
   auto enc2 = [&](CUtensorMap* map, void* ptr, uint64_t d0, uint64_t d1, uint64_t s1, uint32_t b0, uint32_t b1) {
     uint64_t dims[2] = {d0, d1}, strides[1] = {s1};
@@ -810,10 +788,6 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
   const int tilesOut = (int)(N / 16);
   const int tilesIn = (int)(N / 8);
   const int base_ctas = tilesOut * dside::GROUPS;
-  // Dual-side wave-balancing:
-  //   L=768: 2 * 192 = 384 CTAs (2.91 waves, splitsK=1 -> 0 reduce, 0 part_side HBM!)
-  //   L=384: 2 * 96 * 2 = 384 CTAs (2.91 waves of 0.5x -> 1.50x vs 2.00x wave time!)
-  //   L=256: 2 * 64 * 2 = 256 CTAs (1.94 waves of 0.5x -> 1.00x vs 2.00x wave time!)
   const int splitsK = (base_ctas * 2 < 264 && tilesIn >= 32) ? 2 : 1;
 
   auto dA = torch::empty({S, N * 32}, bf_opt);
@@ -839,7 +813,6 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
   // 1 & 2. Fused dual-side dA + dB in a single wave-balanced kernel launch
   {
     dside::DualParams dp{};
-    // side[0]: dA
     enc3(&dp.side[0].mW, wot.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
     enc4(&dp.side[0].mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {(uint64_t)N * 256, 256, 128}, {64, 8, 8, 2});
     enc2(&dp.side[0].mR, bt.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
@@ -847,7 +820,6 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
     dp.side[0].out_part = splitsK > 1 ? part_A.data_ptr<float>() : nullptr;
     dp.side[0].N = (int)N; dp.side[0].S = (int)S; dp.side[0].tilesOut = tilesOut; dp.side[0].tilesIn = tilesIn; dp.side[0].splitsK = splitsK;
 
-    // side[1]: dB
     enc3(&dp.side[1].mW, wot_ec.data_ptr(), 64, 1024, 2, 256, 128, 64, 128, 1);
     enc4(&dp.side[1].mDZ, dzp.data_ptr(), {64, (uint64_t)N, (uint64_t)N, 2}, {256, (uint64_t)N * 256, 128}, {64, 8, 8, 2});
     enc2(&dp.side[1].mR, a2.data_ptr(), S, N * 32, (uint64_t)S * 2, 64, 128);
@@ -874,6 +846,45 @@ std::vector<torch::Tensor> opm_bwd_fused_zero_do(
 
   // 3. dWo (reuses 0-bank-conflict opm_bwd_dwo_prescaled directly on dzp!)
   auto dWo = opm_bwd_dwo_prescaled(dzp, a2, bt, N, S);
+  return {dA, dB, dWo};
+}
 
-  return {dA, dB, dWo, dbo};
+// Zero-dO fused OPM backward: returns {dA [S, N*32] bf16, dB [S, N*32] bf16, dWo [128, 1024] fp32, dbo [128] fp32}
+std::vector<torch::Tensor> opm_bwd_fused_zero_do(
+    torch::Tensor dz, torch::Tensor norm, torch::Tensor wot, torch::Tensor a2, torch::Tensor bt,
+    int64_t N, int64_t S, int64_t after) {
+  using namespace bwd_zero_do;
+  TORCH_CHECK(CZ == 128 && CM_MSA == 64, "opm_bwd_fused_zero_do is built for CM=64, CZ=128");
+  TORCH_CHECK(dz.is_cuda() && dz.scalar_type() == torch::kBFloat16 && dz.is_contiguous() && dz.numel() == N * N * 128, "dz: bf16 [N, N, 128]");
+  TORCH_CHECK(norm.scalar_type() == torch::kFloat32 && norm.is_contiguous() && norm.numel() == N * N, "norm: fp32 [N, N]");
+  TORCH_CHECK(N % 16 == 0 && (S == 64 || S == 128), "opm_bwd_fused_zero_do: N % 16, S in {64, 128}");
+
+  C10_CUDA_CHECK(cudaSetDevice(dz.device().index()));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto bf_opt = dz.options();
+  auto fp_opt = dz.options().dtype(torch::kFloat32);
+
+  // 0. Prescale dz -> dzp + deterministic dbo in ONE HBM3-SOL vectorized pass
+  auto dzp = torch::empty({N, N, 128L}, bf_opt);
+  const int64_t npairs = N * N;
+  const int prescale_grid = (int)std::min<int64_t>(528, (npairs + 15) / 16);
+  auto dbo_part = torch::empty({(long)prescale_grid, 128L}, fp_opt);
+  if (after) {
+    opm_prescale_dz_dbo_kernel<true><<<prescale_grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()),
+        norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()),
+        dbo_part.data_ptr<float>(), npairs);
+  } else {
+    opm_prescale_dz_dbo_kernel<false><<<prescale_grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(dz.data_ptr<at::BFloat16>()),
+        norm.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(dzp.data_ptr<at::BFloat16>()),
+        dbo_part.data_ptr<float>(), npairs);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  auto dbo = reduce_partials(dbo_part);
+
+  auto out = opm_bwd_fused_zero_do_prescaled(dzp, wot, a2, bt, N, S);
+  return {out[0], out[1], out[2], dbo};
 }
