@@ -22,6 +22,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "bo_rows.cuh"
 #include "bo_ptx.cuh"
@@ -33,8 +34,40 @@ using namespace bor;
 using namespace bop;
 using bf = __nv_bfloat16;
 
-constexpr int D = 768, NC = 6, WPB = 8;   // the conditioning width is a template parameter (NCC chunks of 128 per row: 384 or 768)
+constexpr int D = 768, NC = 6, WPB = 8, NT8 = D / 8;   // the conditioning width is a template parameter (NCC chunks of 128 per row: 384 or 768)
 static_assert(D == DW, "the two-warp rows of bo_rows.cuh are 768 wide");
+
+// 8-wide hi+lo split store into [2*L, stride] bf16 buffer for shared-cond sample sums
+__device__ __forceinline__ void store_hi_lo8(bf* dst, int l, int L, long stride, int col, f4x2 v) {
+  const float4 ha = rnd<bf>(v.a), hb = rnd<bf>(v.b);
+  V8<bf>::store(dst + (long)l * stride + col, {ha, hb});
+  V8<bf>::store(dst + (long)(L + l) * stride + col,
+                {make_float4(v.a.x - ha.x, v.a.y - ha.y, v.a.z - ha.z, v.a.w - ha.w),
+                 make_float4(v.b.x - hb.x, v.b.y - hb.y, v.b.z - hb.z, v.b.w - hb.w)});
+}
+
+__device__ __forceinline__ void part_store8(float* part, f4x2 v) {
+  V8<float>::store(part + (long)blockIdx.x * D + threadIdx.x * 8, v);
+}
+
+// Per-row E4M3 dynamic quantizer for 96-thread (NT8) blocks: 8 floats per thread -> uint2 (8x E4M3) + row scale.
+__device__ __forceinline__ float quant_store_e4m3_v8(uint8_t* dst, float4 a, float4 b, float* red_slot) {
+  float am = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                   fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+  const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  if (l == 0) red_slot[w] = am;
+  __syncthreads();
+  am = fmaxf(red_slot[0], fmaxf(red_slot[1], red_slot[2]));
+  const float sc = fmaxf(am * (1.f / 448.f), 1e-30f), inv = 1.f / sc;
+  const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(a.x * inv, a.y * inv), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(a.z * inv, a.w * inv), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(make_float2(b.x * inv, b.y * inv), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(make_float2(b.z * inv, b.w * inv), __NV_SATFINITE, __NV_E4M3);
+  *reinterpret_cast<uint2*>(dst) = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+  return sc;
+}
 #ifndef MINB
 #define MINB 3                     // resident blocks per SM the D-wide forward kernels are compiled for (<= 85 registers)
 #endif
@@ -178,6 +211,95 @@ __global__ void __launch_bounds__(256, MINB) res_c_k(const XT* __restrict__ X, c
   }
 }
 
+// --------------------------------------------------------------------------------------------------- shared-cond forward
+template <typename XT, bool Q8 = false>
+__global__ void __launch_bounds__(NT8, 4) adaln_a_shared_k(const XT* __restrict__ X, const bf* __restrict__ G, long sg_,
+    const float* __restrict__ BS, bf* __restrict__ XA, float2* __restrict__ XST, int A, int L, float eps,
+    uint8_t* __restrict__ XA8 = nullptr, float* __restrict__ SXA = nullptr) {
+  __shared__ float red[2][NT8 / 32];
+  __shared__ float redm[2][NT8 / 32];
+  const int col = threadIdx.x * 8;
+  const f4x2 bs = V8<float>::load(BS + col);
+  int slot = 0;
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 g0 = V8<bf>::load(G + (long)l * sg_ + col);
+    const f4x2 sh = V8<bf>::load(G + (long)l * sg_ + D + col);
+    const float4 sa = sig4(add4(g0.a, bs.a)), sb = sig4(add4(g0.b, bs.b));
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 x = V8<XT>::load(X + r * D + col);
+      const float mean = block_sum_s<NT8>(sum4p(x.a) + sum4p(x.b), red[0]) * (1.f / D);
+      const float4 da = make_float4(x.a.x - mean, x.a.y - mean, x.a.z - mean, x.a.w - mean);
+      const float4 db = make_float4(x.b.x - mean, x.b.y - mean, x.b.z - mean, x.b.w - mean);
+      const float rstd = rsqrtf(block_sum_s<NT8>(sum4p(mul4(da, da)) + sum4p(mul4(db, db)), red[1]) * (1.f / D) + eps);
+      const float4 oa = make_float4(sa.x * da.x * rstd + sh.a.x, sa.y * da.y * rstd + sh.a.y, sa.z * da.z * rstd + sh.a.z, sa.w * da.w * rstd + sh.a.w);
+      const float4 ob = make_float4(sb.x * db.x * rstd + sh.b.x, sb.y * db.y * rstd + sh.b.y, sb.z * db.z * rstd + sh.b.z, sb.w * db.w * rstd + sh.b.w);
+      V8<bf>::store(XA + r * D + col, {oa, ob});
+      if constexpr (Q8) {
+        const float sc = quant_store_e4m3_v8(XA8 + r * D + col, oa, ob, redm[slot]);
+        slot ^= 1;
+        if (threadIdx.x == 0) SXA[r] = sc;
+      }
+      if (threadIdx.x == 0) XST[r] = make_float2(mean, rstd);
+    }
+  }
+}
+
+template <typename XT, bool Q8 = false>
+__global__ void __launch_bounds__(NT8, 4) res_adaln_b_shared_k(const XT* __restrict__ X, const bf* __restrict__ Y,
+    const bf* __restrict__ GG, long sgg, const float* __restrict__ BG1, const bf* __restrict__ G, long sg_,
+    const float* __restrict__ BS2, bf* __restrict__ XT_, float2* __restrict__ X1ST, int A, int L, float eps,
+    uint8_t* __restrict__ XT8 = nullptr, float* __restrict__ SXT = nullptr) {
+  __shared__ float red[2][NT8 / 32];
+  __shared__ float redm[2][NT8 / 32];
+  const int col = threadIdx.x * 8;
+  const f4x2 bg1 = V8<float>::load(BG1 + col), bs2 = V8<float>::load(BS2 + col);
+  int slot = 0;
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 gg = V8<bf>::load(GG + (long)l * sgg + col);
+    const float4 g1a = sig4(add4(gg.a, bg1.a)), g1b = sig4(add4(gg.b, bg1.b));
+    const f4x2 g2 = V8<bf>::load(G + (long)l * sg_ + 2 * D + col);
+    const f4x2 sh2 = V8<bf>::load(G + (long)l * sg_ + 3 * D + col);
+    const float4 s2a = sig4(add4(g2.a, bs2.a)), s2b = sig4(add4(g2.b, bs2.b));
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 x = V8<XT>::load(X + r * D + col), y = V8<bf>::load(Y + r * D + col);
+      const float4 x1a = resid4(x.a, g1a, y.a), x1b = resid4(x.b, g1b, y.b);
+      const float mean = block_sum_s<NT8>(sum4p(x1a) + sum4p(x1b), red[0]) * (1.f / D);
+      const float4 da = make_float4(x1a.x - mean, x1a.y - mean, x1a.z - mean, x1a.w - mean);
+      const float4 db = make_float4(x1b.x - mean, x1b.y - mean, x1b.z - mean, x1b.w - mean);
+      const float rstd = rsqrtf(block_sum_s<NT8>(sum4p(mul4(da, da)) + sum4p(mul4(db, db)), red[1]) * (1.f / D) + eps);
+      const float4 oa = make_float4(s2a.x * da.x * rstd + sh2.a.x, s2a.y * da.y * rstd + sh2.a.y, s2a.z * da.z * rstd + sh2.a.z, s2a.w * da.w * rstd + sh2.a.w);
+      const float4 ob = make_float4(s2b.x * db.x * rstd + sh2.b.x, s2b.y * db.y * rstd + sh2.b.y, s2b.z * db.z * rstd + sh2.b.z, s2b.w * db.w * rstd + sh2.b.w);
+      V8<bf>::store(XT_ + r * D + col, {oa, ob});
+      if constexpr (Q8) {
+        const float sc = quant_store_e4m3_v8(XT8 + r * D + col, oa, ob, redm[slot]);
+        slot ^= 1;
+        if (threadIdx.x == 0) SXT[r] = sc;
+      }
+      if (threadIdx.x == 0) X1ST[r] = make_float2(mean, rstd);
+    }
+  }
+}
+
+template <typename XT, typename OT>
+__global__ void __launch_bounds__(NT8, 4) res_c_shared_k(const XT* __restrict__ X, const bf* __restrict__ Y, const bf* __restrict__ Z,
+    const bf* __restrict__ GG, long sgg, const float* __restrict__ BG1, const float* __restrict__ BG2, OT* __restrict__ OUT, int A, int L) {
+  const int col = threadIdx.x * 8;
+  const f4x2 bg1 = V8<float>::load(BG1 + col), bg2 = V8<float>::load(BG2 + col);
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 g1v = V8<bf>::load(GG + (long)l * sgg + col);
+    const f4x2 g2v = V8<bf>::load(GG + (long)l * sgg + D + col);
+    const float4 g1a = sig4(add4(g1v.a, bg1.a)), g1b = sig4(add4(g1v.b, bg1.b));
+    const float4 g2a = sig4(add4(g2v.a, bg2.a)), g2b = sig4(add4(g2v.b, bg2.b));
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 x = V8<XT>::load(X + r * D + col), y = V8<bf>::load(Y + r * D + col), z = V8<bf>::load(Z + r * D + col);
+      V8<OT>::store(OUT + r * D + col, {add4(resid4(x.a, g1a, y.a), mul4(g2a, z.a)), add4(resid4(x.b, g1b, y.b), mul4(g2b, z.b))});
+    }
+  }
+}
+
 // ------------------------------------------------------------------------------------------------------------ backward
 template <typename OT>
 __global__ void __launch_bounds__(256, MINB) res_c_bwd_k(const OT* __restrict__ DOUT, const bf* __restrict__ Z, const bf* __restrict__ GG,
@@ -302,8 +424,146 @@ __global__ void __launch_bounds__(256, MINB_BWD) adaln_a_bwd_k(const bf* __restr
   block_partial2(acc, red, PS1);
 }
 
-template <typename OT, int NCC>
-__global__ void __launch_bounds__(WPB * 32) cond_bwd_k(const bf* __restrict__ DCHAT, const bf* __restrict__ DCG, const bf* __restrict__ C,
+template <typename OT, bool Q8 = false>
+__global__ void __launch_bounds__(NT8, 4) res_c_bwd_shared_k(const OT* __restrict__ DOUT, const bf* __restrict__ Z, const bf* __restrict__ GG,
+    long sgg, const float* __restrict__ BG2, bf* __restrict__ DZ, bf* __restrict__ DGGS, long sdg, float* __restrict__ PG2, int A, int L,
+    uint8_t* __restrict__ DZ8 = nullptr, float* __restrict__ SDZ = nullptr) {
+  __shared__ float redm[2][NT8 / 32];
+  const int col = threadIdx.x * 8;
+  const f4x2 bg = V8<float>::load(BG2 + col);
+  f4x2 blk_acc = {zero4(), zero4()};
+  int slot = 0;
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 gg = V8<bf>::load(GG + (long)l * sgg + D + col);
+    const float4 sa = sig4(add4(gg.a, bg.a)), sb = sig4(add4(gg.b, bg.b));
+    f4x2 sum_dg = {zero4(), zero4()};
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 dout = V8<OT>::load(DOUT + r * D + col), z = V8<bf>::load(Z + r * D + col);
+      const float4 dza = mul4(dout.a, sa), dzb = mul4(dout.b, sb);
+      V8<bf>::store(DZ + r * D + col, {dza, dzb});
+      if constexpr (Q8) {
+        const float sc = quant_store_e4m3_v8(DZ8 + r * D + col, dza, dzb, redm[slot]);
+        slot ^= 1;
+        if (threadIdx.x == 0) SDZ[r] = sc;
+      }
+      const float4 dga = rnd<bf>(dsig4(mul4(dout.a, z.a), sa));
+      const float4 dgb = rnd<bf>(dsig4(mul4(dout.b, z.b), sb));
+      sum_dg.a = add4(sum_dg.a, dga);
+      sum_dg.b = add4(sum_dg.b, dgb);
+    }
+    store_hi_lo8(DGGS, l, L, sdg, D + col, sum_dg);
+    blk_acc.a = add4(blk_acc.a, sum_dg.a);
+    blk_acc.b = add4(blk_acc.b, sum_dg.b);
+  }
+  part_store8(PG2, blk_acc);
+}
+
+template <typename XT, typename OT, bool Q8 = false>
+__global__ void __launch_bounds__(NT8, 4) res_adaln_b_bwd_shared_k(const OT* __restrict__ DOUT, const bf* __restrict__ DXT, long sdxt,
+    const XT* __restrict__ X, const float2* __restrict__ X1ST, const bf* __restrict__ G, long sg_, const float* __restrict__ BS2,
+    const bf* __restrict__ GG, long sgg, const float* __restrict__ BG1, const bf* __restrict__ Y, float* __restrict__ DX1,
+    bf* __restrict__ DY, bf* __restrict__ DGS, long sdg, bf* __restrict__ DGGS, long sdgg, float* __restrict__ PS2,
+    float* __restrict__ PG1, int A, int L, uint8_t* __restrict__ DY8 = nullptr, float* __restrict__ SDY = nullptr) {
+  __shared__ float2 red2[2][NT8 / 32];
+  __shared__ float redm[2][NT8 / 32];
+  const int col = threadIdx.x * 8;
+  const f4x2 bs = V8<float>::load(BS2 + col), bg = V8<float>::load(BG1 + col);
+  f4x2 acc_s = {zero4(), zero4()}, acc_g = {zero4(), zero4()};
+  int slot = 0;
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 gg = V8<bf>::load(GG + (long)l * sgg + col);
+    const float4 g1a = sig4(add4(gg.a, bg.a)), g1b = sig4(add4(gg.b, bg.b));
+    const f4x2 g2 = V8<bf>::load(G + (long)l * sg_ + 2 * D + col);
+    const float4 s2a = sig4(add4(g2.a, bs.a)), s2b = sig4(add4(g2.b, bs.b));
+    f4x2 sum_ds2 = {zero4(), zero4()}, sum_dxt = {zero4(), zero4()}, sum_dg1 = {zero4(), zero4()};
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 dout = V8<OT>::load(DOUT + r * D + col);
+      const f4x2 yv = V8<bf>::load(Y + r * D + col);
+      const f4x2 dxt = V8<bf>::load(DXT + r * sdxt + col);
+      const f4x2 xv = V8<XT>::load(X + r * D + col);
+      const float4 x1a = resid4(xv.a, g1a, yv.a), x1b = resid4(xv.b, g1b, yv.b);
+      const float2 st = X1ST[r];
+      const float4 xha = make_float4((x1a.x - st.x) * st.y, (x1a.y - st.x) * st.y, (x1a.z - st.x) * st.y, (x1a.w - st.x) * st.y);
+      const float4 xhb = make_float4((x1b.x - st.x) * st.y, (x1b.y - st.x) * st.y, (x1b.z - st.x) * st.y, (x1b.w - st.x) * st.y);
+      sum_dxt.a = add4(sum_dxt.a, dxt.a); sum_dxt.b = add4(sum_dxt.b, dxt.b);
+      const float4 ds2a = rnd<bf>(dsig4(mul4(dxt.a, xha), s2a));
+      const float4 ds2b = rnd<bf>(dsig4(mul4(dxt.b, xhb), s2b));
+      sum_ds2.a = add4(sum_ds2.a, ds2a); sum_ds2.b = add4(sum_ds2.b, ds2b);
+      const float4 dxha = mul4(dxt.a, s2a), dxhb = mul4(dxt.b, s2b);
+      const float2 m12 = block_sum2_s<NT8>(sum4p(dxha) + sum4p(dxhb), sum4p(mul4(dxha, xha)) + sum4p(mul4(dxhb, xhb)), red2[slot]);
+      slot ^= 1;
+      const float m1 = m12.x * (1.f / D), m2 = m12.y * (1.f / D);
+      const f4x2 dx1 = {
+          make_float4(dout.a.x + st.y * (dxha.x - m1 - xha.x * m2), dout.a.y + st.y * (dxha.y - m1 - xha.y * m2),
+                      dout.a.z + st.y * (dxha.z - m1 - xha.z * m2), dout.a.w + st.y * (dxha.w - m1 - xha.w * m2)),
+          make_float4(dout.b.x + st.y * (dxhb.x - m1 - xhb.x * m2), dout.b.y + st.y * (dxhb.y - m1 - xhb.y * m2),
+                      dout.b.z + st.y * (dxhb.z - m1 - xhb.z * m2), dout.b.w + st.y * (dxhb.w - m1 - xhb.w * m2))};
+      V8<float>::store(DX1 + r * D + col, dx1);
+      const float4 dya = mul4(dx1.a, g1a), dyb = mul4(dx1.b, g1b);
+      V8<bf>::store(DY + r * D + col, {dya, dyb});
+      if constexpr (Q8) {
+        const float sc = quant_store_e4m3_v8(DY8 + r * D + col, dya, dyb, redm[slot]);
+        if (threadIdx.x == 0) SDY[r] = sc;
+      }
+      const float4 dg1a = rnd<bf>(dsig4(mul4(dx1.a, yv.a), g1a));
+      const float4 dg1b = rnd<bf>(dsig4(mul4(dx1.b, yv.b), g1b));
+      sum_dg1.a = add4(sum_dg1.a, dg1a); sum_dg1.b = add4(sum_dg1.b, dg1b);
+    }
+    store_hi_lo8(DGS, l, L, sdg, 2 * D + col, sum_ds2);
+    store_hi_lo8(DGS, l, L, sdg, 3 * D + col, sum_dxt);
+    store_hi_lo8(DGGS, l, L, sdgg, col, sum_dg1);
+    acc_s.a = add4(acc_s.a, sum_ds2.a); acc_s.b = add4(acc_s.b, sum_ds2.b);
+    acc_g.a = add4(acc_g.a, sum_dg1.a); acc_g.b = add4(acc_g.b, sum_dg1.b);
+  }
+  part_store8(PS2, acc_s);
+  part_store8(PG1, acc_g);
+}
+
+template <typename XT, typename OT>
+__global__ void __launch_bounds__(NT8, 4) adaln_a_bwd_shared_k(const bf* __restrict__ DXA, long sdxa, const XT* __restrict__ X,
+    const float2* __restrict__ XST, const bf* __restrict__ G, long sg_, const float* __restrict__ BS1, const float* __restrict__ DX1,
+    OT* __restrict__ DX, bf* __restrict__ DGS, long sdg, float* __restrict__ PS1, int A, int L) {
+  __shared__ float2 red2[2][NT8 / 32];
+  const int col = threadIdx.x * 8;
+  const f4x2 bs = V8<float>::load(BS1 + col);
+  f4x2 acc = {zero4(), zero4()};
+  int slot = 0;
+  for (int l = (int)blockIdx.x; l < L; l += (int)gridDim.x) {
+    const f4x2 g0 = V8<bf>::load(G + (long)l * sg_ + col);
+    const float4 sa = sig4(add4(g0.a, bs.a)), sb = sig4(add4(g0.b, bs.b));
+    f4x2 sum_ds1 = {zero4(), zero4()}, sum_dxa = {zero4(), zero4()};
+    for (int a = 0; a < A; ++a) {
+      const long r = (long)a * L + l;
+      const f4x2 dxa = V8<bf>::load(DXA + r * sdxa + col), x = V8<XT>::load(X + r * D + col);
+      const f4x2 dx1 = V8<float>::load(DX1 + r * D + col);
+      const float2 st = XST[r];
+      const float4 xha = make_float4((x.a.x - st.x) * st.y, (x.a.y - st.x) * st.y, (x.a.z - st.x) * st.y, (x.a.w - st.x) * st.y);
+      const float4 xhb = make_float4((x.b.x - st.x) * st.y, (x.b.y - st.x) * st.y, (x.b.z - st.x) * st.y, (x.b.w - st.x) * st.y);
+      sum_dxa.a = add4(sum_dxa.a, dxa.a); sum_dxa.b = add4(sum_dxa.b, dxa.b);
+      const float4 ds1a = rnd<bf>(dsig4(mul4(dxa.a, xha), sa));
+      const float4 ds1b = rnd<bf>(dsig4(mul4(dxa.b, xhb), sb));
+      sum_ds1.a = add4(sum_ds1.a, ds1a); sum_ds1.b = add4(sum_ds1.b, ds1b);
+      const float4 dxha = mul4(dxa.a, sa), dxhb = mul4(dxa.b, sb);
+      const float2 m12 = block_sum2_s<NT8>(sum4p(dxha) + sum4p(dxhb), sum4p(mul4(dxha, xha)) + sum4p(mul4(dxhb, xhb)), red2[slot]);
+      slot ^= 1;
+      const float m1 = m12.x * (1.f / D), m2 = m12.y * (1.f / D);
+      V8<OT>::store(DX + r * D + col, {
+          make_float4(dx1.a.x + st.y * (dxha.x - m1 - xha.x * m2), dx1.a.y + st.y * (dxha.y - m1 - xha.y * m2),
+                      dx1.a.z + st.y * (dxha.z - m1 - xha.z * m2), dx1.a.w + st.y * (dxha.w - m1 - xha.w * m2)),
+          make_float4(dx1.b.x + st.y * (dxhb.x - m1 - xhb.x * m2), dx1.b.y + st.y * (dxhb.y - m1 - xhb.y * m2),
+                      dx1.b.z + st.y * (dxhb.z - m1 - xhb.z * m2), dx1.b.w + st.y * (dxhb.w - m1 - xhb.w * m2))});
+    }
+    store_hi_lo8(DGS, l, L, sdg, col, sum_ds1);
+    store_hi_lo8(DGS, l, L, sdg, D + col, sum_dxa);
+    acc.a = add4(acc.a, sum_ds1.a); acc.b = add4(acc.b, sum_ds1.b);
+  }
+  part_store8(PS1, acc);
+}
+
+template <typename OT, int NCC, typename GT = bf>
+__global__ void __launch_bounds__(WPB * 32) cond_bwd_k(const GT* __restrict__ DCHAT, const GT* __restrict__ DCG, const bf* __restrict__ C,
     const float2* __restrict__ CST, OT* __restrict__ DCO, long M) {
   constexpr int DC = NCC * 128;
   ROWS_BEGIN
@@ -312,7 +572,7 @@ __global__ void __launch_bounds__(WPB * 32) cond_bwd_k(const bf* __restrict__ DC
     const float2 st = CST[r];
 #pragma unroll
     for (int j = 0; j < NCC; ++j) {
-      dch[j] = V4<bf>::load(DCHAT + r * DC + COL(j)); dcg[j] = V4<bf>::load(DCG + r * DC + COL(j));
+      dch[j] = V4<GT>::load(DCHAT + r * DC + COL(j)); dcg[j] = V4<GT>::load(DCG + r * DC + COL(j));
       const float4 c = V4<bf>::load(C + r * DC + COL(j));
       ch[j] = make_float4((c.x - st.x) * st.y, (c.y - st.x) * st.y, (c.z - st.x) * st.y, (c.w - st.x) * st.y);
     }
@@ -927,6 +1187,78 @@ __global__ void __launch_bounds__(256) swiglu_bwd_k(const bf* __restrict__ DH, c
   st8(DAB + r * 2 * N + c, pack8(da)); st8(DAB + r * 2 * N + N + c, pack8(db));
 }
 
+// Fused SwiGLU forward + E4M3 per-row quantization: 192 threads/block (6 warps), 1 block per row of N=1536 (8 elems/thread), 0 spill
+__global__ void __launch_bounds__(192, 4) swiglu_q8_k(const bf* __restrict__ AB, bf* __restrict__ Hh, uint8_t* __restrict__ H8,
+    float* __restrict__ SH, long M) {
+  constexpr int N = 2 * D;
+  __shared__ float sm[2][6];
+  const int c = threadIdx.x * 8, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  int slot = 0;
+  for (long r = blockIdx.x; r < M; r += gridDim.x) {
+    float a[8], b[8], h[8];
+    unpack8(ld8(AB + r * 2 * N + c), a); unpack8(ld8(AB + r * 2 * N + N + c), b);
+    float am = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      h[k] = a[k] * sg(a[k]) * b[k];
+      am = fmaxf(am, fabsf(h[k]));
+    }
+    st8(Hh + r * N + c, pack8(h));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if (l == 0) sm[slot][w] = am;
+    __syncthreads();
+    am = fmaxf(fmaxf(fmaxf(sm[slot][0], sm[slot][1]), fmaxf(sm[slot][2], sm[slot][3])), fmaxf(sm[slot][4], sm[slot][5]));
+    slot ^= 1;
+    const float sc = fmaxf(am * (1.f / 448.f), 1e-30f), inv = 1.f / sc;
+    const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(h[0] * inv, h[1] * inv), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(h[2] * inv, h[3] * inv), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(make_float2(h[4] * inv, h[5] * inv), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(make_float2(h[6] * inv, h[7] * inv), __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint2*>(H8 + r * N + c) = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+    if (threadIdx.x == 0) SH[r] = sc;
+  }
+}
+
+// Fused SwiGLU backward + E4M3 per-row quantization of dab [M, 4D]: 192 threads/block, 1 block per row (8 da + 8 db/thread), 0 spill
+__global__ void __launch_bounds__(192, 4) swiglu_bwd_q8_k(const bf* __restrict__ DH, const bf* __restrict__ AB, bf* __restrict__ DAB,
+    uint8_t* __restrict__ DAB8, float* __restrict__ SDAB, long M) {
+  constexpr int N = 2 * D;
+  __shared__ float sm[2][6];
+  const int c = threadIdx.x * 8, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  int slot = 0;
+  for (long r = blockIdx.x; r < M; r += gridDim.x) {
+    float dh[8], a[8], b[8], da[8], db[8];
+    unpack8(ld8(DH + r * N + c), dh); unpack8(ld8(AB + r * 2 * N + c), a); unpack8(ld8(AB + r * 2 * N + N + c), b);
+    float am = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float sk = sg(a[k]);
+      da[k] = dh[k] * b[k] * sk * (1.f + a[k] * (1.f - sk));
+      db[k] = dh[k] * a[k] * sk;
+      am = fmaxf(am, fmaxf(fabsf(da[k]), fabsf(db[k])));
+    }
+    st8(DAB + r * 2 * N + c, pack8(da)); st8(DAB + r * 2 * N + N + c, pack8(db));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if (l == 0) sm[slot][w] = am;
+    __syncthreads();
+    am = fmaxf(fmaxf(fmaxf(sm[slot][0], sm[slot][1]), fmaxf(sm[slot][2], sm[slot][3])), fmaxf(sm[slot][4], sm[slot][5]));
+    slot ^= 1;
+    const float sc = fmaxf(am * (1.f / 448.f), 1e-30f), inv = 1.f / sc;
+    auto stq = [&](const float (&f)[8], uint8_t* dst) {
+      const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(f[0] * inv, f[1] * inv), __NV_SATFINITE, __NV_E4M3);
+      const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(f[2] * inv, f[3] * inv), __NV_SATFINITE, __NV_E4M3);
+      const __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(make_float2(f[4] * inv, f[5] * inv), __NV_SATFINITE, __NV_E4M3);
+      const __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(make_float2(f[6] * inv, f[7] * inv), __NV_SATFINITE, __NV_E4M3);
+      *reinterpret_cast<uint2*>(dst) = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+    };
+    stq(da, DAB8 + r * 2 * N + c);
+    stq(db, DAB8 + r * 2 * N + N + c);
+    if (threadIdx.x == 0) SDAB[r] = sc;
+  }
+}
+
 // -------------------------------------------------------------------------------------------------------------- host
 #define TDT_DISPATCH(T, NAME, ...)                                                                   \
   [&] {                                                                                              \
@@ -963,45 +1295,72 @@ void cond_ln(at::Tensor c, at::Tensor chat, at::Tensor cst, double eps) {
 }
 
 void adaln_a(at::Tensor x, at::Tensor G, at::Tensor bs, at::Tensor xa, at::Tensor xst, double eps) {
-  const int64_t M = x.size(0);
+  const int64_t M = x.size(0), Lg = G.size(0);
   bf16c(G, "G"); f32c(bs, "bs");
   TDT_DISPATCH(x.scalar_type(), XT, [&] {
-    adaln_a_k<XT><<<grid(adaln_a_k<XT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(G), G.stride(0), CP<float>(bs), P<bf>(xa), P<float2>(xst), M, (float)eps);
+    if (Lg < M) {
+      TORCH_CHECK(M % Lg == 0, "adaln_a shared: M % L == 0");
+      const unsigned g = (unsigned)std::min<int64_t>(Lg, partial_rows(M));
+      adaln_a_shared_k<XT><<<g, NT8, 0, S()>>>(CP<XT>(x), CP<bf>(G), G.stride(0), CP<float>(bs), P<bf>(xa), P<float2>(xst), (int)(M / Lg), (int)Lg, (float)eps);
+    } else {
+      adaln_a_k<XT><<<grid(adaln_a_k<XT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(G), G.stride(0), CP<float>(bs), P<bf>(xa), P<float2>(xst), M, (float)eps);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void res_adaln_b(at::Tensor x, at::Tensor y, at::Tensor Gg, at::Tensor bg1, at::Tensor G, at::Tensor bs2, at::Tensor xt,
                  at::Tensor x1st, double eps) {
-  const int64_t M = x.size(0);
+  const int64_t M = x.size(0), Lg = G.size(0);
   bf16c(y, "y"); bf16c(Gg, "Gg"); bf16c(G, "G");
   TDT_DISPATCH(x.scalar_type(), XT, [&] {
-    res_adaln_b_k<XT><<<grid(res_adaln_b_k<XT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(G), G.stride(0),
-        CP<float>(bs2), P<bf>(xt), P<float2>(x1st), M, (float)eps);
+    if (Lg < M) {
+      TORCH_CHECK(Gg.size(0) == Lg && M % Lg == 0, "res_adaln_b shared: M % L == 0");
+      const unsigned g = (unsigned)std::min<int64_t>(Lg, partial_rows(M));
+      res_adaln_b_shared_k<XT><<<g, NT8, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(G), G.stride(0),
+          CP<float>(bs2), P<bf>(xt), P<float2>(x1st), (int)(M / Lg), (int)Lg, (float)eps);
+    } else {
+      res_adaln_b_k<XT><<<grid(res_adaln_b_k<XT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(G), G.stride(0),
+          CP<float>(bs2), P<bf>(xt), P<float2>(x1st), M, (float)eps);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void res_c(at::Tensor x, at::Tensor y, at::Tensor z, at::Tensor Gg, at::Tensor bg1, at::Tensor bg2, at::Tensor out) {
-  const int64_t M = x.size(0);
+  const int64_t M = x.size(0), Lg = Gg.size(0);
   bf16c(y, "y"); bf16c(z, "z"); bf16c(Gg, "Gg");
   TDT_DISPATCH(x.scalar_type(), XT, [&] {
     TDT_DISPATCH(out.scalar_type(), OT, [&] {
-      res_c_k<XT, OT><<<grid(res_c_k<XT, OT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(z), CP<bf>(Gg), Gg.stride(0),
-          CP<float>(bg1), CP<float>(bg2), P<OT>(out), M);
+      if (Lg < M) {
+        TORCH_CHECK(M % Lg == 0, "res_c shared: M % L == 0");
+        const unsigned g = (unsigned)std::min<int64_t>(Lg, partial_rows(M));
+        res_c_shared_k<XT, OT><<<g, NT8, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(z), CP<bf>(Gg), Gg.stride(0),
+            CP<float>(bg1), CP<float>(bg2), P<OT>(out), (int)(M / Lg), (int)Lg);
+      } else {
+        res_c_k<XT, OT><<<grid(res_c_k<XT, OT>, M, RPB2), WPB * 32, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(z), CP<bf>(Gg), Gg.stride(0),
+            CP<float>(bg1), CP<float>(bg2), P<OT>(out), M);
+      }
     });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 int64_t res_c_bwd(at::Tensor dout, at::Tensor z, at::Tensor Gg, at::Tensor bg2, at::Tensor dz, at::Tensor dGg, at::Tensor pg2) {
-  const int64_t M = dout.size(0);
+  const int64_t M = dout.size(0), Lg = Gg.size(0);
   TORCH_CHECK(pg2.size(0) >= partial_rows(M) && pg2.stride(0) == D && pg2.is_contiguous(), "res_c_bwd: partials [partial_rows, 768]");
   unsigned g = 0;
   TDT_DISPATCH(dout.scalar_type(), OT, [&] {
-    g = grid(res_c_bwd_k<OT>, M, RPB2);
-    res_c_bwd_k<OT><<<g, WPB * 32, 0, S()>>>(CP<OT>(dout), CP<bf>(z), CP<bf>(Gg), Gg.stride(0), CP<float>(bg2), P<bf>(dz), P<bf>(dGg),
-        dGg.stride(0), P<float>(pg2), M);
+    if (Lg < M) {
+      TORCH_CHECK(M % Lg == 0 && dGg.size(0) == 2 * Lg, "res_c_bwd shared: dGg [2*L, 2D]");
+      g = (unsigned)std::min<int64_t>(Lg, pg2.size(0));
+      res_c_bwd_shared_k<OT><<<g, NT8, 0, S()>>>(CP<OT>(dout), CP<bf>(z), CP<bf>(Gg), Gg.stride(0), CP<float>(bg2), P<bf>(dz), P<bf>(dGg),
+          dGg.stride(0), P<float>(pg2), (int)(M / Lg), (int)Lg);
+    } else {
+      g = grid(res_c_bwd_k<OT>, M, RPB2);
+      res_c_bwd_k<OT><<<g, WPB * 32, 0, S()>>>(CP<OT>(dout), CP<bf>(z), CP<bf>(Gg), Gg.stride(0), CP<float>(bg2), P<bf>(dz), P<bf>(dGg),
+          dGg.stride(0), P<float>(pg2), M);
+    }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return g;
@@ -1010,7 +1369,7 @@ int64_t res_c_bwd(at::Tensor dout, at::Tensor z, at::Tensor Gg, at::Tensor bg2, 
 int64_t res_adaln_b_bwd(at::Tensor dout, at::Tensor dxt, at::Tensor x, at::Tensor x1st, at::Tensor G, at::Tensor bs2, at::Tensor Gg,
                      at::Tensor bg1, at::Tensor y, at::Tensor dx1, at::Tensor dy, at::Tensor dG, at::Tensor dGg, at::Tensor ps2,
                      at::Tensor pg1) {
-  const int64_t M = dout.size(0);
+  const int64_t M = dout.size(0), Lg = G.size(0);
   TORCH_CHECK(ps2.is_contiguous() && pg1.is_contiguous() && ps2.size(0) >= partial_rows(M) && pg1.size(0) >= partial_rows(M), "partials");
   bf16c(dxt, "dxt"); bf16c(dG, "dG");
   // dxt may be dG's d-shift2 columns themselves (the GEMM wrote it there): then the copy is not written again
@@ -1018,10 +1377,18 @@ int64_t res_adaln_b_bwd(at::Tensor dout, at::Tensor dxt, at::Tensor x, at::Tenso
   unsigned g = 0;
   TDT_DISPATCH(x.scalar_type(), XT, [&] {
     TDT_DISPATCH(dout.scalar_type(), OT, [&] {
-      g = grid(res_adaln_b_bwd_k<XT, OT>, M, RPB2);
-      res_adaln_b_bwd_k<XT, OT><<<g, WPB * 32, 0, S()>>>(CP<OT>(dout), CP<bf>(dxt), dxt.stride(0), cpy, CP<XT>(x), CP<float2>(x1st), CP<bf>(G), G.stride(0),
-          CP<float>(bs2), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(y), P<float>(dx1), P<bf>(dy), P<bf>(dG), dG.stride(0),
-          P<bf>(dGg), dGg.stride(0), P<float>(ps2), P<float>(pg1), M);
+      if (Lg < M) {
+        TORCH_CHECK(Gg.size(0) == Lg && M % Lg == 0 && dG.size(0) == 2 * Lg && dGg.size(0) == 2 * Lg, "res_adaln_b_bwd shared: [2*L]");
+        g = (unsigned)std::min<int64_t>(Lg, ps2.size(0));
+        res_adaln_b_bwd_shared_k<XT, OT><<<g, NT8, 0, S()>>>(CP<OT>(dout), CP<bf>(dxt), dxt.stride(0), CP<XT>(x), CP<float2>(x1st), CP<bf>(G), G.stride(0),
+            CP<float>(bs2), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(y), P<float>(dx1), P<bf>(dy), P<bf>(dG), dG.stride(0),
+            P<bf>(dGg), dGg.stride(0), P<float>(ps2), P<float>(pg1), (int)(M / Lg), (int)Lg);
+      } else {
+        g = grid(res_adaln_b_bwd_k<XT, OT>, M, RPB2);
+        res_adaln_b_bwd_k<XT, OT><<<g, WPB * 32, 0, S()>>>(CP<OT>(dout), CP<bf>(dxt), dxt.stride(0), cpy, CP<XT>(x), CP<float2>(x1st), CP<bf>(G), G.stride(0),
+            CP<float>(bs2), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(y), P<float>(dx1), P<bf>(dy), P<bf>(dG), dG.stride(0),
+            P<bf>(dGg), dGg.stride(0), P<float>(ps2), P<float>(pg1), M);
+      }
     });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1030,16 +1397,23 @@ int64_t res_adaln_b_bwd(at::Tensor dout, at::Tensor dxt, at::Tensor x, at::Tenso
 
 int64_t adaln_a_bwd(at::Tensor dxa, at::Tensor x, at::Tensor xst, at::Tensor G, at::Tensor bs1, at::Tensor dx1, at::Tensor dx,
                  at::Tensor dG, at::Tensor ps1) {
-  const int64_t M = dxa.size(0);
+  const int64_t M = dxa.size(0), Lg = G.size(0);
   TORCH_CHECK(ps1.is_contiguous() && ps1.size(0) >= partial_rows(M), "partials");
   bf16c(dxa, "dxa"); bf16c(dG, "dG");
   const bool cpy = !(dxa.data_ptr() == static_cast<void*>(P<bf>(dG) + D) && dxa.stride(0) == dG.stride(0));   // dxa in dG already
   unsigned g = 0;
   TDT_DISPATCH(x.scalar_type(), XT, [&] {
     TDT_DISPATCH(dx.scalar_type(), OT, [&] {
-      g = grid(adaln_a_bwd_k<XT, OT>, M, RPB2);
-      adaln_a_bwd_k<XT, OT><<<g, WPB * 32, 0, S()>>>(CP<bf>(dxa), dxa.stride(0), cpy, CP<XT>(x), CP<float2>(xst), CP<bf>(G), G.stride(0), CP<float>(bs1),
-          CP<float>(dx1), P<OT>(dx), P<bf>(dG), dG.stride(0), P<float>(ps1), M);
+      if (Lg < M) {
+        TORCH_CHECK(M % Lg == 0 && dG.size(0) == 2 * Lg, "adaln_a_bwd shared: dG [2*L, 4D]");
+        g = (unsigned)std::min<int64_t>(Lg, ps1.size(0));
+        adaln_a_bwd_shared_k<XT, OT><<<g, NT8, 0, S()>>>(CP<bf>(dxa), dxa.stride(0), CP<XT>(x), CP<float2>(xst), CP<bf>(G), G.stride(0), CP<float>(bs1),
+            CP<float>(dx1), P<OT>(dx), P<bf>(dG), dG.stride(0), P<float>(ps1), (int)(M / Lg), (int)Lg);
+      } else {
+        g = grid(adaln_a_bwd_k<XT, OT>, M, RPB2);
+        adaln_a_bwd_k<XT, OT><<<g, WPB * 32, 0, S()>>>(CP<bf>(dxa), dxa.stride(0), cpy, CP<XT>(x), CP<float2>(xst), CP<bf>(G), G.stride(0), CP<float>(bs1),
+            CP<float>(dx1), P<OT>(dx), P<bf>(dG), dG.stride(0), P<float>(ps1), M);
+      }
     });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1049,10 +1423,13 @@ int64_t adaln_a_bwd(at::Tensor dxa, at::Tensor x, at::Tensor xst, at::Tensor G, 
 void cond_bwd(at::Tensor dchat, at::Tensor dcg, at::Tensor c, at::Tensor cst, at::Tensor dc) {
   const int64_t M = dchat.size(0);
   bf16c(c, "c");
+  TORCH_CHECK(dchat.scalar_type() == dcg.scalar_type(), "cond_bwd: dchat / dcg dtype match");
   TDT_DISPATCH(dc.scalar_type(), OT, [&] {
-    TORCH_CHECK(c.size(1) == 384 || c.size(1) == 768, "cond_bwd: [M, 384 or 768]");
-    if (c.size(1) == 384) cond_bwd_k<OT, 3><<<grid(cond_bwd_k<OT, 3>, M), WPB * 32, 0, S()>>>(CP<bf>(dchat), CP<bf>(dcg), CP<bf>(c), CP<float2>(cst), P<OT>(dc), M);
-    else cond_bwd_k<OT, 6><<<grid(cond_bwd_k<OT, 6>, M), WPB * 32, 0, S()>>>(CP<bf>(dchat), CP<bf>(dcg), CP<bf>(c), CP<float2>(cst), P<OT>(dc), M);
+    TDT_DISPATCH(dchat.scalar_type(), GT, [&] {
+      TORCH_CHECK(c.size(1) == 384 || c.size(1) == 768, "cond_bwd: [M, 384 or 768]");
+      if (c.size(1) == 384) cond_bwd_k<OT, 3, GT><<<grid(cond_bwd_k<OT, 3, GT>, M), WPB * 32, 0, S()>>>(CP<GT>(dchat), CP<GT>(dcg), CP<bf>(c), CP<float2>(cst), P<OT>(dc), M);
+      else cond_bwd_k<OT, 6, GT><<<grid(cond_bwd_k<OT, 6, GT>, M), WPB * 32, 0, S()>>>(CP<GT>(dchat), CP<GT>(dcg), CP<bf>(c), CP<float2>(cst), P<OT>(dc), M);
+    });
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1226,6 +1603,75 @@ void pack16(std::vector<at::Tensor> src, std::vector<at::Tensor> dst, std::vecto
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void adaln_a_q8(at::Tensor x, at::Tensor G, at::Tensor bs, at::Tensor xa, at::Tensor xst, at::Tensor xa8, at::Tensor sxa, double eps) {
+  const int64_t M = x.size(0), Lg = G.size(0);
+  bf16c(G, "G"); f32c(bs, "bs");
+  TORCH_CHECK(Lg < M && M % Lg == 0, "adaln_a_q8: shared cond only");
+  const unsigned g = (unsigned)std::min<int64_t>(Lg, partial_rows(M));
+  TDT_DISPATCH(x.scalar_type(), XT, [&] {
+    adaln_a_shared_k<XT, true><<<g, NT8, 0, S()>>>(CP<XT>(x), CP<bf>(G), G.stride(0), CP<float>(bs), P<bf>(xa), P<float2>(xst),
+        (int)(M / Lg), (int)Lg, (float)eps, P<uint8_t>(xa8), P<float>(sxa));
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void res_adaln_b_q8(at::Tensor x, at::Tensor y, at::Tensor Gg, at::Tensor bg1, at::Tensor G, at::Tensor bs2, at::Tensor xt,
+                    at::Tensor x1st, at::Tensor xt8, at::Tensor sxt, double eps) {
+  const int64_t M = x.size(0), Lg = G.size(0);
+  bf16c(y, "y"); bf16c(Gg, "Gg"); bf16c(G, "G");
+  TORCH_CHECK(Lg < M && Gg.size(0) == Lg && M % Lg == 0, "res_adaln_b_q8: shared cond only");
+  const unsigned g = (unsigned)std::min<int64_t>(Lg, partial_rows(M));
+  TDT_DISPATCH(x.scalar_type(), XT, [&] {
+    res_adaln_b_shared_k<XT, true><<<g, NT8, 0, S()>>>(CP<XT>(x), CP<bf>(y), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(G), G.stride(0),
+        CP<float>(bs2), P<bf>(xt), P<float2>(x1st), (int)(M / Lg), (int)Lg, (float)eps, P<uint8_t>(xt8), P<float>(sxt));
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+int64_t res_c_bwd_q8(at::Tensor dout, at::Tensor z, at::Tensor Gg, at::Tensor bg2, at::Tensor dz, at::Tensor dGg, at::Tensor pg2,
+                     at::Tensor dz8, at::Tensor sdz) {
+  const int64_t M = dout.size(0), Lg = Gg.size(0);
+  TORCH_CHECK(Lg < M && M % Lg == 0 && dGg.size(0) == 2 * Lg && pg2.size(0) >= partial_rows(M), "res_c_bwd_q8: shared cond");
+  unsigned g = (unsigned)std::min<int64_t>(Lg, pg2.size(0));
+  TDT_DISPATCH(dout.scalar_type(), OT, [&] {
+    res_c_bwd_shared_k<OT, true><<<g, NT8, 0, S()>>>(CP<OT>(dout), CP<bf>(z), CP<bf>(Gg), Gg.stride(0), CP<float>(bg2), P<bf>(dz), P<bf>(dGg),
+        dGg.stride(0), P<float>(pg2), (int)(M / Lg), (int)Lg, P<uint8_t>(dz8), P<float>(sdz));
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return g;
+}
+
+int64_t res_adaln_b_bwd_q8(at::Tensor dout, at::Tensor dxt, at::Tensor x, at::Tensor x1st, at::Tensor G, at::Tensor bs2, at::Tensor Gg,
+                           at::Tensor bg1, at::Tensor y, at::Tensor dx1, at::Tensor dy, at::Tensor dG, at::Tensor dGg, at::Tensor ps2,
+                           at::Tensor pg1, at::Tensor dy8, at::Tensor sdy) {
+  const int64_t M = dout.size(0), Lg = G.size(0);
+  TORCH_CHECK(Lg < M && Gg.size(0) == Lg && M % Lg == 0 && dG.size(0) == 2 * Lg && dGg.size(0) == 2 * Lg, "res_adaln_b_bwd_q8: shared cond");
+  unsigned g = (unsigned)std::min<int64_t>(Lg, ps2.size(0));
+  TDT_DISPATCH(x.scalar_type(), XT, [&] {
+    TDT_DISPATCH(dout.scalar_type(), OT, [&] {
+      res_adaln_b_bwd_shared_k<XT, OT, true><<<g, NT8, 0, S()>>>(CP<OT>(dout), CP<bf>(dxt), dxt.stride(0), CP<XT>(x), CP<float2>(x1st), CP<bf>(G), G.stride(0),
+          CP<float>(bs2), CP<bf>(Gg), Gg.stride(0), CP<float>(bg1), CP<bf>(y), P<float>(dx1), P<bf>(dy), P<bf>(dG), dG.stride(0),
+          P<bf>(dGg), dGg.stride(0), P<float>(ps2), P<float>(pg1), (int)(M / Lg), (int)Lg, P<uint8_t>(dy8), P<float>(sdy));
+    });
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return g;
+}
+
+void swiglu_q8(at::Tensor ab, at::Tensor h, at::Tensor h8, at::Tensor sh) {
+  const int64_t M = h.size(0);
+  TORCH_CHECK(h.size(1) == 2 * D && ab.size(1) == 4 * D, "swiglu_q8: N = 2*D");
+  if (M) swiglu_q8_k<<<(unsigned)std::min<int64_t>(M, (int64_t)nsm() * 8), 192, 0, S()>>>(CP<bf>(ab), P<bf>(h), P<uint8_t>(h8), P<float>(sh), M);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void swiglu_bwd_q8(at::Tensor dh, at::Tensor ab, at::Tensor dab, at::Tensor dab8, at::Tensor sdab) {
+  const int64_t M = dh.size(0);
+  TORCH_CHECK(dh.size(1) == 2 * D && ab.size(1) == 4 * D, "swiglu_bwd_q8: N = 2*D");
+  if (M) swiglu_bwd_q8_k<<<(unsigned)std::min<int64_t>(M, (int64_t)nsm() * 8), 192, 0, S()>>>(CP<bf>(dh), CP<bf>(ab), P<bf>(dab), P<uint8_t>(dab8), P<float>(sdab), M);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void swiglu(at::Tensor ab, at::Tensor h) {
   const int64_t M = h.size(0), N = h.size(1);
   TORCH_CHECK(ab.scalar_type() == at::kBFloat16 && h.scalar_type() == at::kBFloat16 && ab.is_contiguous() && h.is_contiguous()
@@ -1301,11 +1747,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("unfold_cuda", &unfold);
   m.def("swiglu_bwd_cuda", &swiglu_bwd);
   m.def("adaln_a_cuda", &adaln_a);
+  m.def("adaln_a_q8_cuda", &adaln_a_q8);
   m.def("res_adaln_b_cuda", &res_adaln_b);
+  m.def("res_adaln_b_q8_cuda", &res_adaln_b_q8);
   m.def("res_c_cuda", &res_c);
   m.def("res_c_bwd_cuda", &res_c_bwd);
+  m.def("res_c_bwd_q8_cuda", &res_c_bwd_q8);
   m.def("res_adaln_b_bwd_cuda", &res_adaln_b_bwd);
+  m.def("res_adaln_b_bwd_q8_cuda", &res_adaln_b_bwd_q8);
   m.def("adaln_a_bwd_cuda", &adaln_a_bwd);
+  m.def("swiglu_q8_cuda", &swiglu_q8);
+  m.def("swiglu_bwd_q8_cuda", &swiglu_bwd_q8);
   m.def("cond_bwd_cuda", &cond_bwd);
   m.def("partial_rows", &partial_rows);
   m.def("pair_bias_bwd_cuda", &pair_bias_bwd);
