@@ -72,27 +72,64 @@ def ext_tail_front():
 
 @functools.lru_cache(maxsize=None)
 def ext_tail_front_train():
-    return _load("pair_block_tail_front_train_sm90_v1", "tail_front_train_sm90.cu")
+    return _load("pair_block_tail_front_train_sm90_v2", "tail_front_train_sm90.cu")
 
 
 @functools.lru_cache(maxsize=None)
 def ext_trimul_k3_transition_train():
-    return _load("pair_block_trimul_k3_transition_train_sm90_v1", "trimul_k3_transition_train_sm90.cu")
+    return _load("pair_block_trimul_k3_transition_train_sm90_v2", "trimul_k3_transition_train_sm90.cu")
 
 
-def trimul_k3_transition_train(x, tri, wg, wo, gi, bi, go, bo, wa, wb, wst, tgw, tgb, eps_tm: float, eps_tr: float):
+def trimul_k3_transition_train(
+    x,
+    tri,
+    wg,
+    wo,
+    gi,
+    bi,
+    go,
+    bo,
+    wa,
+    wb,
+    wst,
+    tgw,
+    tgb,
+    eps_tm: float,
+    eps_tr: float,
+    k1_groups: int = 1,
+    tr_groups: int = 1,
+    norm_mode: int = 0,
+):
     """MiniWorld training boundary fusion: Bidirectional TriMul K3 + Pair Transition forward in one BF16 kernel.
-    Returns (out, y, xn_tm, ro_tm, xn_tr, rstd_tr, c1_tr) without reading y back from HBM."""
+    Returns (out, y, xn_tm, ro_tm, xn_tr, rstd_tr, c1_tr) without reading y back from HBM.
+    When norm_mode=4 (GroupRMSNorm G=4), ro_tm and rstd_tr have shape [M, 4] fp32."""
     return ext_trimul_k3_transition_train().trimul_k3_transition_train(
-        x, tri, wg, wo, gi, bi, go, bo, wa, wb, wst, tgw, tgb, float(eps_tm), float(eps_tr)
+        x,
+        tri,
+        wg,
+        wo,
+        gi,
+        bi,
+        go,
+        bo,
+        wa,
+        wb,
+        wst,
+        tgw,
+        tgb,
+        float(eps_tm),
+        float(eps_tr),
+        int(k1_groups),
+        int(tr_groups),
+        int(norm_mode),
     )
 
 
-def tail_front_train(x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, length: int, eps2: float, scale: float, flip: bool):
-    """Training Boundary C fusion: starting-node TriAttn tail + ending-node TriAttn front in one BF16 kernel.
-    Returns (y, q2, k2, v2, g2, sbias2) all in BF16 without reading y back from HBM."""
+def tail_front_train(x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, length: int, eps2: float, scale: float, flip: bool, h16: bool = False):
+    """Training Boundary C fusion: starting-node TriAttn tail + ending-node TriAttn front in one BF16/H16 kernel.
+    Returns (y, q2, k2, v2, g2, sbias2) without reading y back from HBM; when h16=True, q2/k2/v2/sbias2 are FP16."""
     return ext_tail_front_train().tail_front_train(
-        x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, int(length), float(eps2), float(scale), bool(flip)
+        x, o, g1, wo1, w4, wb16, lnw2, lnb2, mask, int(length), float(eps2), float(scale), bool(flip), bool(h16)
     )
 
 

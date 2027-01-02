@@ -1,9 +1,10 @@
-// PairformerBlock TRAINING boundary kernel for H100 (sm_90a), d_pair 128 x 4 heads, bf16:
+// PairformerBlock TRAINING boundary kernel for H100 (sm_90a), d_pair 128 x 4 heads, bf16 (or fp16 q/k/v/sbias with H16=true):
 // Fuses the starting-node TriangleAttention TAIL with the ending-node TriangleAttention FRONT:
 //
 //   y               = bf16( x + (sigmoid(g1) o o1) Wo1^T )                      = tri_tail_sm90<false, true>, tr 0
-//   q2|k2|v2|g2     = bf16( LN2(y) [Wq2; Wk2; Wv2; Wg2]^T ) (transposed 4D)     = tri_front_sm90<4>, tr 1, bf16
-//   sbias2          = bf16( LN2(y) Wb2^T / scale ) (masked keys -inf)
+//   q2|k2|v2        = (h16 ? fp16 : bf16)( LN2(y) [Wq2; Wk2; Wv2]^T ) (4D T)    = tri_front_sm90<4>, tr 1
+//   g2              = bf16( LN2(y) Wg2^T ) (transposed 4D)
+//   sbias2          = (h16 ? fp16 : bf16)( LN2(y) Wb2^T / scale ) (masked keys -inf)
 //
 // Eliminates the full 256 MB (at L=1024) strided-transposed HBM read of y between starting tail and ending front,
 // and writes y cleanly to a dedicated output buffer (preserving o1 for backward) while keeping all 6 weights
@@ -11,6 +12,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include "sm90.cuh"
 using namespace sm90;
 
@@ -23,6 +25,12 @@ constexpr int F_BAR = F_ST + 2 * HT;                            // 231,424
 constexpr int SMEM = F_BAR + 128;                               // 231,552 <= 232,448
 static_assert(SMEM <= 232448, "tail_front_train shared memory");
 static_assert(F_X % 1024 == 0 && F_ST % 1024 == 0, "128B-swizzled tiles");
+
+__device__ __forceinline__ uint32_t pack2h(float a, float b) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+  return r;
+}
 
 __device__ __forceinline__ float sigmoid_t(float x) {
   float t;
@@ -68,6 +76,7 @@ __device__ __forceinline__ void ln_frag(const uint32_t (&xa)[8][4], uint32_t (&y
 }
 }  // namespace pft
 
+template <bool H16>
 __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
     const __grid_constant__ CUtensorMap mx,      // pair x [R][128] bf16, box (64, 64)
     const __grid_constant__ CUtensorMap mo,      // starting core O [R][128] bf16, box (64, 64)
@@ -76,13 +85,13 @@ __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
     const __grid_constant__ CUtensorMap mwo,     // starting Wo1 [128][128] bf16, box (64, 128)
     const __grid_constant__ CUtensorMap mw4,     // ending [Wq; Wk; Wv; Wg] [512][128] bf16, box (64, 128)
     const __grid_constant__ CUtensorMap mwb,     // ending Wb16 [16][128] bf16, box (64, 8)
-    const __grid_constant__ CUtensorMap mq,      // ending q/k/v/g bf16, 4D (c, j, i, b), box (64, 64, 1, 1)
+    const __grid_constant__ CUtensorMap mq,      // ending q/k/v (fp16 if H16 else bf16), g2 (bf16), 4D (c, j, i, b), box (64, 64, 1, 1)
     const __grid_constant__ CUtensorMap mk,
     const __grid_constant__ CUtensorMap mv,
     const __grid_constant__ CUtensorMap mg2,
     const float* __restrict__ lnw2, const float* __restrict__ lnb2,
     const bool* __restrict__ MASK,               // [B][L] or nullptr
-    __nv_bfloat16* __restrict__ BIAS,            // [B][4][L][L] bf16
+    void* __restrict__ BIAS,                     // [B][4][L][L] fp16 if H16 else bf16
     int L, int tiles, float eps2, float inv_scale, int flip) {
   using namespace pft;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -207,7 +216,8 @@ __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
       bulk_commit();
     }
 
-    // 4. Ending front: LN2(y) in registers -> Q2, K2, V2, G2 (bf16, 4D transposed TMA stores) + BIAS (bf16)
+    // 4. Ending front: LN2(y) in registers -> Q2, K2, V2 (fp16 if H16 else bf16), G2 (bf16), 4D transposed TMA stores
+    // Ping-pong staging across xs (c=0,2) and ss (c=1,3) with bulk_wait_read<1>() so TMA stores overlap with WGMMA.
     int i, j0, b;
     pair_coord(t * 64, L, i, j0, b);
     ln_frag(af, af, lnw2, lnb2, t4, eps2);
@@ -220,20 +230,38 @@ __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
       float (&acc)[64] = accs[c & 1];
       if (c + 1 < 4) { gemm(accs[(c + 1) & 1], af, F_W4 + (c + 1) * 32768); wg_wait<1>(); } else wg_wait<0>();
       fence_regs(acc);
-      staged_begin();
+      const uint32_t buf = (c & 1) ? ss : xs;
+      if (c > 0) {
+        if (wtid == 0) bulk_wait_read<1>();
+        named_sync(1 + w, 128);
+      }
+      if constexpr (H16) {
+        if (c < 3) {
 #pragma unroll
-      for (int i2 = 0; i2 < 8; ++i2)
-        stsm_x4(at(xs, i2), pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
-                pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+          for (int i2 = 0; i2 < 8; ++i2)
+            stsm_x4(at(buf, i2), pack2h(acc[8 * i2], acc[8 * i2 + 1]), pack2h(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+                    pack2h(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2h(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+        } else {
+#pragma unroll
+          for (int i2 = 0; i2 < 8; ++i2)
+            stsm_x4(at(buf, i2), pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+                    pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+        }
+      } else {
+#pragma unroll
+        for (int i2 = 0; i2 < 8; ++i2)
+          stsm_x4(at(buf, i2), pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+                  pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+      }
       staged_end();
       if (wtid == 0) {
 #pragma unroll
-        for (int kh = 0; kh < 2; ++kh) store_4d(om[c], xs + kh * 8192, kh * 64, j0, i, b);
+        for (int kh = 0; kh < 2; ++kh) store_4d(om[c], buf + kh * 8192, kh * 64, j0, i, b);
         bulk_commit();
       }
     }
 
-    // 5. Ending bias projection: Wb2^T / scale (bf16)
+    // 5. Ending bias projection: Wb2^T / scale (fp16 if H16 else bf16)
     {
       float ab[4];
       wg_fence();
@@ -255,20 +283,22 @@ __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
             const float val = keep ? ab[2 * hf + e] * inv_scale : -INFINITY;
             const long idx = flip ? ((((long)b * NH + h) * L + i) * L + j)
                                   : ((((long)b * NH + h) * L + j) * L + i);
-            BIAS[idx] = __float2bfloat16_rn(val);
+            if constexpr (H16) {
+              reinterpret_cast<__half*>(BIAS)[idx] = __float2half_rn(val > -INFINITY ? fmaxf(fminf(val, 6.0e4f), -6.0e4f) : val);
+            } else {
+              reinterpret_cast<__nv_bfloat16*>(BIAS)[idx] = __float2bfloat16_rn(val);
+            }
           }
         }
       }
     }
 
-    // Prefetch next tile's x and o once all stores reading xs and ss have completed
-    if (more) {
-      if (wtid == 0) bulk_wait_read<0>();
-      named_sync(1 + w, 128);
-      if (wtid == 0) {
-        load_tile(mx, xs, x_full, t + stride);
-        load_tile(mo, ss, o_full, t + stride);
-      }
+    // Prefetch next tile's x (into xs once v2 store completes) and o (into ss once g2 store completes)
+    if (more && wtid == 0) {
+      bulk_wait_read<1>();
+      load_tile(mx, xs, x_full, t + stride);
+      bulk_wait_read<0>();
+      load_tile(mo, ss, o_full, t + stride);
     }
   }
   if (wtid == 0) bulk_wait<0>();
@@ -278,7 +308,7 @@ __global__ void __launch_bounds__(pft::NTHR, 1) tail_front_train_sm90(
 std::vector<torch::Tensor> tail_front_train(
     torch::Tensor x, torch::Tensor o, torch::Tensor g1, torch::Tensor wo1,
     torch::Tensor w4, torch::Tensor wb16, torch::Tensor lnw2, torch::Tensor lnb2,
-    torch::Tensor mask, int64_t L, double eps2, double scale, bool flip) {
+    torch::Tensor mask, int64_t L, double eps2, double scale, bool flip, bool h16) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous() && x.size(-1) == 128, "x: contiguous bf16 [..., 128]");
   TORCH_CHECK(o.is_cuda() && o.scalar_type() == at::kBFloat16 && o.is_contiguous() && o.numel() == x.numel(), "o: contiguous bf16 like x");
   TORCH_CHECK(g1.is_cuda() && g1.scalar_type() == at::kBFloat16 && g1.is_contiguous() && g1.numel() == x.numel(), "g1: contiguous bf16 like x");
@@ -292,40 +322,48 @@ std::vector<torch::Tensor> tail_front_train(
   if (hm) TORCH_CHECK(mask.scalar_type() == at::kBool && mask.is_contiguous() && mask.numel() == B * L, "mask: contiguous bool [B, L]");
 
   const auto opt = x.options();
+  const auto qopt = h16 ? opt.dtype(at::kHalf) : opt;
   auto y = torch::empty({B, L, L, 128}, opt);
-  auto q2 = torch::empty({R, 128}, opt);
-  auto k2 = torch::empty({R, 128}, opt);
-  auto v2 = torch::empty({R, 128}, opt);
+  auto q2 = torch::empty({R, 128}, qopt);
+  auto k2 = torch::empty({R, 128}, qopt);
+  auto v2 = torch::empty({R, 128}, qopt);
   auto g2 = torch::empty({R, 128}, opt);
-  auto bias2 = torch::empty({B, 4, L, L}, opt);
+  auto bias2 = torch::empty({B, 4, L, L}, qopt);
 
   const int tiles = (int)(R / 64), grid = std::min((tiles + 1) / 2, num_sms((int)x.get_device()));
   auto m2 = [](const torch::Tensor& t, int64_t rows, uint32_t br, const char* what) {
     return make_map<2>(t.data_ptr(), {128, (uint64_t)rows}, {128}, {64, br}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
-  auto m4 = [&](const torch::Tensor& t, const char* what) {
+  auto m4 = [&](const torch::Tensor& t, const char* what, CUtensorMapDataType dt) {
     return make_map<4>(t.data_ptr(), {128, (uint64_t)L, (uint64_t)L, (uint64_t)B}, {(uint64_t)L * 128, 128, (uint64_t)L * L * 128}, {64, 64, 1, 1},
-                       CU_TENSOR_MAP_SWIZZLE_128B, what, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16); };
+                       CU_TENSOR_MAP_SWIZZLE_128B, what, dt); };
+  const auto qdt = h16 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
 
   const CUtensorMap mx = m2(x, R, 64, "x"), mo = m2(o, R, 64, "o"), mg1 = m2(g1, R, 64, "g1"), my = m2(y, R, 64, "y");
   const CUtensorMap mwo = m2(wo1, 128, 128, "wo1"), mw4 = m2(w4, 512, 128, "w4"), mwb = m2(wb16, 16, 8, "wb16");
-  const CUtensorMap mq = m4(q2, "q2"), mk = m4(k2, "k2"), mv = m4(v2, "v2"), mg2 = m4(g2, "g2");
+  const CUtensorMap mq = m4(q2, "q2", qdt), mk = m4(k2, "k2", qdt), mv = m4(v2, "v2", qdt), mg2 = m4(g2, "g2", CU_TENSOR_MAP_DATA_TYPE_BFLOAT16);
 
   static bool attr = false;
   if (!attr) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(tail_front_train_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, pft::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tail_front_train_sm90<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, pft::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tail_front_train_sm90<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pft::SMEM));
     attr = true;
   }
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
-  tail_front_train_sm90<<<grid, pft::NTHR, pft::SMEM, st>>>(
+  auto kern = h16 ? tail_front_train_sm90<true> : tail_front_train_sm90<false>;
+  kern<<<grid, pft::NTHR, pft::SMEM, st>>>(
       mx, mo, mg1, my, mwo, mw4, mwb, mq, mk, mv, mg2,
       lnw2.data_ptr<float>(), lnb2.data_ptr<float>(),
       hm ? mask.data_ptr<bool>() : nullptr,
-      reinterpret_cast<__nv_bfloat16*>(bias2.data_ptr()),
+      bias2.data_ptr(),
       (int)L, tiles, (float)eps2, (float)(1.0 / scale), (int)flip);
   C10_CUDA_CHECK(cudaGetLastError());
   return {y, q2, k2, v2, g2, bias2};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("tail_front_train", &tail_front_train, "sm90 PairformerBlock training boundary: starting TriAttn tail + ending TriAttn front (bf16, d_pair 128)");
+  m.def("tail_front_train", &tail_front_train,
+        "sm90 PairformerBlock training boundary: starting TriAttn tail + ending TriAttn front (bf16/h16, d_pair 128)",
+        py::arg("x"), py::arg("o"), py::arg("g1"), py::arg("wo1"), py::arg("w4"), py::arg("wb16"),
+        py::arg("lnw2"), py::arg("lnb2"), py::arg("mask"), py::arg("L"), py::arg("eps2"), py::arg("scale"),
+        py::arg("flip"), py::arg("h16") = false);
 }
