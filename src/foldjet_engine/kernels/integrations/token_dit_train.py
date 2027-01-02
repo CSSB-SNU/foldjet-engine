@@ -78,6 +78,8 @@ PAIR_APB = True
 # the H100 bf16 expand GEMM with the SwiGLU in its epilogue where it wins (``gemm_swiglu.swiglu_ab_sm90``); False: cuBLAS + the row pass (the
 # A / B switch of the tests)
 FUSED_EXPAND_H100 = True
+# H100 bf16 multi-block training stack boundary fusion (res_c <-> adaln_a, adaln_a_bwd <-> res_c_bwd, shared cond LN): False = unchained loop
+TRAIN_CHAIN = True
 QM = 128  # the attention kernels' query / key tile: L is padded to a multiple of it
 EPS = 1e-5
 BF = torch.bfloat16
@@ -1056,7 +1058,24 @@ def _variant(variant):
     return v, v == VARIANT_DEFAULT
 
 
-def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None, variant=None):
+def _fwd_body(
+    single,
+    cond,
+    pair,
+    mask,
+    params,
+    qk,
+    eq,
+    ek,
+    fp32,
+    H,
+    extra=None,
+    variant=None,
+    *,
+    cond_prep=None,
+    pending_res_c=None,
+    defer_res_c=False,
+):
     v, plain = _variant(variant)
     opt, qkm = _opt_bits(v)
     par, up, ada_eps = bool(v[0]), bool(v[4]), float(v[2])
@@ -1095,24 +1114,28 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     copies = bool(qk or qkm or h100)
     c2 = None if nrows else cond.reshape(M, cond.shape[-1]).contiguous()  # native rows: cond_prep90 reads cond as given
     own_c = _own_cond(cond, fp32)
-    chat = torch.empty(Mc, cond.shape[-1], device=dev, dtype=at)
-    cbf = None if own_c else torch.empty_like(chat)
-    # B200 inside a capture: the gate GEMM (0) and the pair pass (1) beside the chain, joined before the core; the conditioning prep (2)
-    # beside the weight pack (issued first, so its few blocks are not queued behind the pack's full grid)
     sd = _Side(dev, 3)
-    cst = torch.empty(Mc, 2, device=dev)
-    if nrows and not h100:
-        sd.run(2, lambda: T.cond_prep90(cond, chat, cbf, cst, EPS))
+    if cond_prep is not None:
+        chat, cbf, cst = cond_prep
         W = _pack(P, qk, dev, at, None if plain else v)
-        sd.wait(2)
     else:
-        if nrows:
-            T.cond_prep90(cond, chat, cbf, cst, EPS)
+        chat = torch.empty(Mc, cond.shape[-1], device=dev, dtype=at)
+        cbf = None if own_c else torch.empty_like(chat)
+        # B200 inside a capture: the gate GEMM (0) and the pair pass (1) beside the chain, joined before the core; the conditioning prep (2)
+        # beside the weight pack (issued first, so its few blocks are not queued behind the pack's full grid)
+        cst = torch.empty(Mc, 2, device=dev)
+        if nrows and not h100:
+            sd.run(2, lambda: T.cond_prep90(cond, chat, cbf, cst, EPS))
+            W = _pack(P, qk, dev, at, None if plain else v)
+            sd.wait(2)
         else:
-            T.cond_prep(c2, chat, cbf, cst, EPS)
-        W = _pack(P, qk, dev, at, None if plain else v)
-    if opt & 1:  # the identity AdaLN: its tables read the raw conditioning (cbf; fp32 with an fp32 cond: cond itself), not LN(cond)
-        chat.copy_(cast(torch.Tensor, c2 if own_c else cbf))  # (a type cast only)
+            if nrows:
+                T.cond_prep90(cond, chat, cbf, cst, EPS)
+            else:
+                T.cond_prep(c2, chat, cbf, cst, EPS)
+            W = _pack(P, qk, dev, at, None if plain else v)
+        if opt & 1:  # the identity AdaLN: its tables read the raw conditioning (cbf; fp32 with an fp32 cond: cond itself), not LN(cond)
+            chat.copy_(cast(torch.Tensor, c2 if own_c else cbf))  # (a type cast only)
     Wn, Wg = W["Wn"], W["Wg"]
     p2 = pair.reshape(R, dpw)
     apb_pair = _pair_apb(h100, fp32, dpw, H, pair.dtype)
@@ -1139,7 +1162,20 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     # res_adaln_b and 2 u by adaln_a_bwd; u = M D bf16 bytes) is dropped: both kernels read the input itself (1 u each); bit-identical
     x = None if "nox" in f8p else torch.empty(M, D, device=dev)  # else the fp32 residual, written by adaln_a
     xaq = None
-    if "qkvg" in f8p and not par and f8.FUSE_Q8 and at is BF:
+    if pending_res_c is not None:
+        p = pending_res_c
+        if "qkvg" in f8p and not par and f8.FUSE_Q8 and at is BF:
+            xaq = (torch.empty(M, D, device=dev, dtype=f8.E4M3), torch.empty(M, 1, device=dev))
+            if p["rx1"]:
+                T.res_c_adaln_a_q8(p["x1"], p["z"], p["Gg"], p["bg2"], sin, x, G, bs1, xa, xst, xaq[0], xaq[1].view(-1), ada_eps, opt, p["xin"], p["y"], p["bg1"])
+            else:
+                T.res_c_adaln_a_q8(p["x1"], p["z"], p["Gg"], p["bg2"], sin, x, G, bs1, xa, xst, xaq[0], xaq[1].view(-1), ada_eps, opt)
+        else:
+            if p["rx1"]:
+                T.res_c_adaln_a(p["x1"], p["z"], p["Gg"], p["bg2"], sin, x, G, bs1, xa, xst, ada_eps, opt, p["xin"], p["y"], p["bg1"])
+            else:
+                T.res_c_adaln_a(p["x1"], p["z"], p["Gg"], p["bg2"], sin, x, G, bs1, xa, xst, ada_eps, opt)
+    elif "qkvg" in f8p and not par and f8.FUSE_Q8 and at is BF:
         xaq = (torch.empty(M, D, device=dev, dtype=f8.E4M3), torch.empty(M, 1, device=dev))
         T.adaln_a_q8(sin, G, bs1, xa, xst, xaq[0], xaq[1].view(-1), ada_eps, x, opt)
     else:
@@ -1242,7 +1278,19 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
     Wsq = W["Wsq"]
     z = f8.mm(h8, sh, f8w["squeeze"]) if "squeeze" in f8p else mm(h, Wsq.t())
     out = torch.empty(M, D, device=dev, dtype=single.dtype)
-    if rx1:
+    next_pending = None
+    if defer_res_c:
+        next_pending = {
+            "x1": x1,
+            "z": z,
+            "Gg": Gg,
+            "bg2": bg2,
+            "rx1": rx1,
+            "xin": sin if x is None else x,
+            "y": y,
+            "bg1": bg1,
+        }
+    elif rx1:
         T.res_c(x1, z, Gg, bg2, out, sin if x is None else x, y, bg1)
     else:
         T.res_c(x1, z, Gg, bg2, out)
@@ -1252,7 +1300,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         assert c2 is not None  # cbf is None only when _own_cond (never native), which built c2
         cbf = c2.new_empty(0, cond.shape[-1], dtype=at)
     # the sm_90a cores write og and the backward needs no O: H100 keeps none (not even a placeholder, which AOT mis-strides)
-    return [
+    res_list = [
         out.view(single.shape),
         single.new_empty(0, D, dtype=torch.float32) if x is None else x,
         chat,
@@ -1280,6 +1328,7 @@ def _fwd_body(single, cond, pair, mask, params, qk, eq, ek, fp32, H, extra=None,
         bu,
         h if hsave else h.new_empty(0, nexp * D),
     ]
+    return (res_list, next_pending) if defer_res_c else res_list
 
 
 def _tf32_attn_bwd(T, qs, k, v, dob, bias_p, mask, lse, dd, A, L):
@@ -1598,7 +1647,26 @@ def _apb_pair_bwd(p2, DB, wf_l2, pst, bu, L, H, dp, dpair, side=None, grid_overr
     return (dwf.view(H, dp), acc) if side is not None else dwf.view(H, dp)
 
 
-def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H, extra=None, variant=None):
+def _bwd_body(
+    single,
+    cond,
+    pair,
+    mask,
+    params,
+    saved,
+    dout,
+    qk,
+    eq,
+    ek,
+    fp32,
+    H,
+    extra=None,
+    variant=None,
+    *,
+    pre_res_c=None,
+    prev_res_c=None,
+    defer_cond_bwd=False,
+):
     v, plain = _variant(variant)
     opt, qkm = _opt_bits(v)
     par, up = bool(v[0]), bool(v[4])
@@ -1705,20 +1773,30 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     )
     # per-block column sums: bg2 bs2 bg1 bs1 bq | dwq dwk (per head); rows: the row kernels' block count (T.part_rows)
     # (the flat q / k LayerNorm: dwq dwk dbq dbk, [D] each)
-    allp = torch.empty(T.part_rows(M, fp32, _part_rpb(M) if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
-    part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
-    pwqk = allp[:, 5 * D :]
     shared_c = _shared_cond(single, cond) and native and plain and not par
-    dG = torch.empty(2 * L if shared_c else M, 4 * D, device=dev, dtype=at)
-    dGg = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=at)
-    sd = _Side(dev, 3)  # B200 inside a capture: the weight-gradient GEMMs (streams 0, 2) and the pair backward (stream 1) beside the chain
-    dz = torch.empty(M, D, device=dev, dtype=at)
-    dzq = None
-    if "dsqueeze" in f8p and f8.FUSE_Q8 and at is BF:
-        dzq = (torch.empty(M, D, device=dev, dtype=f8.E5M2 if e5 else f8.E4M3), torch.empty(M, 1, device=dev))
-        T.res_c_bwd_q8(dout, z, Gg, bg2, dz, dGg, part[0], dzq[0], dzq[1].view(-1))
+    if pre_res_c is not None:
+        allp = pre_res_c["allp"]
+        part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
+        pwqk = allp[:, 5 * D :]
+        dG = torch.empty(2 * L if shared_c else M, 4 * D, device=dev, dtype=at)
+        dGg = pre_res_c["dGg"]
+        dz = pre_res_c["dz"]
+        dzq = pre_res_c["dzq"]
+        sd = _Side(dev, 3)
     else:
-        T.res_c_bwd(dout, z, Gg, bg2, dz, dGg, part[0])
+        allp = torch.empty(T.part_rows(M, fp32, _part_rpb(M) if h100 else 0), (9 if qkm == 2 else 7) * D, device=dev)
+        part = [allp[:, i * D : (i + 1) * D] for i in range(5)]
+        pwqk = allp[:, 5 * D :]
+        dG = torch.empty(2 * L if shared_c else M, 4 * D, device=dev, dtype=at)
+        dGg = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=at)
+        sd = _Side(dev, 3)  # B200 inside a capture: the weight-gradient GEMMs (streams 0, 2) and the pair backward (stream 1) beside the chain
+        dz = torch.empty(M, D, device=dev, dtype=at)
+        dzq = None
+        if "dsqueeze" in f8p and f8.FUSE_Q8 and at is BF:
+            dzq = (torch.empty(M, D, device=dev, dtype=f8.E5M2 if e5 else f8.E4M3), torch.empty(M, 1, device=dev))
+            T.res_c_bwd_q8(dout, z, Gg, bg2, dz, dGg, part[0], dzq[0], dzq[1].view(-1))
+        else:
+            T.res_c_bwd(dout, z, Gg, bg2, dz, dGg, part[0])
     dh = f8.mm(*(dzq or f8.q8(dz, e5)), f8w["dsqueeze"]) if "dsqueeze" in f8p else mm(dz, Wsq)  # [M, n D]
     dab = torch.empty_like(ab)
     h = hs if hs.numel() else torch.empty_like(dh)  # hsave: the forward's h
@@ -1880,7 +1958,27 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         else:
             dWqkvg = sd.run(0, lambda: mm32(dqkvg.t(), xa))
     dx = torch.empty(M, D, device=dev, dtype=sdt)
-    if par:  # both AdaLNs of the block input: dxa and dxt into one LN backward (bs2's partials into part[1])
+    next_pre_res_c = None
+    if prev_res_c is not None:
+        allp_p = torch.empty_like(allp)
+        dGg_p = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=at)
+        dz_p = torch.empty(M, D, device=dev, dtype=at)
+        dzq_p = None
+        if "dsqueeze" in f8p and f8.FUSE_Q8 and at is BF:
+            dzq_p = (torch.empty(M, D, device=dev, dtype=f8.E5M2 if e5 else f8.E4M3), torch.empty(M, 1, device=dev))
+            T.adaln_a_res_c_bwd_q8(
+                dxa, xin, xst, G, bs1, dx1, dx, dG, part[3],
+                prev_res_c["z"], prev_res_c["Gg"], prev_res_c["bg2"], dz_p, dGg_p, allp_p[:, :D],
+                dzq_p[0], dzq_p[1].view(-1), opt,
+            )
+        else:
+            T.adaln_a_res_c_bwd(
+                dxa, xin, xst, G, bs1, dx1, dx, dG, part[3],
+                prev_res_c["z"], prev_res_c["Gg"], prev_res_c["bg2"], dz_p, dGg_p, allp_p[:, :D],
+                opt,
+            )
+        next_pre_res_c = {"allp": allp_p, "dGg": dGg_p, "dz": dz_p, "dzq": dzq_p}
+    elif par:  # both AdaLNs of the block input: dxa and dxt into one LN backward (bs2's partials into part[1])
         T.adaln_a_bwd(dxa, xin, xst, G, bs1, dx1, dx, dG, part[3], opt, dxt, bs2, part[1])
     else:
         T.adaln_a_bwd(dxa, xin, xst, G, bs1, dx1, dx, dG, part[3], opt)
@@ -1964,7 +2062,8 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     # (the weight-gradient buffers of the paths below: ``lf`` is None there)
     assert dWsq is not None and dWab is not None and dWo is not None and dWqkvg is not None and dWg is not None and dWn is not None
     if nfinal:
-        T.cond_bwd90(dchat, dcg, cond, cst, dc)
+        if not defer_cond_bwd:
+            T.cond_bwd90(dchat, dcg, cond, cst, dc)
         if early is not None:  # B200: made beside the chain (pair_bwd above)
             dpair, dWf = early
         elif apb_pair:
@@ -1989,13 +2088,14 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         outs = _native_final90(T, names, params, W, allp, dWn, dWf, dWqkvg, dWo, dWg, dWab[: 2 * nexp * D], dWsq, qk, prep=final_prep)
         if up:  # the up-gate leaf (after the canonical ones): its own tensor
             outs = [*outs, dWab[2 * nexp * D :].to(params[len(outs)].dtype, copy=True)]
-        return [
+        res = [
             dx.view(A, 1, L, D),
-            dc.view(cond.shape),
+            (dchat, dcg) if defer_cond_bwd else dc.view(cond.shape),
             dpair.view(1, L, L, dpw),
             *outs,
             *_xgrad(DB, extra, H, L, LOG2E if apb_pair else 1.0),
         ]
+        return (res, next_pre_res_c) if prev_res_c is not None else res
     sd.join()  # dWn (side stream 0) is read below; the pair backward is in too
     if pside is not None:
         pside.join()
@@ -2192,4 +2292,255 @@ def block(module, single, cond, pair, mask=None, compute_dtype=None, extra=None)
     return out[:A, :, :L] if padded else out
 
 
-__all__ = ["block", "serves"]
+def serves_stack(blocks, single, cond, pair, mask, compute_dtype=None, extra=None) -> bool:
+    """True when ``stack()`` serves a multi-block H100 bf16 training stack with cross-block boundary fusion."""
+    if not TRAIN_CHAIN or len(blocks) < 2 or not single.is_cuda or not _sm90(single.device):
+        return False
+    if operand_dtype(single, compute_dtype) is not BF:
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    from foldjet_engine.kernels.conditioned_transition.cuda import VARIANT_DEFAULT
+    from foldjet_engine.kernels.integrations import token_dit
+
+    b0 = blocks[0]
+    opts0 = token_dit.options(b0)
+    if opts0 != VARIANT_DEFAULT:
+        return False
+    qk0 = bool(b0.attention.use_qk_norm)
+    for b in blocks:
+        if not serves(b, single, cond, pair, mask, compute_dtype, extra):
+            return False
+        if token_dit.options(b) != VARIANT_DEFAULT or bool(b.attention.use_qk_norm) != qk0:
+            return False
+    return True
+
+
+class _Stack(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, single, cond, pair, mask, qk, eq, ek, heads, extra, variant, n_blocks, npar, *all_params):
+        from foldjet_engine.kernels.conditioned_transition.cuda.train import ext
+
+        A, _, L, D = single.shape
+        DH = D // heads
+        p0 = list(all_params[:npar])
+        nexp, dpw = _nd(p0, qk, D)
+        T = ext(
+            D,
+            DH,
+            rpb=_native_rpb(),
+            empty_uniform=_empty_uniform90(single.device, A, L),
+            dc=cond.shape[-1],
+            n=nexp,
+            dp=dpw,
+        )
+        Mc = L if _shared_cond(single, cond) else A * L
+        dev = single.device
+        chat = torch.empty(Mc, cond.shape[-1], device=dev, dtype=BF)
+        cbf = torch.empty_like(chat)
+        cst = torch.empty(Mc, 2, device=dev)
+        with _tf32(False), torch.autocast("cuda", enabled=False):
+            T.cond_prep90(cond, chat, cbf, cst, EPS)
+            cond_prep = (chat, cbf, cst)
+            cur = single
+            pending = None
+            block_inputs = []
+            block_saved = []
+            for i in range(n_blocks):
+                pi = list(all_params[i * npar : (i + 1) * npar])
+                block_inputs.append(cur)
+                if i < n_blocks - 1:
+                    res_list, pending = _fwd_body(
+                        cur, cond, pair, mask, pi, qk, eq, ek, False, heads, extra, variant,
+                        cond_prep=cond_prep, pending_res_c=pending, defer_res_c=True,
+                    )
+                else:
+                    res_list = _fwd_body(
+                        cur, cond, pair, mask, pi, qk, eq, ek, False, heads, extra, variant,
+                        cond_prep=cond_prep, pending_res_c=pending, defer_res_c=False,
+                    )
+                cur = res_list[0]
+                block_saved.append(res_list[1:])
+        nsaved = len(block_saved[0])
+        flat_saved = [t for s in block_saved for t in s]
+        ctx.save_for_backward(cond, pair, extra, chat, cbf, cst, *block_inputs, *all_params, *flat_saved)
+        ctx.meta = (mask, qk, eq, ek, heads, variant, n_blocks, npar, nsaved, extra is not None and ctx.needs_input_grad[8])
+        return cur
+
+    @staticmethod
+    def backward(ctx, dout):
+        from foldjet_engine.kernels.conditioned_transition.cuda.train import ext
+
+        mask, qk, eq, ek, heads, variant, n_blocks, npar, nsaved, xgrad = ctx.meta
+        vals = ctx.saved_tensors
+        cond, pair, extra, _chat, _cbf, cst = vals[:6]
+        off = 6
+        block_inputs = vals[off : off + n_blocks]
+        off += n_blocks
+        all_params = vals[off : off + n_blocks * npar]
+        off += n_blocks * npar
+        flat_saved = vals[off:]
+        xg = extra if xgrad else None
+        A, _, L, D = block_inputs[0].shape
+        DH = D // heads
+        p0 = list(all_params[:npar])
+        nexp, dpw = _nd(p0, qk, D)
+        T = ext(
+            D,
+            DH,
+            rpb=_native_rpb(),
+            empty_uniform=_empty_uniform90(cond.device, A, L),
+            dc=cond.shape[-1],
+            n=nexp,
+            dp=dpw,
+        )
+        shared_c = _shared_cond(block_inputs[0], cond)
+        # In H100 saved layout (plain, no O slot):
+        # 0:x, 1:chat, 2:cbf, 3:cst, 4:G, 5:Gg, 6:xst, 7:xa, 8:qkvg, 9:rqk, 10:qn, 11:kn, 12:vc,
+        # 13:bias, 14:LSE, 15:og, 16:y, 17:x1, 18:x1st, 19:xt, 20:ab, 21:z, ...
+        IDX_GG = 5
+        IDX_Z = 21
+        names = _names_for(qk, None)
+        idx_bg2 = names.index("transition.to_scale.bias")
+        all_param_grads: list[list[torch.Tensor | None]] = [[] for _ in range(n_blocks)]
+        cur_dout = dout.contiguous()
+        pre_res_c = None
+        dchat_acc = None
+        dcg_acc = None
+        dc_acc = None
+        dpair_acc = None
+        dextra_acc = None
+        with _tf32(False), torch.autocast("cuda", enabled=False):
+            for i in range(n_blocks - 1, -1, -1):
+                pi = list(all_params[i * npar : (i + 1) * npar])
+                si = list(flat_saved[i * nsaved : (i + 1) * nsaved])
+                prev_res_c = None
+                if i > 0:
+                    s_prev = flat_saved[(i - 1) * nsaved : i * nsaved]
+                    p_prev = all_params[(i - 1) * npar : i * npar]
+                    bg2_prev = p_prev[idx_bg2]
+                    if bg2_prev.dtype is not torch.float32:
+                        bg2_prev = bg2_prev.detach().float().contiguous()
+                    prev_res_c = {
+                        "z": s_prev[IDX_Z],
+                        "Gg": s_prev[IDX_GG],
+                        "bg2": bg2_prev,
+                    }
+                out_bwd = _bwd_body(
+                    block_inputs[i],
+                    cond,
+                    pair,
+                    mask,
+                    pi,
+                    si,
+                    cur_dout,
+                    qk,
+                    eq,
+                    ek,
+                    False,
+                    heads,
+                    xg,
+                    variant,
+                    pre_res_c=pre_res_c,
+                    prev_res_c=prev_res_c,
+                    defer_cond_bwd=shared_c,
+                )
+                if prev_res_c is not None:
+                    res, pre_res_c = out_bwd
+                else:
+                    res, pre_res_c = out_bwd, None
+                cur_dout, dc_i, dpair_i = res[0], res[1], res[2]
+                pg_i = res[3 : 3 + npar]
+                if shared_c:
+                    dch_i, dcg_i = dc_i
+                    if dchat_acc is None:
+                        dchat_acc, dcg_acc = dch_i, dcg_i
+                    else:
+                        dchat_acc.add_(dch_i)
+                        dcg_acc.add_(dcg_i)
+                else:
+                    if dc_acc is None:
+                        dc_acc = dc_i
+                    else:
+                        dc_acc.add_(dc_i)
+                if dpair_acc is None:
+                    dpair_acc = dpair_i
+                else:
+                    dpair_acc.add_(dpair_i)
+                if xgrad:
+                    dex_i = res[3 + npar]
+                    if dextra_acc is None:
+                        dextra_acc = dex_i
+                    else:
+                        dextra_acc.add_(dex_i)
+                all_param_grads[i] = pg_i
+            if shared_c:
+                assert dchat_acc is not None and dcg_acc is not None
+                dc_acc = torch.empty(L, cond.shape[-1], device=cond.device, dtype=cond.dtype)
+                T.cond_bwd90(dchat_acc, dcg_acc, cond, cst, dc_acc)
+                dc_acc = dc_acc.view(cond.shape)
+        _activate_native_caller(force=True)
+        flat_pg = [
+            g if ctx.needs_input_grad[12 + i * npar + j] else None
+            for i in range(n_blocks)
+            for j, g in enumerate(all_param_grads[i])
+        ]
+        return (
+            cur_dout,
+            dc_acc,
+            dpair_acc,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dextra_acc if xgrad else None,
+            None,
+            None,
+            None,
+            *flat_pg,
+        )
+
+
+def stack(blocks, single, cond, pair, mask=None, compute_dtype=None, extra=None):
+    """Run ``blocks`` through the fused multi-block H100 bf16 training stack (cross-block boundary fusion + shared cond LN)."""
+    b0 = blocks[0]
+    a = b0.attention
+    qk = bool(a.use_qk_norm)
+    eq = float(a.norm_query.effective_eps(torch.float32)) if qk else 0.0
+    ek = float(a.norm_key.effective_eps(torch.float32)) if qk else 0.0
+    A, _, L, _ = single.shape
+    Lp = -(-L // QM) * QM
+    padded = Lp != L
+    from foldjet_engine.kernels.conditioned_transition.cuda import VARIANT_DEFAULT
+
+    cond0 = cond
+    if SHARED_COND and A > 1 and cond.shape[0] == A and cond.stride(0) == 0:
+        cond = cond[:1]
+    caller = (single, cond0, pair)
+    if padded:
+        single, cond, pair, mask = _pad(single, cond, pair, mask, A, Lp)
+        if extra is not None:
+            extra = torch.nn.functional.pad(extra, (0, Lp - L, 0, Lp - L))
+    names = _names_for(qk, VARIANT_DEFAULT)
+    all_params = [p for b in blocks for p in _leaves(b, names)]
+    out = _Stack.apply(
+        single,
+        cond,
+        pair.contiguous(),
+        mask,
+        qk,
+        eq,
+        ek,
+        int(a.n_head),
+        None if extra is None else extra.contiguous(),
+        list(VARIANT_DEFAULT),
+        len(blocks),
+        len(names),
+        *all_params,
+    )
+    _native_caller_hooks(*caller, *(p for b in blocks for p in b.parameters()), force=True)
+    return out[:A, :, :L] if padded else out
+
+
+__all__ = ["block", "serves", "serves_stack", "stack"]

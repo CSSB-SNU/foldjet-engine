@@ -151,6 +151,21 @@ class TokenDiTStack(_DiTStack):
             finally:
                 ct.flush_chain()
             return single
+        if len(self.blocks) > 1 and self._train_chains(single):
+            km = mask[0] if (mask is not None and mask.ndim == 3 and (mask.shape[0] == 1 or mask.stride(0) == 0)) else mask
+            from foldjet_engine.modules.token_dit import _kernel_view
+
+            views = [_kernel_view(b) for b in self.blocks]
+            if self.model == "miniworld_bias_only" and extra_pair_bias is None and compute_dtype is None:
+                from foldjet_engine.kernels.integrations import bias_only_dit_train
+
+                if bias_only_dit_train.serves_stack(views, single, cond, pair, km):
+                    return bias_only_dit_train.stack(views, single, cond, pair, km)
+            else:
+                from foldjet_engine.kernels.integrations import token_dit_train
+
+                if token_dit_train.serves_stack(views, single, cond, pair, km, compute_dtype, extra_pair_bias):
+                    return token_dit_train.stack(views, single, cond, pair, km, compute_dtype, extra_pair_bias)
         for block in self.blocks:
             single = block(single, cond, pair, mask, **kw)
         return single
@@ -162,6 +177,17 @@ class TokenDiTStack(_DiTStack):
             and single.is_cuda
             and single.dtype is torch.bfloat16
             and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_device_capability(single.device) == (9, 0)
+        )
+
+    def _train_chains(self, single: torch.Tensor) -> bool:
+        """The cross-block boundary fusion applies: H100 training, bf16, the ``cuda`` backend, eager."""
+        return (
+            self.backend == "cuda"
+            and single.is_cuda
+            and single.dtype is torch.bfloat16
+            and torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_device_capability(single.device) == (9, 0)
         )
