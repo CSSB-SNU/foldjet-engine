@@ -33,6 +33,17 @@ FROZEN_AF2 = _sw.ENV.get("FJE_TRIMUL_FROZEN_AF2", "0") == "1"
 #: The flat tight-extent form (``trimul_h100.update_flat_d128``): a square pair of L % 16 == 0 rows (L not a multiple of 64) runs on its own L x L tokens --
 #: B1 / B7 tile the token-flat plane in 64-token tiles that may straddle a pair row (L^2 / 64 tiles), K1 / K3 take the partial last key tile through their
 #: tensor maps -- instead of the row-padded R x Lp plane. ``FJE_TRIMUL_FLAT_D128=0`` switches the route off (set before a graph is captured).
+#: Opt-in FP8 (e4m3) TriMul contraction for forward + backward on H100 (FJE_TRIMUL_FP8=1; 0 = exact BF16 default).
+TRIMUL_FP8 = os.environ.get("FJE_TRIMUL_FP8", "0") == "1"
+_TRIMUL_FP8_CACHE: dict = {}
+
+
+def _cache_fp8_planes(ab: torch.Tensor, entry) -> None:
+    if len(_TRIMUL_FP8_CACHE) >= 32:
+        _TRIMUL_FP8_CACHE.pop(next(iter(_TRIMUL_FP8_CACHE)))
+    _TRIMUL_FP8_CACHE[(ab.data_ptr(), tuple(ab.shape))] = entry
+
+
 def flat_d128_on() -> bool:
     return _sw.ENV.get("FJE_TRIMUL_FLAT_D128", "1") != "0"
 
@@ -242,7 +253,18 @@ class Plan:
             FWD.front(self.x.view(rows, n, 128), self.w1, self.mask, self.gi, self.bi, self.ab, self.xn, xs)
             f = self._fold
             left, right = f(self.ab[:128]), f(self.ab[128:])
-            if self.outgoing:
+            if TRIMUL_FP8 and self.n >= 512 and self.n % 64 == 0:
+                from . import _h100_fp8 as _FP8
+
+                site = (self.wp.data_ptr(), self.outgoing, self.n, left.shape[0])
+                l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(left, (*site, "l"))
+                r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(right, (*site, "r"))
+                _cache_fp8_planes(self.ab, (l8, l8t, r8, r8t, sl, sr))
+                if self.outgoing:
+                    _FP8.contract_e4m3_scaled(l8, r8, f(self.tri), sl, sr)
+                else:
+                    _FP8.contract_e4m3_scaled(l8t, r8t, f(self.tri), sl, sr)
+            elif self.outgoing:
                 _H100_BMM.contract(left, right.transpose(-1, -2), f(self.tri), table=LT_UNI)
             else:
                 _H100_BMM.contract(left.transpose(-1, -2), right, f(self.tri), table=LT_UNI)
@@ -254,7 +276,18 @@ class Plan:
             return self.output()
         f = self._fold
         left, right = f(self.ab[:128]), f(self.ab[128:])
-        if self.outgoing:
+        if TRIMUL_FP8 and self.n >= 512 and self.n % 64 == 0:
+            from . import _h100_fp8 as _FP8
+
+            site = (self.wp.data_ptr(), self.outgoing, self.n, left.shape[0])
+            l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(left, (*site, "l"))
+            r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(right, (*site, "r"))
+            _cache_fp8_planes(self.ab, (l8, l8t, r8, r8t, sl, sr))
+            if self.outgoing:
+                _FP8.contract_e4m3_scaled(l8, r8, f(self.tri), sl, sr)
+            else:
+                _FP8.contract_e4m3_scaled(l8t, r8t, f(self.tri), sl, sr)
+        elif self.outgoing:
             _H100_BMM.bmm(left, right.transpose(-1, -2), out=f(self.tri))
         else:
             _H100_BMM.bmm(left.transpose(-1, -2), right, out=f(self.tri))
@@ -289,14 +322,32 @@ class Plan:
         f = self._fold  # batched samples: every sample in the same two cuBLAS calls
         if self.rect:
             self._rect_contract_bwd(dt, dl, dr)
+        elif TRIMUL_FP8 and self.n >= 512 and self.n % 64 == 0:
+            from . import _h100_fp8 as _FP8
+
+            cached = _TRIMUL_FP8_CACHE.get((self.ab.data_ptr(), tuple(self.ab.shape)))
+            site = (self.wp.data_ptr(), self.outgoing, self.n, f(dt).shape[0])
+            if cached is None:
+                left, right = f(self.ab[:128]), f(self.ab[128:])
+                l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(left, (*site, "l"))
+                r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(right, (*site, "r"))
+            else:
+                l8, l8t, r8, r8t, sl, sr = cached
+            dt8, dt8t, sdt = _FP8.quant_dual_e4m3_delayed(f(dt), (*site, "dt"))
+            if self.outgoing:
+                _FP8.contract_e4m3_scaled(dt8, r8t, f(dl), sdt, sr)
+                _FP8.contract_e4m3_scaled(dt8t, l8t, f(dr), sdt, sl)
+            else:
+                _FP8.contract_e4m3_scaled(r8, dt8, f(dl), sr, sdt)
+                _FP8.contract_e4m3_scaled(l8, dt8t, f(dr), sl, sdt)
         elif self.outgoing:
             left, right = f(self.ab[:128]), f(self.ab[128:])
-            _H100_BMM.bmm(f(dt), right, out=f(dl))
-            _H100_BMM.bmm(f(dt).transpose(-1, -2), left, out=f(dr))
+            _H100_BMM.contract(f(dt), right, out=f(dl), table=LT_UNI)
+            _H100_BMM.contract(f(dt).transpose(-1, -2), left, out=f(dr), table=LT_UNI)
         else:
             left, right = f(self.ab[:128]), f(self.ab[128:])
-            _H100_BMM.bmm(right, f(dt).transpose(-1, -2), out=f(dl))
-            _H100_BMM.bmm(left, f(dt), out=f(dr))
+            _H100_BMM.contract(right, f(dt).transpose(-1, -2), out=f(dl), table=LT_UNI)
+            _H100_BMM.contract(left, f(dt), out=f(dr), table=LT_UNI)
         from ._h100_pack import dense_native_many
 
         d = dict(

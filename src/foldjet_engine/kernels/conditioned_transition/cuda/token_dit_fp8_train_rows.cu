@@ -56,6 +56,47 @@ __device__ __forceinline__ void stq8(uint8_t* p, const float* v, float inv) {
   *reinterpret_cast<uint2*>(p) = make_uint2(w[0], w[1]);
 }
 
+__device__ __forceinline__ uint4 pack8(const float* v) {
+  uint4 u;
+  __nv_bfloat162* h = reinterpret_cast<__nv_bfloat162*>(&u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) h[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+  return u;
+}
+
+template <bool E5>
+__device__ __forceinline__ void stq8_u4(uint8_t* p, const uint4& u, float inv) {
+  constexpr __nv_fp8_interpretation_t F = E5 ? __NV_E5M2 : __NV_E4M3;
+  const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+  uint32_t w[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float2 f0 = __bfloat1622float2(h[2 * j]);
+    const float2 f1 = __bfloat1622float2(h[2 * j + 1]);
+    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, F);
+    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, F);
+    w[j] = (uint32_t)lo | ((uint32_t)hi << 16);
+  }
+  *reinterpret_cast<uint2*>(p) = make_uint2(w[0], w[1]);
+}
+
+__device__ __forceinline__ float amax_u4(const uint4& u, float am) {
+  const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const __nv_bfloat162 m01 = __hmax2(__habs2(h[0]), __habs2(h[1]));
+  const __nv_bfloat162 m23 = __hmax2(__habs2(h[2]), __habs2(h[3]));
+  const float2 f = __bfloat1622float2(__hmax2(m01, m23));
+  return fmaxf(am, fmaxf(f.x, f.y));
+#else
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(h[i]);
+    am = fmaxf(am, fmaxf(fabsf(f.x), fabsf(f.y)));
+  }
+  return am;
+#endif
+}
+
 template <bool E5>
 __device__ __forceinline__ float fmax_of() { return E5 ? 57344.f : 448.f; }
 
@@ -66,19 +107,30 @@ __global__ void __launch_bounds__(32 * WPB) q8_rows_k(const __nv_bfloat16* __res
   if (r >= M) return;
   const int lane = threadIdx.x % 32;
   constexpr int D = IT * 256;
-  float v[IT * 8];
+  uint4 u[IT];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __nv_bfloat162 am2 = __float2bfloat162_rn(0.f);
+#pragma unroll
+  for (int i = 0; i < IT; ++i) {
+    u[i] = *reinterpret_cast<const uint4*>(X + r * sx + i * 256 + lane * 8);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u[i]);
+    am2 = __hmax2(am2, __hmax2(__hmax2(__habs2(h[0]), __habs2(h[1])), __hmax2(__habs2(h[2]), __habs2(h[3]))));
+  }
+  const float2 amf = __bfloat1622float2(am2);
+  float am = wmax(fmaxf(amf.x, amf.y));
+#else
   float am = 0.f;
 #pragma unroll
   for (int i = 0; i < IT; ++i) {
-    ld8(X + r * sx + i * 256 + lane * 8, v + 8 * i);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(v[8 * i + j]));
+    u[i] = *reinterpret_cast<const uint4*>(X + r * sx + i * 256 + lane * 8);
+    am = amax_u4(u[i], am);
   }
   am = wmax(am);
+#endif
   const float sc = fmaxf(am / fmax_of<E5>(), 1e-30f), inv = 1.f / sc;  // floor: a channel with amax ~ 1e-37
                                                                        // (real weights) made inv = inf -> NaN
 #pragma unroll
-  for (int i = 0; i < IT; ++i) stq8<E5>(OUT + r * D + i * 256 + lane * 8, v + 8 * i, inv);
+  for (int i = 0; i < IT; ++i) stq8_u4<E5>(OUT + r * D + i * 256 + lane * 8, u[i], inv);
   if (lane == 0) S[r] = sc;
 }
 
@@ -115,8 +167,10 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_q8_k(const __nv_bfloat16* __r
   if (lane == 0) S[r] = sc;
 }
 
-// backward: swiglu_bwd's outputs (dab, h in bf16) plus dab quantized per row (the dgrad dxt = dab Wab operand)
-template <int IT, bool E5>
+// backward: swiglu_bwd's outputs (dab, optional h in bf16) plus dab quantized per row (the dgrad dxt = dab Wab operand)
+// Holds packed bf162 (uint4[IT] x 2 = 48 regs for IT=6) instead of 96 fp32 regs, cutting register pressure in half.
+// For IT == 12 (N=3072), reloads DAB from L1/L2 in the second pass to keep 0B register spill.
+template <int IT, bool E5, bool WRITE_H>
 __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16* __restrict__ DH, const __nv_bfloat16* __restrict__ AB,
                                                             __nv_bfloat16* __restrict__ DAB, __nv_bfloat16* __restrict__ Hh,
                                                             uint8_t* __restrict__ DAB8, float* __restrict__ S, int M) {
@@ -124,12 +178,13 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
   if (r >= M) return;
   const int lane = threadIdx.x % 32;
   constexpr int N = IT * 256;
-  float da[IT * 8], db[IT * 8];
+  constexpr bool CACHE_REGS = (IT <= 6);
+  uint4 u_da[CACHE_REGS ? IT : 1], u_db[CACHE_REGS ? IT : 1];
   float am = 0.f;
 #pragma unroll
   for (int i = 0; i < IT; ++i) {
     const int c = i * 256 + lane * 8;
-    float a[8], b[8], dh[8], h[8];
+    float a[8], b[8], dh[8], h[8], da[8], db[8];
     ld8(DH + r * N + c, dh);
     ld8(AB + r * 2 * N + c, a);
     ld8(AB + r * 2 * N + N + c, b);
@@ -141,20 +196,21 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
       const float s = __fdividef(1.f, 1.f + __expf(-a[j]));
 #endif
       const float as = a[j] * s;
-      h[j] = as * b[j];
-      da[8 * i + j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));
-      db[8 * i + j] = dh[j] * as;
+      if constexpr (WRITE_H) h[j] = as * b[j];
+      da[j] = dh[j] * b[j] * s * (1.f + a[j] * (1.f - s));
+      db[j] = dh[j] * as;
     }
-    st8(Hh + r * N + c, h);
-    // the bf16 values the wgrad reads; the e4m3 / e5m2 copy quantizes the same rounded values
-    st8(DAB + r * 2 * N + c, da + 8 * i);
-    st8(DAB + r * 2 * N + N + c, db + 8 * i);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      da[8 * i + j] = __bfloat162float(__float2bfloat16_rn(da[8 * i + j]));
-      db[8 * i + j] = __bfloat162float(__float2bfloat16_rn(db[8 * i + j]));
-      am = fmaxf(am, fmaxf(fabsf(da[8 * i + j]), fabsf(db[8 * i + j])));
+    if constexpr (WRITE_H) st8(Hh + r * N + c, h);
+    const uint4 uda = pack8(da);
+    const uint4 udb = pack8(db);
+    *reinterpret_cast<uint4*>(DAB + r * 2 * N + c) = uda;
+    *reinterpret_cast<uint4*>(DAB + r * 2 * N + N + c) = udb;
+    if constexpr (CACHE_REGS) {
+      u_da[i] = uda;
+      u_db[i] = udb;
     }
+    am = amax_u4(uda, am);
+    am = amax_u4(udb, am);
   }
   am = wmax(am);
   const float sc = fmaxf(am / fmax_of<E5>(), 1e-30f), inv = 1.f / sc;  // floor: a channel with amax ~ 1e-37
@@ -162,8 +218,10 @@ __global__ void __launch_bounds__(32 * WPB) swiglu_bwd_q8_k(const __nv_bfloat16*
 #pragma unroll
   for (int i = 0; i < IT; ++i) {
     const int c = i * 256 + lane * 8;
-    stq8<E5>(DAB8 + r * 2 * N + c, da + 8 * i, inv);
-    stq8<E5>(DAB8 + r * 2 * N + N + c, db + 8 * i, inv);
+    const uint4 uda = CACHE_REGS ? u_da[i] : *reinterpret_cast<const uint4*>(DAB + r * 2 * N + c);
+    const uint4 udb = CACHE_REGS ? u_db[i] : *reinterpret_cast<const uint4*>(DAB + r * 2 * N + N + c);
+    stq8_u4<E5>(DAB8 + r * 2 * N + c, uda, inv);
+    stq8_u4<E5>(DAB8 + r * 2 * N + N + c, udb, inv);
   }
   if (lane == 0) S[r] = sc;
 }
@@ -207,21 +265,29 @@ void swiglu_q8(at::Tensor ab, at::Tensor h8, at::Tensor s) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void swiglu_bwd_q8(at::Tensor dh, at::Tensor ab, at::Tensor dab, at::Tensor h, at::Tensor dab8, at::Tensor s) {
+void swiglu_bwd_q8(at::Tensor dh, at::Tensor ab, at::Tensor dab, c10::optional<at::Tensor> h, at::Tensor dab8, at::Tensor s) {
   const int64_t M = dh.size(0), N = dh.size(1);
   TORCH_CHECK(dh.scalar_type() == at::kBFloat16 && dh.is_contiguous() && ab.scalar_type() == at::kBFloat16 && ab.is_contiguous() &&
-                  ab.size(1) == 2 * N && dab.sizes() == ab.sizes() && dab.is_contiguous() && h.sizes() == dh.sizes() && h.is_contiguous(),
-              "swiglu_bwd_q8: bf16 dh [M, N], ab / dab [M, 2N], h [M, N]");
+                  ab.size(1) == 2 * N && dab.sizes() == ab.sizes() && dab.is_contiguous(),
+              "swiglu_bwd_q8: bf16 dh [M, N], ab / dab [M, 2N]");
+  const bool wh = h.has_value();
+  if (wh) TORCH_CHECK(h->scalar_type() == at::kBFloat16 && h->sizes() == dh.sizes() && h->is_contiguous(), "swiglu_bwd_q8: bf16 h [M, N]");
   TORCH_CHECK(is8(dab8) && dab8.is_contiguous() && dab8.sizes() == ab.sizes(), "swiglu_bwd_q8: 8-bit dab [M, 2N]");
   TORCH_CHECK(s.scalar_type() == at::kFloat && s.numel() == M, "swiglu_bwd_q8: fp32 scales [M]");
   const at::cuda::CUDAGuard g(dh.device());
   const bool e5 = dab8.scalar_type() == at::kFloat8_e5m2;
   const unsigned grid = (unsigned)((M + WPB - 1) / WPB);
   auto st = at::cuda::getCurrentCUDAStream();
-  DISPATCH_IT(N, if (e5) swiglu_bwd_q8_k<IT, true><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
-                                                                               P<__nv_bfloat16>(dab), P<__nv_bfloat16>(h), P<uint8_t>(dab8), P<float>(s), (int)M);
-                 else swiglu_bwd_q8_k<IT, false><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
-                                                                             P<__nv_bfloat16>(dab), P<__nv_bfloat16>(h), P<uint8_t>(dab8), P<float>(s), (int)M));
+  __nv_bfloat16* hp = wh ? P<__nv_bfloat16>(*h) : nullptr;
+  DISPATCH_IT(N,
+    if (e5 && wh) swiglu_bwd_q8_k<IT, true, true><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
+                                                                              P<__nv_bfloat16>(dab), hp, P<uint8_t>(dab8), P<float>(s), (int)M);
+    else if (e5) swiglu_bwd_q8_k<IT, true, false><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
+                                                                             P<__nv_bfloat16>(dab), hp, P<uint8_t>(dab8), P<float>(s), (int)M);
+    else if (wh) swiglu_bwd_q8_k<IT, false, true><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
+                                                                             P<__nv_bfloat16>(dab), hp, P<uint8_t>(dab8), P<float>(s), (int)M);
+    else swiglu_bwd_q8_k<IT, false, false><<<grid, 32 * WPB, 0, st>>>(P<const __nv_bfloat16>(dh), P<const __nv_bfloat16>(ab),
+                                                                      P<__nv_bfloat16>(dab), hp, P<uint8_t>(dab8), P<float>(s), (int)M));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

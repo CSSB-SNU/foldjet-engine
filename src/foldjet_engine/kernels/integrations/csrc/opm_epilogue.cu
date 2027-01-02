@@ -742,28 +742,71 @@ __device__ __forceinline__ void mma_m64n136k16_mn(uint64_t da, uint64_t db, floa
 // the normalized rows and stacked weights from shared memory; the output is
 // transposed there so each global store spans contiguous MSA rows.
 __global__ __launch_bounds__(128) void opm_prologue_wgmma_native(
-    const __nv_bfloat16* m,const bool* mask,const float* gamma,const float* beta,
-    const __nv_bfloat16* wa,const __nv_bfloat16* wb,__nv_bfloat16* a,
-    __nv_bfloat16* b,__nv_bfloat16* mask16,float* stats,int S,int N,float eps) {
-  __shared__ __align__(1024) __nv_bfloat16 sx[64*64],sw[64*64],so[64*64];
-  int tid=threadIdx.x,lane=tid%32,warp=tid/32,n=blockIdx.x,s0=blockIdx.y*64;
-  for(int i=tid;i<4096;i+=128) {
-    int c=i/64,k=i%64;
-    sw[wg::off_n(64,0,c,k/8)+k%8]=(c<32?wa:wb)[(c%32)*64+k];
+    const __nv_bfloat16* __restrict__ m,const bool* __restrict__ mask,const float* __restrict__ gamma,const float* __restrict__ beta,
+    const __nv_bfloat16* __restrict__ wa,const __nv_bfloat16* __restrict__ wb,__nv_bfloat16* __restrict__ a,
+    __nv_bfloat16* __restrict__ b,__nv_bfloat16* __restrict__ mask16,float* __restrict__ stats,int S,int N,float eps) {
+  __shared__ __align__(1024) __nv_bfloat16 sx[64*64],sw[64*64];
+  __shared__ __align__(128) __nv_bfloat16 so[64*72];  // +8 bf16 padding -> 0 bank conflicts on transpose read!
+  __shared__ float sgam[64], sbet[64];
+  __shared__ uint8_t smask[64];
+  const int tid=threadIdx.x,lane=tid&31,warp=tid>>5,n=blockIdx.x,s0=blockIdx.y*64;
+  if(tid<64){
+    sgam[tid]=gamma[tid];
+    sbet[tid]=beta[tid];
+    const long row=(long)(s0+tid)*N+n;
+    const bool mk=mask[row];
+    smask[tid]=mk?1:0;
+    mask16[row]=__float2bfloat16_rn(mk?1.f:0.f);
   }
-  for(int rr=0;rr<16;++rr) {
-    int r=warp*16+rr;long row=(long)(s0+r)*N+n;
-    float x0=__bfloat162float(m[row*64+lane]);
-    float x1=__bfloat162float(m[row*64+lane+32]);
-    float mean=opm_warp_sum(x0+x1)*(1.f/64);
-    x0-=mean;x1-=mean;
-    float rs=rsqrtf(opm_warp_sum(x0*x0+x1*x1)*(1.f/64)+eps);
-    sx[wg::off_n(64,0,r,lane/8)+lane%8]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(x0*rs,gamma[lane]),beta[lane]));
-    sx[wg::off_n(64,0,r,(lane+32)/8)+lane%8]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(x1*rs,gamma[lane+32]),beta[lane+32]));
-    if(lane==0) {
-      mask16[row]=__float2bfloat16_rn(mask[row]?1.f:0.f);
-      if(stats){stats[row*2]=mean;stats[row*2+1]=rs;}
+  // Vectorized 128-bit weight load into swizzled sw[64][64] (512 uint4s = 4 per thread)
+  #pragma unroll
+  for(int i=tid;i<512;i+=128) {
+    const int c=i>>3, k8=i&7;
+    const uint4 v=*reinterpret_cast<const uint4*>((c<32?wa:wb)+(c&31)*64+k8*8);
+    *reinterpret_cast<uint4*>(sw+wg::off_n(64,0,c,k8))=v;
+  }
+  __syncthreads();
+  // Coalesced 128-bit LN: 8 lanes/row (each lane loads 1 uint4 = 8 bf16), 4 rows/warp/step, 4 steps -> 64 rows
+  const int row_in_w = lane >> 3;  // 0..3
+  const int k8 = lane & 7;         // 0..7 (chunk of 8 bf16)
+  float g[8], bt[8];
+  #pragma unroll
+  for(int j=0;j<8;++j){ g[j]=sgam[k8*8+j]; bt[j]=sbet[k8*8+j]; }
+  #pragma unroll
+  for(int step=0;step<4;++step) {
+    const int r = warp*16 + step*4 + row_in_w;
+    const long row = (long)(s0+r)*N+n;
+    const uint4 raw = *reinterpret_cast<const uint4*>(m + row*64 + k8*8);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float x[8];
+    float s = 0.f;
+    #pragma unroll
+    for(int j=0;j<4;++j){
+      const float2 f = __bfloat1622float2(h[j]);
+      x[j*2]=f.x; x[j*2+1]=f.y;
+      s += f.x + f.y;
     }
+    s += __shfl_xor_sync(0xffffffffu, s, 1);
+    s += __shfl_xor_sync(0xffffffffu, s, 2);
+    s += __shfl_xor_sync(0xffffffffu, s, 4);
+    const float mean = s * (1.f / 64.f);
+    float vv = 0.f;
+    #pragma unroll
+    for(int j=0;j<8;++j){ x[j] -= mean; vv = fmaf(x[j], x[j], vv); }
+    vv += __shfl_xor_sync(0xffffffffu, vv, 1);
+    vv += __shfl_xor_sync(0xffffffffu, vv, 2);
+    vv += __shfl_xor_sync(0xffffffffu, vv, 4);
+    const float rs = rsqrtf(vv * (1.f / 64.f) + eps);
+    uint4 out_v;
+    __nv_bfloat162* oh = reinterpret_cast<__nv_bfloat162*>(&out_v);
+    #pragma unroll
+    for(int j=0;j<4;++j){
+      oh[j] = __floats2bfloat162_rn(
+          __fadd_rn(__fmul_rn(x[j*2]*rs, g[j*2]), bt[j*2]),
+          __fadd_rn(__fmul_rn(x[j*2+1]*rs, g[j*2+1]), bt[j*2+1]));
+    }
+    *reinterpret_cast<uint4*>(sx + wg::off_n(64, 0, r, k8)) = out_v;
+    if(k8==0 && stats){ stats[row*2]=mean; stats[row*2+1]=rs; }
   }
   wg::proxy_fence();__syncthreads();wg::fence();
   float acc[32]={};
@@ -772,17 +815,24 @@ __global__ __launch_bounds__(128) void opm_prologue_wgmma_native(
     wg::mma_m64n64k16(wg::desc(sx+wg::off_n(64,0,0,ks*2)),
                        wg::desc(sw+wg::off_n(64,0,0,ks*2)),acc,ks!=0);
   wg::commit();wg::wait();
+  const int r0 = warp*16 + (lane>>2);
+  const bool mk0 = smask[r0] != 0, mk1 = smask[r0+8] != 0;
   #pragma unroll
   for(int t=0;t<8;++t) {
-    int c=t*8+(lane%4)*2,r=warp*16+lane/4;
-    *reinterpret_cast<__nv_bfloat162*>(so+r*64+c)=__floats2bfloat162_rn(acc[t*4],acc[t*4+1]);
-    *reinterpret_cast<__nv_bfloat162*>(so+(r+8)*64+c)=__floats2bfloat162_rn(acc[t*4+2],acc[t*4+3]);
+    const int c=t*8+(lane&3)*2;
+    *reinterpret_cast<__nv_bfloat162*>(so+r0*72+c) = mk0 ? __floats2bfloat162_rn(acc[t*4],acc[t*4+1]) : __float2bfloat162_rn(0.f);
+    *reinterpret_cast<__nv_bfloat162*>(so+(r0+8)*72+c) = mk1 ? __floats2bfloat162_rn(acc[t*4+2],acc[t*4+3]) : __float2bfloat162_rn(0.f);
   }
   __syncthreads();
-  for(int t=tid;t<4096;t+=128) {
-    int c=t/64,r=t%64;
-    (c<32?a:b)[((long)n*32+c%32)*S+s0+r]=
-        mask[(long)(s0+r)*N+n]?so[r*64+c]:__float2bfloat16_rn(0.f);
+  // Coalesced 128-bit stores of a/b [N*32, S]: 512 uint4s = 4 per thread, 0 bank conflicts on so[r*72+c]!
+  #pragma unroll
+  for(int i=tid;i<512;i+=128) {
+    const int c = i >> 3;      // 0..63
+    const int r8 = (i & 7) << 3; // 0, 8, ..., 56
+    __nv_bfloat16 tmp[8];
+    #pragma unroll
+    for(int j=0;j<8;++j) tmp[j] = so[(r8+j)*72 + c];
+    *reinterpret_cast<uint4*>((c<32?a:b) + ((long)n*32+(c&31))*S + s0 + r8) = *reinterpret_cast<const uint4*>(tmp);
   }
 }
 
@@ -1900,8 +1950,8 @@ constexpr int PB_RED = CM_MSA + 12;      // padded stride of the cross-warpgroup
 // PB_BAL: a persistent grid of one CTA per SM over the (4-token tile, 32-row s block) units, unit u = blockIdx.x + k gridDim.x (tile fastest, so
 // the CTAs in flight read neighbouring tokens of the same rows). dW sums over all rows, so a CTA keeps one accumulator across units of different
 // tiles. The fixed grid gives the SMs equal unit counts at every multiple of 64; a grid of (N / 4, S / 256) CTAs runs whole waves of 8 units.
-template <int PB_SBT, bool PB_BAL = false>
-__global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
+template <int PB_SBT, bool PB_BAL = false, bool HAS_DM_ADD = false>
+__global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? (HAS_DM_ADD ? 2 : 3) : CM_MSA == 128 ? 2 : 1)) void opm_prologue_bwd_kernel(   // asking for four
                                           // instead spills 48 more bytes per thread and loses:
                                           // 0.143 -> 0.165 ms   // three blocks per SM (asking
     const __nv_bfloat16* __restrict__ DA,     // [S, N*CH]: a row's channels lie next to each other
@@ -2127,9 +2177,18 @@ __global__ __launch_bounds__(PB_THREADS, (CM_MSA == 64 ? 3 : CM_MSA == 128 ? 2 :
         h[u] = __float22bfloat162_rn(make_float2(fmaf(-x[tt], rb, fmaf(dy[tt], rstd, ra)),
                                                  fmaf(-x[tt + 1], rb, fmaf(dy[tt + 1], rstd, ra))));
       }
+      v0 = vn; st0 = stn;
+      if constexpr (HAS_DM_ADD) {
+        uint4 va;
+        const __nv_bfloat16* p_dm = dptr + pass * PB_GSTEP * N * CM_MSA;
+        asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(va.x), "=r"(va.y), "=r"(va.z), "=r"(va.w) : "l"(p_dm) : "memory");
+        const __nv_bfloat162* ha = reinterpret_cast<const __nv_bfloat162*>(&va);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) h[u] = __hadd2(h[u], ha[u]);
+      }
       *reinterpret_cast<uint4*>(dptr + pass * PB_GSTEP * N * CM_MSA) = v;
     }
-    v0 = vn; st0 = stn;
   }
   __syncthreads();
 
@@ -2439,18 +2498,24 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
                                             torch::Tensor stats, torch::Tensor mask, torch::Tensor gamma, torch::Tensor beta,
                                             double eps, torch::Tensor bwp, int64_t N, int64_t S,
                                             bool native_finish = false,
-                                            std::vector<torch::Tensor> raw_weights = {}) {
+                                            std::vector<torch::Tensor> raw_weights = {},
+                                            c10::optional<torch::Tensor> dm_add = c10::nullopt) {
   TORCH_CHECK(dA.is_contiguous() && dB.is_contiguous() && m.is_contiguous(), "inputs must be contiguous");
   TORCH_CHECK(stats.is_contiguous() && stats.scalar_type() == torch::kFloat32 && stats.numel() == S * N * 2,
               "stats: contiguous fp32 [S, N, 2] (mean, rstd) from the forward prologue");
   TORCH_CHECK(mask.is_contiguous() && mask.scalar_type() == torch::kBFloat16, "mask: contiguous bf16 [S, N]");
-  // 8 s blocks of 32 rows a CTA (S % 256 == 0), or 4 (S % 128 == 0: the depth 384 of Boltz-2 / MiniWorld runs unpadded)
-  const bool sb8 = S % (PB_BS * PB_SB) == 0;
-  TORCH_CHECK(N % PB_BI == 0 && (sb8 || S % (PB_BS * PB_SB / 2) == 0),
-              "the kernel tiles ", PB_BI, " tokens x ", PB_BS * PB_SB / 2, " rows");
+  const bool has_dm_add = dm_add.has_value() && dm_add->numel() > 0;
+  if (has_dm_add) {
+    TORCH_CHECK(dm_add->is_cuda() && dm_add->is_contiguous() && dm_add->scalar_type() == torch::kBFloat16 &&
+                dm_add->numel() == S * N * CM_MSA, "dm_add: contiguous bf16 [S, N, CM]");
+  }
+  // 8 s blocks of 32 rows a CTA (S % 256 == 0), 4 (S % 128 == 0), or 2 (S % 64 == 0: AF3 depth 64 runs unpadded)
+  const int sbt = (S % (PB_BS * PB_SB) == 0) ? PB_SB : (S % (PB_BS * PB_SB / 2) == 0) ? (PB_SB / 2) : (PB_SB / 4);
+  TORCH_CHECK(N % PB_BI == 0 && S % (PB_BS * sbt) == 0,
+              "the kernel tiles ", PB_BI, " tokens x ", PB_BS * (PB_SB / 4), " rows");
   auto opts = m.options();
-  auto dm = torch::empty({1, S, N, (long)CM_MSA}, opts);
-  dim3 grid(N / PB_BI, S / (PB_BS * (sb8 ? PB_SB : PB_SB / 2)));
+  auto dm = has_dm_add ? dm_add->view({1, S, N, (long)CM_MSA}) : torch::empty({1, S, N, (long)CM_MSA}, opts);
+  dim3 grid(N / PB_BI, S / (PB_BS * sbt));
   // d_msa 256 (one CTA per SM): the persistent balanced grid, at every length
   if constexpr (CM_MSA == 256) {
     int dev = 0, sms = 0;
@@ -2465,10 +2530,15 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
   if (!pb_attr) {
     // d_msa 256 needs 146 KiB (four xh blocks); the narrower builds keep their 128 KiB carve-out
     if constexpr (CM_MSA == 256) {
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pb_smem);
     } else {
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
-      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+      cudaFuncSetAttribute(opm_prologue_bwd_kernel<PB_SB / 4, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
     }
     pb_attr = true;
   }
@@ -2490,9 +2560,18 @@ std::vector<torch::Tensor> opm_prologue_bwd(torch::Tensor dA, torch::Tensor dB, 
       pbase, pbase + W, (int)N, (int)S);
   };
   if constexpr (CM_MSA == 256) {
-    pb_launch(opm_prologue_bwd_kernel<PB_SB, true>);
+    if (has_dm_add) pb_launch(opm_prologue_bwd_kernel<PB_SB, true, true>);
+    else pb_launch(opm_prologue_bwd_kernel<PB_SB, true, false>);
   } else {
-    if (sb8) pb_launch(opm_prologue_bwd_kernel<PB_SB>); else pb_launch(opm_prologue_bwd_kernel<PB_SB / 2>);
+    if (has_dm_add) {
+      if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB, false, true>);
+      else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2, false, true>);
+      else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4, false, true>);
+    } else {
+      if (sbt == PB_SB) pb_launch(opm_prologue_bwd_kernel<PB_SB, false, false>);
+      else if (sbt == PB_SB / 2) pb_launch(opm_prologue_bwd_kernel<PB_SB / 2, false, false>);
+      else pb_launch(opm_prologue_bwd_kernel<PB_SB / 4, false, false>);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto red = reduce_partials(part);
@@ -2638,6 +2717,9 @@ std::vector<torch::Tensor> opm_dgrad(torch::Tensor dz, torch::Tensor norm, torch
 
 #if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
 #include "opm_bwd_pair.cuh"
+#if defined(MINIWORLD_OPM_FUSED) && OPM_CM == 64 && OPM_CZ == 128
+#include "opm_bwd_fused.cuh"
+#endif
 #endif
 
 #if defined(MINIWORLD_OPM_FP8)
@@ -3036,7 +3118,7 @@ std::vector<torch::Tensor> opm_native_prologue(torch::Tensor m,torch::Tensor mas
   TORCH_CHECK(m.is_cuda() && m.is_contiguous() && m.scalar_type()==torch::kBFloat16 && m.dim()==3 && m.size(2)==64,
       "native OPM input must be contiguous BF16 [S,N,64]");
   int S=m.size(0),N=m.size(1);
-  TORCH_CHECK(S%256==0 && N%64==0 && mask.is_contiguous() && mask.scalar_type()==torch::kBool
+  TORCH_CHECK(S%64==0 && N%64==0 && mask.is_contiguous() && mask.scalar_type()==torch::kBool
       && mask.device()==m.device() && mask.numel()==S*N && p.size()==8,"native OPM mask/shape contract");
   auto fo=m.options().dtype(torch::kFloat32);
   auto a=torch::empty({N*32,S},m.options()),b=torch::empty_like(a);
@@ -3470,7 +3552,13 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
               "a2 / bt: contiguous bf16 [N * 32, S]");
   const long rows = a2.size(0), S = a2.size(1), N = rows / CH;
   TORCH_CHECK(rows % CH == 0 && (route >= 1 ? N % 8 == 0 : N % 16 == 0) && S % BK == 0 && S >= BK, "fused OPM: N % 16 (route 1: N % 8), S % 64");
-  TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N && bits.size(1) % 4 == 0, "bits: int32 [N, S / 32]");
+  const bool is_norm = (route == 5 && bits.scalar_type() == torch::kFloat32);
+  if (is_norm) {
+    TORCH_CHECK(bits.is_contiguous() && bits.numel() == N * N, "norm: fp32 [N, N]");
+  } else {
+    TORCH_CHECK(bits.scalar_type() == torch::kInt32 && bits.is_contiguous() && bits.dim() == 2 && bits.size(0) == N
+                && (route == 5 ? bits.size(1) % 2 == 0 : bits.size(1) % 4 == 0), "bits: int32 [N, S / 32]");
+  }
   TORCH_CHECK(wperm.scalar_type() == torch::kBFloat16 && wperm.is_contiguous() && wperm.numel() == 128 * 1024, "wperm: bf16 [128, 1024] (k-permuted)");
   TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.numel() == 128, "bias: fp32 [128]");
   if (residual.has_value())
@@ -3494,15 +3582,22 @@ torch::Tensor opm_fused_infer(torch::Tensor a2, torch::Tensor bt, torch::Tensor 
     enc3(&p.mL, a2.data_ptr(), S, N, 32, (uint64_t)S * 64, (uint64_t)S * 2, 64, 8, 8);
     enc3(&p.mR, bt.data_ptr(), S, rows, 1, (uint64_t)S * 2, (uint64_t)S * 2 * rows, 64, 128, 1);
     enc3(&p.mW, wperm.data_ptr(), 1024, 128, 1, 2048, 2048 * 128, 64, 128, 1);
-    p.bias = bias.data_ptr<float>(); p.bits = reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+    p.bias = bias.data_ptr<float>();
+    p.bits = is_norm ? nullptr : reinterpret_cast<const unsigned*>(bits.data_ptr<int>());
+    p.norm = is_norm ? bits.data_ptr<float>() : nullptr;
     p.residual = residual.has_value() ? reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr<at::BFloat16>()) : nullptr;
     p.z = reinterpret_cast<__nv_bfloat16*>(z.data_ptr<at::BFloat16>());
-    p.n = (int)N; p.Sp = (int)S; p.bw = (int)bits.size(1);
+    p.n = (int)N; p.Sp = (int)S; p.bw = is_norm ? 0 : (int)bits.size(1);
     p.tilesI = (int)((N + 15) / 16); p.tilesJ = (int)(N / 8); p.tiles = p.tilesI * p.tilesJ;
     p.dmin = (float)dmin; p.doff = (float)doff; p.after = after != 0;
-    static bool ready = false;
-    if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
-    cf16::opm16FusedK<false><<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    static bool ready = false, ready_s64 = false;
+    if (p.Sp == 64) {
+      if (!ready_s64) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK_s64, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::LayS64::SMEM)); ready_s64 = true; }
+      cf16::opm16FusedK_s64<<<std::min(mw::sm_count(), p.tiles), 384, cf16::LayS64::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    } else {
+      if (!ready) { C10_CUDA_CHECK(cudaFuncSetAttribute(cf16::opm16FusedK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, cf16::Lay::SMEM)); ready = true; }
+      cf16::opm16FusedK<false><<<std::min(mw::sm_count(), p.tiles), 384, cf16::Lay::SMEM, at::cuda::getCurrentCUDAStream()>>>(p);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return z;
   }
@@ -3655,12 +3750,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !defined(MINIWORLD_OPM_FP8) && OPM_CZ == 128
   m.def("opm_bwd_pair", &opm_bwd_pair, "dO and dWo in one pass over dz / n (d_pair 128)", py::arg("dz"), py::arg("norm"), py::arg("bw"), py::arg("o"),
         py::arg("ni"), py::arg("nj"), py::arg("after") = 0);
+#if defined(MINIWORLD_OPM_FUSED) && OPM_CM == 64
+  m.def("opm_bwd_dwo_prescaled", &opm_bwd_dwo_prescaled, "Zero-O Hopper WGMMA+TMA dWo from prescaled dzp, a2, bt",
+        py::arg("dzp"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
+  m.def("opm_bwd_fused_zero_do", &opm_bwd_fused_zero_do, "Zero-dO, Zero-dzp Hopper WGMMA+TMA OPM backward (dA, dB, dWo, dbo)",
+        py::arg("dz"), py::arg("norm"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"), py::arg("after") = 0);
+  m.def("opm_bwd_dside_prescaled", &opm_bwd_dside_prescaled, "Zero-dO Hopper WGMMA+TMA dual-side dA/dB from prescaled dzp",
+        py::arg("dzp"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("N"), py::arg("S"));
+  m.def("opm_bwd_fused_zero_do_prescaled", &opm_bwd_fused_zero_do_prescaled, "Zero-dO Hopper WGMMA+TMA OPM backward from prescaled dzp (dA, dB, dWo)",
+        py::arg("dzp"), py::arg("wot"), py::arg("a2"), py::arg("bt"), py::arg("n"), py::arg("s"));
+#endif
 #endif
   m.def("opm_dwo", &opm_dwo, "dWo straight off the grouped outer product, no permute");
   m.def("opm_prologue_bwd", &opm_prologue_bwd, "fused OPM prologue backward: mask, both projections and the LayerNorm in one pass",
         py::arg("dA"),py::arg("dB"),py::arg("m"),py::arg("stats"),py::arg("mask"),py::arg("gamma"),py::arg("beta"),
         py::arg("eps"),py::arg("bwp"),py::arg("N"),py::arg("S"),py::arg("native_finish")=false,
-        py::arg("raw_weights")=std::vector<torch::Tensor>{});
+        py::arg("raw_weights")=std::vector<torch::Tensor>{},py::arg("dm_add")=py::none());
   m.def("opm_prologue_wide", &opm_prologue_wide, "persistent TMA OPM prologue at this build's d_msa (64 / 128 / 256) + exact mask count",
         py::arg("m"), py::arg("mask"), py::arg("gamma"), py::arg("beta"), py::arg("wa"), py::arg("wb"), py::arg("eps"), py::arg("save_stats"),
         py::arg("pbias") = py::none(), py::arg("with_norm") = true, py::arg("dmin") = 1.0, py::arg("doff") = 0.0

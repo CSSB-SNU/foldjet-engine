@@ -156,6 +156,11 @@ TMN_DEVI void mma_o(float (&d)[DH / 2], const uint32_t (&a)[4], uint64_t b) {
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 #endif
 }
+TMN_DEVI void tma_load_2d_el(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
+  constexpr uint64_t policy = 0x14F0000000000000ull;  // L2::evict_last: keep shared bias resident in L2 across A samples
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;"
+               :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "l"(policy) : "memory");
+}
 TMN_DEVI void tma_load_mc(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1, uint16_t mask) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4}], [%2], %5;"
                :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "h"(mask) : "memory");
@@ -312,8 +317,12 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
           tma_load_2d(slot + OFF_QT, &mq, &full[s], jb.qcol, jb.samp * L + nb * QB);
           tma_load_2d(slot + OFF_DOT, &mdo, &full[s], jb.qcol, jb.samp * L + nb * QB);
           if constexpr (!BIAS_FREE)
-            for (int w = 0; w < NWG; ++w)
-              tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, (PSB ? jb.head * A + jb.samp : jb.head) * L + nb * QB);
+            for (int w = 0; w < NWG; ++w) {
+              if constexpr (!PSB)
+                tma_load_2d_el(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, jb.head * L + nb * QB);
+              else
+                tma_load_2d(slot + OFF_BT + w * SBT, &mbias, &full[s], jb.k0 + 64 * w, (jb.head * A + jb.samp) * L + nb * QB);
+            }
           const size_t li = ((size_t)jb.samp * H + jb.head) * L + nb * QB;
           asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                        :: "r"(smem_u32(slot + OFF_LD)), "l"(LSE + li), "r"(QB * 4), "r"(smem_u32(&full[s])) : "memory");
@@ -454,6 +463,15 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     float* dbt = DBT + (((DB_PER_SAMPLE ? (size_t)jb.samp * H : 0) + jb.head) * L + jb.k0 + wg * 64 + r0) * L;
     const uint32_t ld = slot + OFF_LD + cb * 4;
     float lse[16], dd[16];
+    uint32_t bm[2][2][4];
+    if constexpr (!BIAS_FREE) {
+      const uint32_t sbt = slot + OFF_BT + wg * SBT;
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+          ldsm_x4_t(bm[h][half], sbt + sw128(8 * (4 * half + (lane >> 3)) + (lane & 7), (16 * warp + 8 * h) * 2));
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const float2 a = lds64f(ld + j * 32);
@@ -475,16 +493,11 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         }
       }
     } else {
-      const uint32_t sbt = slot + OFF_BT + wg * SBT;
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
-        uint32_t bm[2][4];
-#pragma unroll
-        for (int half = 0; half < 2; ++half)
-          ldsm_x4_t(bm[half], sbt + sw128(8 * (4 * half + (lane >> 3)) + (lane & 7), (16 * warp + 8 * h) * 2));
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          const float2 b = bf2f(bm[j >> 2][j & 3]);
+          const float2 b = bf2f(bm[h][j >> 2][j & 3]);
           sc[4 * j + 2 * h] = b.x + (kmv[h] - lse[2 * j]);
           sc[4 * j + 2 * h + 1] = b.y + (kmv[h] - lse[2 * j + 1]);
           if constexpr (APB_NATURAL) {
@@ -501,31 +514,64 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
       const uint64_t b = dK0 + ((sn * ST_BYTES + OFF_QT + ks * 32) >> 4);
       if constexpr (KVSS) mma_s_ss(sc, dK0 + ((okv + ks * 32) >> 4), b, 1); else mma_s_rs(sc, kr[ks], b, 1);
     }
+    wgmma_commit();
 #pragma unroll
     for (int ks = 0; ks < DH / 16; ++ks) {
       const uint64_t b = dK0 + ((sn * ST_BYTES + OFF_DOT + ks * 32) >> 4);
       if constexpr (KVSS) mma_s_ss(dp, dK0 + ((okv + SKV + ks * 32) >> 4), b, ks != 0); else mma_s_rs(dp, vr[ks], b, ks != 0);
     }
     wgmma_commit();
-    wgmma_wait<1>();                                                 // the previous block's dV / dK products are in
+    wgmma_wait<1>();                                                 // prev dK/dV and sc are in; dp still runs on Tensor Cores
     if (n >= APB_KS) release(g - APB_KS);
-    wgmma_wait<0>();
 #pragma unroll
-    for (int i = 0; i < 32; ++i) { fence_reg(sc[i]); fence_reg(dp[i]); }
+    for (int i = 0; i < 32; ++i) fence_reg(sc[i]);
     if constexpr (APB_NATURAL) {
 #pragma unroll
       for (int i = 0; i < 32; ++i) sc[i] *= RSQDV * LOG2E;
+    }
+    if constexpr (TOKEN_EMPTY_UNIFORM && HASM) {
+      if (empty_uniform) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) sc[i] = 1.f / L;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) sc[i] = ex2(sc[i]);
+      }
+    } else if constexpr (APB_NATURAL) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          sc[4 * j + 2 * h] = !isfinite(lse[2 * j]) ? 0.f : ex2(sc[4 * j + 2 * h]);
+          sc[4 * j + 2 * h + 1] = !isfinite(lse[2 * j + 1]) ? 0.f : ex2(sc[4 * j + 2 * h + 1]);
+        }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) sc[i] = ex2(sc[i]);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h)
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const float p0 = empty_uniform ? 1.f / L : (APB_NATURAL && !isfinite(lse[2 * j]) ? 0.f : ex2(sc[4 * j + 2 * h]));
-        const float p1 = empty_uniform ? 1.f / L : (APB_NATURAL && !isfinite(lse[2 * j + 1]) ? 0.f : ex2(sc[4 * j + 2 * h + 1]));
-        const float s0 = empty_uniform ? 0.f : p0 * (dp[4 * j + 2 * h] - dd[2 * j]);
-        const float s1 = empty_uniform ? 0.f : p1 * (dp[4 * j + 2 * h + 1] - dd[2 * j + 1]);
-        const __nv_bfloat162 pk = __floats2bfloat162_rn(p0, p1), sk = __floats2bfloat162_rn(s0, s1);
+        const __nv_bfloat162 pk = __floats2bfloat162_rn(sc[4 * j + 2 * h], sc[4 * j + 2 * h + 1]);
         pp[j >> 1][2 * (j & 1) + h] = *reinterpret_cast<const uint32_t*>(&pk);
+      }
+    wgmma_fence();
+#pragma unroll
+    for (int i = 0; i < DH / 2; ++i) fence_reg(dv[i]);
+#pragma unroll
+    for (int ks = 0; ks < QB / 16; ++ks) mma_o(dv, pp[ks], dM0 + ((sn * ST_BYTES + OFF_DOT + ks * 2048) >> 4));
+    wgmma_commit();
+    wgmma_wait<1>();                                                 // dp is in; dv runs on Tensor Cores while dS is computed
+#pragma unroll
+    for (int i = 0; i < 32; ++i) { fence_reg(sc[i]); fence_reg(dp[i]); }
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float s0 = empty_uniform ? 0.f : sc[4 * j + 2 * h] * (dp[4 * j + 2 * h] - dd[2 * j]);
+        const float s1 = empty_uniform ? 0.f : sc[4 * j + 2 * h + 1] * (dp[4 * j + 2 * h + 1] - dd[2 * j + 1]);
+        const __nv_bfloat162 sk = __floats2bfloat162_rn(s0, s1);
         dsr[j >> 1][2 * (j & 1) + h] = *reinterpret_cast<const uint32_t*>(&sk);
         if (DBIAS && !RV4 && DBC == 1) {
           float* dst = dbt + (size_t)(8 * h) * L + nb * QB + j * 8 + cb;
@@ -587,9 +633,7 @@ attn_dkv_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
     }
     wgmma_fence();
 #pragma unroll
-    for (int i = 0; i < DH / 2; ++i) { fence_reg(dk[i]); fence_reg(dv[i]); }
-#pragma unroll
-    for (int ks = 0; ks < QB / 16; ++ks) mma_o(dv, pp[ks], dM0 + ((sn * ST_BYTES + OFF_DOT + ks * 2048) >> 4));
+    for (int i = 0; i < DH / 2; ++i) fence_reg(dk[i]);
 #pragma unroll
     for (int ks = 0; ks < QB / 16; ++ks) mma_o(dk, dsr[ks], dM0 + ((sn * ST_BYTES + OFF_QT + ks * 2048) >> 4));
     wgmma_commit();

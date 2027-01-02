@@ -2,6 +2,21 @@ from pathlib import Path
 import os, ctypes, torch
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 
+_FLAGS_CACHE: dict[tuple[int, int, int, int], torch.Tensor] = {}
+
+
+def _persistent_flags(device, clusters: int, rings: int, zeros_fn) -> torch.Tensor:
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    stream = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (dev, stream, clusters, rings)
+    buf = _FLAGS_CACHE.get(key)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            return zeros_fn((clusters, rings, 18), device=device, dtype=torch.int32)
+        buf = torch.zeros((clusters, rings, 18), device=device, dtype=torch.int32)
+        _FLAGS_CACHE[key] = buf
+    return buf
+
 
 from types import SimpleNamespace
 
@@ -101,19 +116,20 @@ class Plan:
         from ._h100_pack import zeros_native
 
         zeros = zeros_native if T.preserve_d128_training() else torch.zeros
-        # b7_384 sums `groups` partial blocks and every one is written by its source CTA; the b7_768 source also sums a second,
-        # never-written half that must read as zero.
+        # b7_384 writes `groups` partial blocks; b7_768 writes both halves (`cid` and `cid + groups`) whenever rounds >= 3
+        # (tiles >= 3 * groups, true for all n >= 128), so zeroing partw is unnecessary. `counts` is unused (grid sync is cooperative).
+        partw_blocks = self.clusters if d["n"] == 384 else self.clusters * 2
         self.partw = (
-            torch.empty((self.clusters, 16, 64, 128), device=x.device)
-            if d["n"] == 384
-            else zeros((self.clusters * 2, 16, 64, 128), device=x.device)
+            torch.empty((partw_blocks, 16, 64, 128), device=x.device)
+            if (d["n"] == 384 or m // 64 >= 3 * self.clusters)
+            else zeros((partw_blocks, 16, 64, 128), device=x.device)
         )
         self.partln = torch.empty((self.clusters * self.consumers, 256), device=x.device)
-        self.counts = zeros(2, device=x.device, dtype=torch.int32)
+        self.counts = torch.empty(2, device=x.device, dtype=torch.int32)
         self.mask = d["mask"] if mode & 128 else d["mask"].bfloat16().reshape(-1)
         self.ring = torch.empty((self.clusters, self.rings, 131072), device=x.device, dtype=torch.uint8)
         self.xring = torch.empty((self.clusters, self.rings, 16384), device=x.device, dtype=torch.uint8)
-        self.flags = zeros((self.clusters, self.rings, 18), device=x.device, dtype=torch.int32)
+        self.flags = _persistent_flags(x.device, self.clusters, self.rings, zeros)
         self.outputs = (self.dx, *self.dw.unbind(), self.dgam, self.dbeta)
         self.bind(dl, dr, dg, dy, xn)
 

@@ -184,6 +184,11 @@ def resgate_out_rows(x, y, gl, out, T, presig=False):
     _ext().resgate_out_rows_cuda(x, y, gl, out, int(T), bool(presig))
 
 
+def resgate_out_rows_in(xin, y1, y2, gl1, gl2, out, T, presig=False):
+    """out = xin + sigmoid(gl1[row % T]) * y1 + sigmoid(gl2[row % T]) * y2 in out's dtype; width 768 (no fp32 x1)."""
+    _ext().resgate_out_rows_in_cuda(xin, y1, y2, gl1, gl2, out, int(T), bool(presig))
+
+
 def softmax_rows(bias, p, mask=None):
     """p = softmax over the last axis of bias [R, L] bf16 (p may be bias); ``mask`` [L] bool drops the False keys."""
     _ext().softmax_rows_cuda(bias, p, mask)
@@ -1040,6 +1045,7 @@ __all__ = [
     "pick_group",
     "resgate_adaln_rows",
     "resgate_out_rows",
+    "resgate_out_rows_in",
     "softmax_t",
     "softmax_rows",
     "swiglu_rows",

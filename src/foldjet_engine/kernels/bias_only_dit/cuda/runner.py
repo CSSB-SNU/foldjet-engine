@@ -459,13 +459,14 @@ class FusedBiasOnlyDiT:
             M, D = S * L, self.d
             e = lambda n, dt=self.dtype: torch.empty(M, n, device=dev, dtype=dt)
             self._buf[key] = dict(
-                x=e(D, torch.float32),
+                x=e(D, torch.float32) if not (self.nb == 1 and not self.fp32 and C.h100_enabled(dev) and _H100_NOCOPY) else torch.empty(0, D, device=dev, dtype=torch.float32),
                 xa=e(D),
                 vg=e(2 * self.da),
                 vt=torch.empty(self.da, M, device=dev, dtype=self.dtype),  # Hopper fp32: v^T (K-major TF32 operand)
                 gg=e(self.da),  # Hopper fp32: the gate g = xa Wg^T
                 a=e(self.da),
                 y=e(D),
+                y2=e(D) if (self.nb == 1 and not self.fp32 and C.h100_enabled(dev) and _H100_NOCOPY) else None,
                 ab=e(self.per[0]["wab"].shape[0]),
                 h=e(self.per[0]["wab"].shape[0] // 2),
             )
@@ -952,8 +953,10 @@ class FusedBiasOnlyDiT:
         )
         ps = presig
         hopper = C.h100_enabled(dev)
-        # Hopper: no fp32 copy of the input; the first residual pass reads it as it is (resgate_adaln_rows_in)
+        # Hopper: no fp32 copy of the input; the first residual pass reads it as it is (resgate_adaln_rows_in).
+        # For nb == 1 bf16, skip writing fp32 x1 altogether (saves 113 MB HBM write+read at A=48 L=768).
         nocopy = hopper and _H100_NOCOPY and resln is None
+        nox1 = nocopy and self.nb == 1 and not self.fp32 and buf["y2"] is not None
         C.adaln_in_rows(single, x[:0] if nocopy else x, g1[:, 0, 0], g1[:, 0, 1], xa, T, EPS, ps)
         sqro = hopper and _H100_SQ_RESOUT and resln is None and not ps and not self.fp32
         h100_tf32 = self.fp32 and hopper
@@ -980,7 +983,7 @@ class FusedBiasOnlyDiT:
             else:
                 torch.mm(a, p["wo"].t(), out=y)
                 if nocopy and b == 0:
-                    C.resgate_adaln_rows_in(single, x, y, g2[:, b, 0], g1[:, b, 2], g1[:, b, 3], xa, T, EPS, ps)
+                    C.resgate_adaln_rows_in(single, x[:0] if nox1 else x, y, g2[:, b, 0], g1[:, b, 2], g1[:, b, 3], xa, T, EPS, ps)
                 else:
                     C.resgate_adaln_rows(x, y, g2[:, b, 0], g1[:, b, 2], g1[:, b, 3], xa, T, EPS, ps)
             if gsw is not None:
@@ -1010,30 +1013,35 @@ class FusedBiasOnlyDiT:
             elif last and sqro:  # squeeze GEMM + the last residual + gate, one sm_90a kernel (bo_gemm_sm90.cu)
                 C.h100_gemm_ext().sq_resout(h, p["ws"], x, g2[:, b, 1], out, False, True, 0)
             else:
-                torch.mm(h, p["ws"].t(), out=y)
-                if last:
-                    C.resgate_out_rows(x, y, g2[:, b, 1], out, T, ps)
+                if last and nox1:
+                    y2 = buf["y2"]
+                    torch.mm(h, p["ws"].t(), out=y2)
+                    C.resgate_out_rows_in(single, y, y2, g2[:, b, 0], g2[:, b, 1], out, T, ps)
                 else:
-                    C.resgate_adaln_rows(
-                        x,
-                        y,
-                        g2[:, b, 1],
-                        g1[:, b + 1, 0],
-                        g1[:, b + 1, 1],
-                        xa,
-                        T,
-                        EPS,
-                        ps,
-                    )
+                    torch.mm(h, p["ws"].t(), out=y)
+                    if last:
+                        C.resgate_out_rows(x, y, g2[:, b, 1], out, T, ps)
+                    else:
+                        C.resgate_adaln_rows(
+                            x,
+                            y,
+                            g2[:, b, 1],
+                            g1[:, b + 1, 0],
+                            g1[:, b + 1, 1],
+                            xa,
+                            T,
+                            EPS,
+                            ps,
+                        )
 
 
 #: Hopper 12-launch step: no fp32 copy of the step input (the first residual pass reads the input itself).
 _H100_NOCOPY = True
 #: Hopper 12-launch step: the expand GEMM as cuBLAS + the SwiGLU rows where gemm_swiglu_sm90 under-fills the SMs (see _gemm_swiglu).
 _H100_EXPAND_ROWS = True
-#: Hopper 12-launch step: the two conditioning-table GEMMs as one sm_90a launch (bo_gemm_sm90.cu cond_tables) instead of two cuBLAS, up to
-#: _H100_COND1_ROWS table rows (us per block: L128 A1 37.0 -> 35.4, L384 A1 48.6 -> 47.9; slower from 768 rows: L768 A1 72.0 -> 78.4)
-_H100_COND1 = True
+#: Hopper 12-launch step: the two conditioning-table GEMMs as one sm_90a launch (bo_gemm_sm90.cu cond_tables) instead of two cuBLAS;
+#: off: slower than cuBLAS addmm under Cold-L2 CUDA-Graph at T=384 (+23..35 us at A=1/8 L=384) and from T=768.
+_H100_COND1 = False
 _H100_COND1_ROWS = 384
 #: Hopper 12-launch step: the squeeze GEMM + the last residual as one kernel (bo_gemm_sm90.cu sq_resout) instead of cuBLAS + the rows;
 #: off: 1.1-1.5x slower (its epilogue runs after the mainloop with the tensor core idle).

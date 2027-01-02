@@ -346,6 +346,10 @@ class PairformerBlock(BackendModule, MasterWeights):
     def _sequential_pair(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         # every update owns its residual + dropout: the block just calls ``module(pair, mask)``
         if self.tri_multi is not None:
+            if self.tri_atten_starting is None:
+                fused = self._fused_trimul_transition_train(pair, mask)
+                if fused is not None:
+                    return fused
             pair = self.tri_multi(pair, mask)
         else:
             assert self.tri_multi_outgoing is not None, "tri_multi is None but outgoing is unset"
@@ -367,6 +371,25 @@ class PairformerBlock(BackendModule, MasterWeights):
                 return self.transition_pair(pair)
         return self.transition_pair(pair)
 
+    def _fused_trimul_transition_train(self, pair: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+        """MiniWorld training fusion: BidirectionalTriangleMultiplication K3 + pair Transition in one sm_90a BF16 kernel."""
+        tri_multi, trans = self.tri_multi, self.transition_pair
+        if not pair.is_cuda or torch.compiler.is_compiling() or tri_multi is None:
+            return None
+        if getattr(tri_multi, "backend", "pytorch") != "cuda" or getattr(trans, "backend", "pytorch") != "cuda":
+            return None
+        from foldjet_engine.kernels._device import capability
+
+        if capability(pair.device) != (9, 0):
+            return None
+        from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
+
+        if fused.train_trimul_transition_refusal(tri_multi, trans, pair, mask) is None:
+            return fused.forward_trimul_transition_train(tri_multi, trans, pair, mask)
+        if fused.infer_trimul_transition_refusal(tri_multi, trans, pair, mask) is None:
+            return fused.forward_trimul_transition_infer(tri_multi, trans, pair, mask)
+        return None
+
     def _fused_attention_transition(self, pair: torch.Tensor, mask: torch.Tensor | None, incoming=None) -> torch.Tensor | None:
         """Both triangle attentions and the pair transition with their boundaries fused (``kernels/pair_block``: the starting node's tail +
         the ending node's front, the ending node's tail + the transition), or None when no fusion serves the call (all on the cuda backend,
@@ -382,6 +405,11 @@ class PairformerBlock(BackendModule, MasterWeights):
             return None
         from foldjet_engine.kernels.integrations import pair_block_h100_sm90 as fused
 
+        if incoming is None and fused.train_attention_pair_refusal(starting, ending, pair, mask) is None:
+            if fused.train_ending_transition_refusal(trans, pair) is None:
+                return fused.forward_attention_pair_train(starting, ending, pair, mask, trans=trans)
+            pair = fused.forward_attention_pair_train(starting, ending, pair, mask)
+            return trans(pair)
         if incoming is not None and (starting is None or fused.trimul_front_refusal(incoming, starting, pair, mask) is not None):
             return None
         with_trans = fused.refusal(ending, trans, pair, mask) is None

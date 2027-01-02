@@ -51,6 +51,7 @@ other small gradients. ln_pair / to_bias get their gradients from the hoist.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -149,7 +150,10 @@ def serves(module, single, cond, pair, mask=None, bias=None) -> bool:
     if (
         d_cond not in KERNEL_D_CONDS
         or (d_cond != 384 and not (h100_enabled(single.device) or _b200_f32_wide(single)))
-        or tuple(cond.shape) != (*single.shape[:3], d_cond)
+        or not (
+            tuple(cond.shape) == (*single.shape[:3], d_cond)
+            or (h100_enabled(single.device) and dt is BF and tuple(cond.shape) == (1, 1, L, d_cond))
+        )
     ):
         return False
     d_pair = module.attention.to_bias.weight.shape[1]
@@ -519,17 +523,23 @@ def _save_logits(single) -> bool:
     return is_h100(single) and HK.OPT["logits"]
 
 
-def _saved_like(single, pair, H, DA, DC, at=BF, logits=False):
+def _shared_cond(single, cond) -> bool:
+    """Shared conditioning across samples (A > 1, cond.shape[0] == 1): all cond GEMMs run on L rows, row kernels fuse sample sums."""
+    return single.shape[0] > 1 and cond.shape[0] == 1
+
+
+def _saved_like(single, pair, H, DA, DC, at=BF, logits=False, shared_c=False):
     """Shapes / dtypes of the forward's saved activations (the fake implementation and the contract of _fwd / _fwd32); H heads,
     DA attention channels, ``at`` the activations' dtype (bf16, or fp32 on the TF32 path)."""
     A, _, L, _ = single.shape
     M, R, e = A * L, L * L, single.new_empty
+    Mc = L if shared_c else M
     f32 = torch.float32
     return [
-        e((M, DC), dtype=at),
-        e((M, 2), dtype=f32),
-        e((M, 4 * D), dtype=at),
-        e((M, 2 * D), dtype=at),
+        e((Mc, DC), dtype=at),
+        e((Mc, 2), dtype=f32),
+        e((Mc, 4 * D), dtype=at),
+        e((Mc, 2 * D), dtype=at),
         e((M, 2), dtype=f32),
         e((M, D), dtype=at),
         e((M, 2 * DA), dtype=at),
@@ -549,14 +559,14 @@ def _saved_like(single, pair, H, DA, DC, at=BF, logits=False):
 def _fwd_fake(single, cond, pair, mask, params):
     return [
         torch.empty_like(single),
-        *_saved_like(single, pair, _heads(params), _width(params), _dc(params), logits=_save_logits(single)),
+        *_saved_like(single, pair, _heads(params), _width(params), _dc(params), logits=_save_logits(single), shared_c=_shared_cond(single, cond)),
     ]
 
 
 def _fwdh_fake(single, cond, bias, mask, params):
     return [
         torch.empty_like(single),
-        *_saved_like(single, None, _heads(params), _width(params), _dc(params))[:-1],
+        *_saved_like(single, None, _heads(params), _width(params), _dc(params), shared_c=_shared_cond(single, cond))[:-1],
     ]
 
 
@@ -584,7 +594,51 @@ def _fwdh(
     return _fwd_impl(single, cond, None, bias, mask, params)
 
 
-def _fwd_impl(single, cond, pair, bias, mask, params):
+_H100_SIDE = True  # H100 CUDA-graph side-stream overlap for pair_part (fwd) and hoist_bwd_exact (bwd)
+# H100 bf16 multi-block training stack boundary fusion (res_c <-> adaln_a, adaln_a_bwd <-> res_c_bwd, shared cond LN, hoisted pair bias)
+TRAIN_CHAIN = True
+
+
+def _fp8_on(dev, M: int, DA: int) -> bool:
+    """Opt-in FP8 E4M3 training (FJE_BIAS_ONLY_FP8=1, default OFF) on H100 for M >= 16384."""
+    if os.environ.get("FJE_BIAS_ONLY_FP8", "0").strip().lower() not in ("1", "on", "true"):
+        return False
+    from foldjet_engine.kernels.bias_only_dit.cuda import h100_enabled
+
+    return h100_enabled(dev) and M >= 16384 and M % 16 == 0 and DA % 16 == 0
+
+
+def _fp8_weights(W: dict) -> dict:
+    """E4M3 per-channel weight operands cached on the weight pack W."""
+    f8w = W.get("_fp8")
+    if f8w is not None:
+        return f8w
+    from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_train as f8
+
+    f8w = W["_fp8"] = {
+        "vg": f8._wq(W["Wvg"]),
+        "ab": f8._wq(W["Wab"]),
+        "sq": f8._wq(W["Wsq"]),
+        "dsq": f8._wq(W["Wsq"].t().contiguous()),
+        "dab": f8._wq(W["Wab"].t().contiguous()),
+    }
+    return f8w
+
+
+def _fwd_impl(
+    single,
+    cond,
+    pair,
+    bias,
+    mask,
+    params,
+    *,
+    cond_prep=None,
+    pending_res_c=None,
+    defer_res_c=False,
+    bias_stream=None,
+    pair_stats=True,
+):
     """``_fwd`` (``bias`` None: the bias from the pair) or ``_fwdh`` (the given bias; the saved list then ends before pst)."""
     DC = cond.shape[-1]
     from foldjet_engine.kernels.bias_only_dit import cuda as C
@@ -608,7 +662,7 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
             from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
             wf32 = W["Wb"].float() * W["wp"].float()[None, :]
-            lg32, pst = HK.pair_logits(p2, wf32, stats=True)  # one fused pass for 16 heads (no LN0 in memory), else LN0 + FMA GEMM
+            lg32, pst = HK.pair_logits(p2, wf32, stats=pair_stats)  # one fused pass for 16 heads (no LN0 in memory), else LN0 + FMA GEMM
             logits = lg32.view(H * L, L)  # [H, R] fp32, head-major, not overwritten
         else:
             pst, logits = (
@@ -624,25 +678,71 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
         )
         return P, Pt, pst, logits
 
-    # B200, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the
-    # core
-    # (bias_only_dit/cuda/side.py)
+    # B200 / H100, inside a CUDA-graph capture: the pair part on a side stream beside the conditioning / AdaLN / value chain, joined before the
+    # core (bias_only_dit/cuda/side.py)
     from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
-    hs = SD.fork(dev)
-    if hs is not None:
+    if bias_stream is not None:
+        hs = bias_stream
         with SD.on(hs):
             P, Pt, pst, lgt = pair_part()
-    c2 = cond.reshape(M, DC).contiguous()
-    chat = torch.empty(M, DC, device=dev, dtype=BF)
-    cst = torch.empty(M, 2, device=dev)
-    BT.cond_ln_cuda(c2, chat, cst, EPS)
-    G = torch.mm(chat, W["Wn"].t())  # [M, 4D] s1 | sh1 | s2 | sh2
-    Gg = torch.mm(c2, W["Wg"].t())  # [M, 2D] gate1 | gate2
+    else:
+        hs = SD.fork(dev, caps=((9, 0), (10, 0)) if _H100_SIDE else ((10, 0),))
+        if hs is not None:
+            with SD.on(hs):
+                P, Pt, pst, lgt = pair_part()
+    Mc = L if _shared_cond(single, cond) else M
+    shared_c = Mc < M
+    fp8 = _fp8_on(dev, M, DA)
+    f8, f8w = None, None
+    if fp8:
+        from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_train as f8
+
+        f8w = _fp8_weights(W)
+    if cond_prep is not None:
+        c2, chat, cst = cond_prep
+    else:
+        c2 = cond.reshape(Mc, DC).contiguous()
+        chat = torch.empty(Mc, DC, device=dev, dtype=BF)
+        cst = torch.empty(Mc, 2, device=dev)
+        BT.cond_ln_cuda(c2, chat, cst, EPS)
+    G = torch.mm(chat, W["Wn"].t())  # [Mc, 4D] s1 | sh1 | s2 | sh2
+    Gg = torch.mm(c2, W["Wg"].t())  # [Mc, 2D] gate1 | gate2
     xa = torch.empty(M, D, device=dev, dtype=BF)
     xst = torch.empty(M, 2, device=dev)
-    BT.adaln_a_cuda(x, G, W["bs1"], xa, xst, EPS)
-    vg = torch.mm(xa, W["Wvg"].t())  # [M, 2 DA] v | g
+    if pending_res_c is not None:
+        p = pending_res_c
+        if fp8 and shared_c:
+            xa8 = torch.empty(M, D, device=dev, dtype=f8.E4M3)
+            sxa = torch.empty(M, 1, device=dev)
+            BT.res_c_adaln_a_q8_cuda(
+                p["x"], p["y"], p["z"], p["Gg"], p["bg1"], p["bg2"], x,
+                G, W["bs1"], xa, xst, xa8, sxa.view(-1), EPS,
+            )
+            vg = f8.mm(xa8, sxa, f8w["vg"])
+        elif fp8:
+            BT.res_c_adaln_a_cuda(
+                p["x"], p["y"], p["z"], p["Gg"], p["bg1"], p["bg2"], x,
+                G, W["bs1"], xa, xst, EPS,
+            )
+            vg = f8.mm(*f8.q8(xa), f8w["vg"])
+        else:
+            BT.res_c_adaln_a_cuda(
+                p["x"], p["y"], p["z"], p["Gg"], p["bg1"], p["bg2"], x,
+                G, W["bs1"], xa, xst, EPS,
+            )
+            vg = torch.mm(xa, W["Wvg"].t())
+    elif fp8 and shared_c:
+        xa8 = torch.empty(M, D, device=dev, dtype=f8.E4M3)
+        sxa = torch.empty(M, 1, device=dev)
+        BT.adaln_a_q8_cuda(x, G, W["bs1"], xa, xst, xa8, sxa.view(-1), EPS)
+        vg = f8.mm(xa8, sxa, f8w["vg"])
+    elif fp8:
+        BT.adaln_a_cuda(x, G, W["bs1"], xa, xst, EPS)
+        vg = f8.mm(*f8.q8(xa), f8w["vg"])
+    else:
+        BT.adaln_a_cuda(x, G, W["bs1"], xa, xst, EPS)
+        vg = torch.mm(xa, W["Wvg"].t())  # [M, 2 DA] v | g
     if hs is None:
         P, Pt, pst, lgt = pair_part()
     SD.join(dev, hs)
@@ -651,19 +751,47 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
     y = torch.mm(og, W["Wo"].t())
     xt = torch.empty(M, D, device=dev, dtype=BF)
     x1st = torch.empty(M, 2, device=dev)
-    BT.res_adaln_b_cuda(x, y, Gg, W["bg1"], G, W["bs2"], xt, x1st, EPS)  # x1 = x + sigmoid(g1) y is never stored
     ab = torch.empty(M, 4 * D, device=dev, dtype=BF)  # [M, 2 * 2D] a | b
     h = torch.empty(M, 2 * D, device=dev, dtype=BF)
-    if C.h100_enabled(dev):
-        # Hopper: cuBLAS + the SwiGLU row pass (380 us at M = 36864) beats the epilogue kernel that also stores a | b (813 us:
-        # its epilogue serialises behind the stores); same layout of ab, same h
-        torch.mm(xt, W["Wab"].t(), out=ab)
-        C.swiglu_rows(ab, h)
+    if fp8 and shared_c:
+        xt8 = torch.empty(M, D, device=dev, dtype=f8.E4M3)
+        sxt = torch.empty(M, 1, device=dev)
+        BT.res_adaln_b_q8_cuda(x, y, Gg, W["bg1"], G, W["bs2"], xt, x1st, xt8, sxt.view(-1), EPS)
+        f8.mm(xt8, sxt, f8w["ab"], out=ab)
+        h8 = torch.empty(M, 2 * D, device=dev, dtype=f8.E4M3)
+        sh = torch.empty(M, 1, device=dev)
+        BT.swiglu_q8_cuda(ab, h, h8, sh.view(-1))
+        z = f8.mm(h8, sh, f8w["sq"])
+    elif fp8:
+        BT.res_adaln_b_cuda(x, y, Gg, W["bg1"], G, W["bs2"], xt, x1st, EPS)
+        f8.mm(*f8.q8(xt), f8w["ab"], out=ab)
+        h8 = torch.empty(M, 2 * D, device=dev, dtype=f8.E4M3)
+        sh = torch.empty(M, 1, device=dev)
+        BT.swiglu_q8_cuda(ab, h, h8, sh.view(-1))
+        z = f8.mm(h8, sh, f8w["sq"])
     else:
-        _op("swiglu", dev)(xt, W["Wab"], ab, h)  # the SwiGLU in the expand GEMM's epilogue
-    z = torch.mm(h, W["Wsq"].t())
+        BT.res_adaln_b_cuda(x, y, Gg, W["bg1"], G, W["bs2"], xt, x1st, EPS)  # x1 = x + sigmoid(g1) y is never stored
+        if C.h100_enabled(dev):
+            # Hopper: cuBLAS + the SwiGLU row pass (380 us at M = 36864) beats the epilogue kernel that also stores a | b (813 us:
+            # its epilogue serialises behind the stores); same layout of ab, same h
+            torch.mm(xt, W["Wab"].t(), out=ab)
+            C.swiglu_rows(ab, h)
+        else:
+            _op("swiglu", dev)(xt, W["Wab"], ab, h)  # the SwiGLU in the expand GEMM's epilogue
+        z = torch.mm(h, W["Wsq"].t())
     out = torch.empty(M, D, device=dev, dtype=single.dtype)
-    BT.res_c_cuda(x, y, z, Gg, W["bg1"], W["bg2"], out)
+    next_pending = None
+    if defer_res_c:
+        next_pending = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "Gg": Gg,
+            "bg1": W["bg1"],
+            "bg2": W["bg2"],
+        }
+    else:
+        BT.res_c_cuda(x, y, z, Gg, W["bg1"], W["bg2"], out)
     saved = [
         out.view(single.shape),
         chat,
@@ -685,7 +813,8 @@ def _fwd_impl(single, cond, pair, bias, mask, params):
         h,
         z,
     ]
-    return saved if pst is None else [*saved, pst]
+    res = saved if pst is None else [*saved, pst]
+    return (res, next_pending) if defer_res_c else res
 
 
 # the weight gradients leave _bwd as a few buffers (custom-op outputs may not alias each other); _Block.backward hands out views:
@@ -844,16 +973,33 @@ def _dbias_exact(do, v, logits, mask, A, H, L, DA, out):
     gradients is rounding noise, 1e-1..1 off. Here P is re-formed in fp32 from the fp32 ``logits`` [H, L, L] (key mask folded in, as the
     forward's softmax), dP is one batched bf16 GEMM over the heads (do, v are bf16 values: exact products, fp32 accumulation and output),
     D the exact row sum. do, v [A L, DA] (sample-major rows, head-major columns)."""
+    from foldjet_engine.kernels._device import num_sms
+    from foldjet_engine.kernels.bias_only_dit import cuda as C
     from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
 
     dh = DA // H
-    pv = HK.permute_dv(do, v, A, H, L)  # head-major copies of do and v in one kernel
-    if pv is not None:
-        dP = torch.bmm(pv[0], pv[1].transpose(1, 2), out_dtype=F32)  # [H, L, L] fp32, K = (a, d) in both
+    if (
+        L % 64 == 0
+        and L <= 1024
+        and dh in (32, 48, 64)
+        and do.dtype is BF
+        and v.dtype is BF
+        and do.stride(1) == 1
+        and v.stride(1) == 1
+        and (do.stride(0) * 2) % 16 == 0
+        and (v.stride(0) * 2) % 16 == 0
+    ):
+        dP = torch.empty(H, L, L, device=do.device, dtype=F32)
+        idx = do.device.index if do.device.index is not None else torch.cuda.current_device()
+        C.h100_ext().dpb2_f32(do, v, dP, A, H, dh, num_sms(idx))
     else:
-        dof = do.view(A, L, H, dh).permute(2, 1, 0, 3).reshape(H, L, A * dh)
-        vf = v.view(A, L, H, dh).permute(2, 0, 3, 1).reshape(H, A * dh, L)
-        dP = torch.bmm(dof, vf, out_dtype=F32)  # [H, L, L] fp32
+        pv = HK.permute_dv(do, v, A, H, L)  # head-major copies of do and v in one kernel
+        if pv is not None:
+            dP = torch.bmm(pv[0], pv[1].transpose(1, 2), out_dtype=F32)  # [H, L, L] fp32, K = (a, d) in both
+        else:
+            dof = do.view(A, L, H, dh).permute(2, 1, 0, 3).reshape(H, L, A * dh)
+            vf = v.view(A, L, H, dh).permute(2, 0, 3, 1).reshape(H, A * dh, L)
+            dP = torch.bmm(dof, vf, out_dtype=F32)  # [H, L, L] fp32
     if HK.dbias_rows(logits, dP, out, mask):  # one pass: P from the logits, D = sum_j P dP, P o (dP - D) (L = 128 .. 1024)
         return
     lg = logits.view(H, L, L)
@@ -865,7 +1011,21 @@ def _dbias_exact(do, v, logits, mask, A, H, L, DA, out):
     torch.mul(dP, P, out=out.view(H, L, L))  # masked keys have P = 0
 
 
-def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=None):
+def _bwd_impl(
+    single,
+    cond,
+    pair,
+    mask,
+    params,
+    saved,
+    dout,
+    dbias_out,
+    logits=None,
+    *,
+    pre_res_c=None,
+    prev_res_c=None,
+    defer_cond_bwd=False,
+):
     """``_bwd`` (``dbias_out`` None) or ``_bwdh`` (``pair`` None, the bias gradient written into ``dbias_out``)."""
     DC = cond.shape[-1]
     from foldjet_engine.kernels.bias_only_dit import cuda as C
@@ -890,7 +1050,9 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     A, _, L, _ = single.shape
     M, R, dev = A * L, L * L, single.device
     sdt, cdt, f32 = single.dtype, cond.dtype, torch.float32
-    x, c2 = single.reshape(M, D).contiguous(), cond.reshape(M, DC).contiguous()
+    shared_c = _shared_cond(single, cond)
+    Mc = L if shared_c else M
+    x, c2 = single.reshape(M, D).contiguous(), cond.reshape(Mc, DC).contiguous()
     p2 = None if pair is None else pair.reshape(R, dp)
     dout = dout.reshape(M, D).to(sdt).contiguous()
     # the big weight gradients leave cuBLAS in their parameter's dtype (fp32 accumulation either way), one GEMM per group of
@@ -919,19 +1081,69 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
             dbias_out,
         )
     wgrad = lambda n, a, b: torch.mm(a.t(), b, out_dtype=torch.float32) if pdt[n] is torch.float32 else torch.mm(a.t(), b)
-    part = partials(M, 4, dev)  # per-block column sums: bg2 bs2 bg1 bs1
     flat = torch.empty(_flat(H, DC, dp), device=dev, dtype=pdt["attention.ada_ln_in.to_scale.weight"])  # the small gradients (_SMALL)
     norms = torch.empty(_NORMS(DC, dp), device=dev, dtype=pdt["attention.ada_ln_in.ln_cond.weight"])
-    dG = torch.empty(M, 4 * D, device=dev, dtype=BF)
-    dGg = torch.empty(M, 2 * D, device=dev, dtype=BF)
-    dz = torch.empty(M, D, device=dev, dtype=BF)
-    n0 = BT.res_c_bwd_cuda(dout, z, Gg, bg2, dz, dGg, part[0])
+    fp8 = _fp8_on(dev, M, DA)
+    f8, f8w = None, None
+    if fp8:
+        from foldjet_engine.kernels.conditioned_transition.cuda import token_dit_fp8_train as f8
+
+        f8w = _fp8_weights(W)
+    dG = torch.empty(2 * L if shared_c else M, 4 * D, device=dev, dtype=BF)
     dab = torch.empty_like(ab)
-    dh = torch.mm(dz, Wsq)  # [M, 2D]
-    BT.swiglu_bwd_cuda(dh, ab, dab)
-    dWsq = wgrad("transition.squeeze.weight", dz, h)
-    dg_direct = _dg_direct()
-    dxt = torch.mm(dab, Wab, out=dG[:, 3 * D :]) if dg_direct else torch.mm(dab, Wab)  # d shift2 = dxt: straight into dG
+    dg_direct = _dg_direct() and not shared_c
+    if pre_res_c is not None:
+        part = pre_res_c["part"]
+        dGg = pre_res_c["dGg"]
+        dz = pre_res_c["dz"]
+        n0 = pre_res_c["n0"]
+        if fp8 and shared_c:
+            dh = f8.mm(pre_res_c["dz8"], pre_res_c["sdz"], f8w["dsq"])
+            dab8 = torch.empty(M, 4 * D, device=dev, dtype=f8.E4M3)
+            sdab = torch.empty(M, 1, device=dev)
+            BT.swiglu_bwd_q8_cuda(dh, ab, dab, dab8, sdab.view(-1))
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = f8.mm(dab8, sdab, f8w["dab"])
+        elif fp8:
+            dh = f8.mm(*f8.q8(dz), f8w["dsq"])
+            dab8 = torch.empty(M, 4 * D, device=dev, dtype=f8.E4M3)
+            sdab = torch.empty(M, 1, device=dev)
+            BT.swiglu_bwd_q8_cuda(dh, ab, dab, dab8, sdab.view(-1))
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = f8.mm(dab8, sdab, f8w["dab"], out=dG[:, 3 * D :] if dg_direct else None)
+        else:
+            dh = torch.mm(dz, Wsq)
+            BT.swiglu_bwd_cuda(dh, ab, dab)
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = torch.mm(dab, Wab, out=dG[:, 3 * D :]) if dg_direct else torch.mm(dab, Wab)
+    else:
+        part = partials(M, 4, dev)  # per-block column sums: bg2 bs2 bg1 bs1
+        dGg = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=BF)
+        dz = torch.empty(M, D, device=dev, dtype=BF)
+        if fp8 and shared_c:
+            dz8 = torch.empty(M, D, device=dev, dtype=f8.E4M3)
+            sdz = torch.empty(M, 1, device=dev)
+            n0 = BT.res_c_bwd_q8_cuda(dout, z, Gg, bg2, dz, dGg, part[0], dz8, sdz.view(-1))
+            dh = f8.mm(dz8, sdz, f8w["dsq"])
+            dab8 = torch.empty(M, 4 * D, device=dev, dtype=f8.E4M3)
+            sdab = torch.empty(M, 1, device=dev)
+            BT.swiglu_bwd_q8_cuda(dh, ab, dab, dab8, sdab.view(-1))
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = f8.mm(dab8, sdab, f8w["dab"])
+        elif fp8:
+            n0 = BT.res_c_bwd_cuda(dout, z, Gg, bg2, dz, dGg, part[0])
+            dh = f8.mm(*f8.q8(dz), f8w["dsq"])
+            dab8 = torch.empty(M, 4 * D, device=dev, dtype=f8.E4M3)
+            sdab = torch.empty(M, 1, device=dev)
+            BT.swiglu_bwd_q8_cuda(dh, ab, dab, dab8, sdab.view(-1))
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = f8.mm(dab8, sdab, f8w["dab"], out=dG[:, 3 * D :] if dg_direct else None)
+        else:
+            n0 = BT.res_c_bwd_cuda(dout, z, Gg, bg2, dz, dGg, part[0])
+            dh = torch.mm(dz, Wsq)  # [M, 2D]
+            BT.swiglu_bwd_cuda(dh, ab, dab)
+            dWsq = wgrad("transition.squeeze.weight", dz, h)
+            dxt = torch.mm(dab, Wab, out=dG[:, 3 * D :]) if dg_direct else torch.mm(dab, Wab)  # d shift2 = dxt: straight into dG
     dWab = wgrad("transition.expand_a.weight", dab, xt)
     dx1 = torch.empty(M, D, device=dev)
     dy = torch.empty(M, D, device=dev, dtype=BF)
@@ -939,43 +1151,94 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     dog = torch.mm(dy, Wo)
     dWo = wgrad("attention.to_out.weight", dy, og)
     # the bias-only attention's backward
+    exact_db = is_h100(single)  # H100: the bias gradient stays fp32 into the pair-bias backward (``dbias_dtype``)
     dvg = torch.empty(M, 2 * DA, device=dev, dtype=BF)
     do = torch.empty(M, DA, device=dev, dtype=BF)
-    dd = torch.empty(A, H, L, device=dev)
+    dd = torch.empty(0, device=dev) if exact_db else torch.empty(A, H, L, device=dev)
     C.gate_bwd_rows(dog, og, vg[:, DA:], do, dvg[:, DA:], dd, L)
-    exact_db = is_h100(single)  # H100: the bias gradient stays fp32 into the pair-bias backward (``dbias_dtype``)
-    dbias = torch.empty(H * L, L, device=dev, dtype=dbias_dtype(single)) if dbias_out is None else dbias_out.view(H * L, L)
-    _op("pv", dev, H, DA // H)(do, Pt.view(H * L, L), dvg[:, :DA], A)  # dv = P^T do
-    if exact_db:
-        if (
-            logits is None and P.dtype is torch.float32
-        ):  # the pair given: the forward saved its fp32 logits in P's slot (H100 non-hoisted _fwd)
-            logits = P
-        elif logits is None:  # not saved (HK.OPT["logits"] off): re-form them (LN + exact products), as the forward made them
-            from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+    # H100 inside CUDA-graph capture: overlap the entire pair/bias backward chain (_dbias_exact + hoist_bwd_exact)
+    # on a side stream beside pv dV + dxa..unfold (both read do and vg[:, :DA] without conflict).
+    from foldjet_engine.kernels.bias_only_dit.cuda import side as SD
 
-            # p2 is set on this path
-            logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
-        _dbias_exact(do, vg[:, :DA], logits, mask, A, H, L, DA, dbias)
-    else:
-        _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)  # P o (dP - D); masked keys get P = 0
+    dbias = torch.empty(H * L, L, device=dev, dtype=dbias_dtype(single)) if dbias_out is None else dbias_out.view(H * L, L)
+    hs_bwd = SD.fork(dev, caps=((9, 0),)) if (_H100_SIDE and exact_db) else None
+    dpair_s, dwf_s = None, None
+    if hs_bwd is not None:
+        with SD.on(hs_bwd):
+            lg_b = P if (logits is None and P.dtype is torch.float32) else logits
+            if lg_b is None:
+                from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+
+                lg_b, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
+            _dbias_exact(do, vg[:, :DA], lg_b, mask, A, H, L, DA, dbias)
+            if dbias_out is None:
+                wf32_s = (Wb.float() * wp.float()[None, :]).contiguous()
+                dpair_s, dwf_s = hoist_bwd_exact(p2, wf32_s, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
+    _op("pv", dev, H, DA // H)(do, Pt.view(H * L, L), dvg[:, :DA], A)  # dv = P^T do
+    if hs_bwd is None:
+        if exact_db:
+            if (
+                logits is None and P.dtype is torch.float32
+            ):  # the pair given: the forward saved its fp32 logits in P's slot (H100 non-hoisted _fwd)
+                logits = P
+            elif logits is None:  # not saved (HK.OPT["logits"] off): re-form them (LN + exact products), as the forward made them
+                from foldjet_engine.kernels.bias_only_dit.cuda import hoist as HK
+
+                # p2 is set on this path
+                logits, _ = HK.pair_logits(p2, (Wb.float() * wp.float()[None, :]).contiguous())  # pyright: ignore[reportArgumentType]
+            _dbias_exact(do, vg[:, :DA], logits, mask, A, H, L, DA, dbias)
+        else:
+            _op("dpb", dev, H, DA // H)(do, vg[:, :DA], P.view(H * L, L), dd, dbias, A)  # P o (dP - D); masked keys get P = 0
     dxa = torch.mm(dvg, Wvg, out=dG[:, D : 2 * D]) if dg_direct else torch.mm(dvg, Wvg)  # d shift1 = dxa: straight into dG
     dWvg = wgrad("attention.to_value.weight", dvg, xa)
     dx = torch.empty(M, D, device=dev, dtype=sdt)
-    n3 = BT.adaln_a_bwd_cuda(dxa, x, xst, G, bs1, dx1, dx, dG, part[3])
-    dchat = torch.mm(dG, Wn)
-    dWn = torch.mm(dG.t(), chat, out_dtype=f32)
-    dcg = torch.mm(dGg, Wg)
-    dWgg = wgrad("attention.to_scale.weight", dGg, c2)
-    dc = torch.empty(M, DC, device=dev, dtype=cdt)
-    BT.cond_bwd_cuda(dchat, dcg, c2, cst, dc)
+    next_pre_res_c = None
+    if prev_res_c is not None:
+        part_p = partials(M, 4, dev)
+        dGg_p = torch.empty(2 * L if shared_c else M, 2 * D, device=dev, dtype=BF)
+        dz_p = torch.empty(M, D, device=dev, dtype=BF)
+        dz8_p, sdz_p = None, None
+        if fp8 and shared_c:
+            dz8_p = torch.empty(M, D, device=dev, dtype=f8.E4M3)
+            sdz_p = torch.empty(M, 1, device=dev)
+            n3 = BT.adaln_a_res_c_bwd_q8_cuda(
+                dxa, x, xst, G, bs1, dx1, dx, dG, part[3],
+                prev_res_c["z"], prev_res_c["Gg"], prev_res_c["bg2"], dz_p, dGg_p, part_p[0],
+                dz8_p, sdz_p.view(-1),
+            )
+        else:
+            n3 = BT.adaln_a_res_c_bwd_cuda(
+                dxa, x, xst, G, bs1, dx1, dx, dG, part[3],
+                prev_res_c["z"], prev_res_c["Gg"], prev_res_c["bg2"], dz_p, dGg_p, part_p[0],
+            )
+        next_pre_res_c = {"part": part_p, "dGg": dGg_p, "dz": dz_p, "n0": n3, "dz8": dz8_p, "sdz": sdz_p}
+    else:
+        n3 = BT.adaln_a_bwd_cuda(dxa, x, xst, G, bs1, dx1, dx, dG, part[3])
+    if shared_c:
+        dchat2 = torch.mm(dG, Wn, out_dtype=f32)
+        dchat = dchat2[:L] + dchat2[L:]
+        dWn = torch.mm(dG[:L].t(), chat, out_dtype=f32) + torch.mm(dG[L:].t(), chat, out_dtype=f32)
+        dcg2 = torch.mm(dGg, Wg, out_dtype=f32)
+        dcg = dcg2[:L] + dcg2[L:]
+        dWgg_f32 = torch.mm(dGg[:L].t(), c2, out_dtype=f32) + torch.mm(dGg[L:].t(), c2, out_dtype=f32)
+        dWgg = dWgg_f32 if pdt["attention.to_scale.weight"] is f32 else dWgg_f32.to(pdt["attention.to_scale.weight"])
+    else:
+        dchat = torch.mm(dG, Wn)
+        dWn = torch.mm(dG.t(), chat, out_dtype=f32)
+        dcg = torch.mm(dGg, Wg)
+        dWgg = wgrad("attention.to_scale.weight", dGg, c2)
+    dc = None
+    if not defer_cond_bwd:
+        dc = torch.empty(Mc, DC, device=dev, dtype=cdt)
+        BT.cond_bwd_cuda(dchat, dcg, c2, cst, dc)
     pw = torch.empty(192, DC, device=dev)  # cond-LN weight partials, one row per block
     BT.unfold_cuda(dWn, Wraw, w1, w2, flat[: _U(DC)].view(4 * D, DC), pw)
     if dbias_out is not None:  # hoisted: the pair's backward is the hoist's
+        SD.join(dev, hs_bwd)
         BT.finalize_cuda(part, [n0, n12, n12, n3], pw, pw, 0, Wb, wp, flat[_U(DC) :], norms)  # no dWf rows: those jobs write zeros
-        return [
+        res = [
             dx.view(A, 1, L, D),
-            dc.view(A, 1, L, DC),
+            (dchat, dcg) if defer_cond_bwd else dc.view(1 if shared_c else A, 1, L, DC),
             dWvg,
             dWab,
             dWgg,
@@ -984,13 +1247,18 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
             flat,
             norms,
         ]
+        return (res, next_pre_res_c) if prev_res_c is not None else res
     # the pair LayerNorm backward with d LN(pair) = dbias^T Wf, and dWf = dbias LN(pair), in one kernel (LN(pair) rebuilt on chip)
     assert pair is not None  # _bwd: dbias_out None, the pair given
     pwf = torch.empty(BT.partial_rows(M), H, dp, device=dev)  # dWf partials, one per block
     if exact_db:  # fp32 dbias, exact products: d LN = dbias^T Wf, the LN backward rows, dWf = dbias LN (the hoist's backward for one block)
-        wf32 = (Wb.float() * wp.float()[None, :]).contiguous()
-        # p2 is set on the exact_db path
-        dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
+        if hs_bwd is not None:
+            SD.join(dev, hs_bwd)
+            dpair, dwf = dpair_s, dwf_s
+        else:
+            wf32 = (Wb.float() * wp.float()[None, :]).contiguous()
+            # p2 is set on the exact_db path
+            dpair, dwf = hoist_bwd_exact(p2, wf32, dbias.view(H, R), EPS, _hsplit(R), pst)  # pyright: ignore[reportArgumentType]
         pwf[0] = dwf  # one partial row
         nwf = 1
     else:
@@ -1000,7 +1268,7 @@ def _bwd_impl(single, cond, pair, mask, params, saved, dout, dbias_out, logits=N
     BT.finalize_cuda(part, [n0, n12, n12, n3], pw, pwf, nwf, Wb, wp, flat[_U(DC) :], norms)
     return [
         dx.view(A, 1, L, D),
-        dc.view(A, 1, L, DC),
+        dc.view(1 if shared_c else A, 1, L, DC),
         dpair.view(1, L, L, dp),
         dWvg,
         dWab,
@@ -1266,7 +1534,7 @@ class _Block(torch.autograd.Function):
     def forward(ctx, single, cond, pair, mask, *params):
         from foldjet_engine.kernels.bias_only_dit.cuda import h100_enabled
 
-        if h100_enabled(single.device) and cond.stride(0) == 0:
+        if h100_enabled(single.device) and cond.shape[0] > 1 and cond.stride(0) == 0:
             cond = _repeat_shared(cond, single.shape[0])
         out, *saved = _fwd(single, cond, pair, mask, list(params))
         ctx.save_for_backward(single, cond, pair, *params, *saved)
@@ -1790,7 +2058,7 @@ class _BlockH(torch.autograd.Function):
         if not f32:
             from foldjet_engine.kernels.bias_only_dit.cuda import h100_enabled
 
-            if h100_enabled(single.device) and cond.stride(0) == 0:  # an expanded shared cond: materialized by the Hopper kernel
+            if h100_enabled(single.device) and cond.shape[0] > 1 and cond.stride(0) == 0:
                 cond = _repeat_shared(cond, single.shape[0])
         out, *saved = (_fwd32h if f32 else _fwdh)(single, cond, bias, mask, list(params))
         # the H100 bf16 backward re-forms P in fp32 from the (fp32) logits: dbias = P o (dP - D) with the unrounded P (a saved bf16 P loses
@@ -1830,6 +2098,12 @@ def block(module, single, cond, pair, mask=None, bias=None):
     """One BiasOnlyDiTBlock (attention + transition, both residuals) through the fused training path. Call ``serves`` first.
     ``bias``: the block's hoisted pair bias [1, H, L, L] (``pair_bias_all``); ``pair`` is then not read."""
     params = [module.get_parameter(n) for n in NAMES]
+    cond0 = cond
+    if single.dtype is BF and single.shape[0] > 1 and cond.shape[0] == single.shape[0] and cond.stride(0) == 0:
+        from foldjet_engine.kernels.bias_only_dit.cuda import h100_enabled
+
+        if h100_enabled(single.device):
+            cond = cond[:1]  # shared conditioning: run cond GEMMs on L rows, fuse sample sums in row kernels
     if bias is not None:
         return _BlockH.apply(
             single,
@@ -1840,7 +2114,7 @@ def block(module, single, cond, pair, mask=None, bias=None):
             *params,
         )
     # Preserve the caller's edge, including a nonleaf expanded view: substituting cond._base would make autograd.grad(output, cond)
-    # report an unused input. The Function materializes shared rows and returns a gradient with the original input shape.
+    # report an unused input.
     fn = _Block32 if single.dtype is F32 else _Block
     out = fn.apply(single, cond, pair.contiguous(), mask, *params)
     if single.dtype is not F32:
@@ -1851,8 +2125,217 @@ def block(module, single, cond, pair, mask=None, bias=None):
                 _native_caller_hooks,
             )
 
-            _native_caller_hooks(single, cond, pair, *module.parameters(), force=True)
+            _native_caller_hooks(single, cond0, pair, *module.parameters(), force=True)
     return out
 
 
-__all__ = ["NAMES", "PAIR_PARAMS", "block", "serves"]
+def serves_stack(blocks, single, cond, pair, mask=None) -> bool:
+    """True when ``stack()`` serves a multi-block H100 bf16 bias-only training stack with boundary fusion + hoisted pair bias."""
+    if not TRAIN_CHAIN or len(blocks) < 2 or pair is None or not single.is_cuda or single.dtype is not BF:
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    from foldjet_engine.kernels.bias_only_dit.cuda import h100_enabled
+    from foldjet_engine.kernels.integrations import bias_only_dit_hoist
+
+    if not h100_enabled(single.device):
+        return False
+    if not bias_only_dit_hoist.serves("miniworld", [b.attention for b in blocks], pair):
+        return False
+    return all(serves(b, single, cond, pair, mask) for b in blocks)
+
+
+class _Stack(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, single, cond, pair, mask, n_blocks, *all_params):
+        from foldjet_engine.kernels.bias_only_dit.cuda.train import ext as bo_ext
+
+        BT = bo_ext()
+        npar = len(NAMES)
+        A, _, L, _ = single.shape
+        DC = cond.shape[-1]
+        dp = pair.shape[-1]
+        dev = single.device
+        Mc = L if _shared_cond(single, cond) else A * L
+        H = all_params[NAMES.index("attention.to_bias.weight")].shape[0]
+
+        c2 = cond.reshape(Mc, DC).contiguous()
+        chat = torch.empty(Mc, DC, device=dev, dtype=BF)
+        cst = torch.empty(Mc, 2, device=dev)
+        BT.cond_ln_cuda(c2, chat, cst, EPS)
+        cond_prep = (c2, chat, cst)
+
+        # Each block runs its own fused TC logits_tc_k + softmax_t overlapped on a side stream (85 us/block hidden
+        # behind G + Gg + res_c_adaln_a + Wvg, avoiding the 517 us FMA _hoist_fwd stall on Block 0), while saving
+        # exact fp32 logits in slot 7 so backward still runs ONE hoisted hoist_bwd_exact across all n_blocks.
+        cur = single
+        pending = None
+        block_inputs = []
+        block_saved = []
+        for i in range(n_blocks):
+            pi = list(all_params[i * npar : (i + 1) * npar])
+            block_inputs.append(cur)
+            if i < n_blocks - 1:
+                res, pending = _fwd_impl(
+                    cur, cond, pair, None, mask, pi,
+                    cond_prep=cond_prep, pending_res_c=pending, defer_res_c=True,
+                    pair_stats=False,
+                )
+            else:
+                res = _fwd_impl(
+                    cur, cond, pair, None, mask, pi,
+                    cond_prep=cond_prep, pending_res_c=pending, defer_res_c=False,
+                    pair_stats=False,
+                )
+            cur = res[0]
+            block_saved.append(res[1:])
+        nsaved = len(block_saved[0])
+        flat_saved = [t for s in block_saved for t in s]
+        ctx.save_for_backward(cond, pair, c2, cst, *block_inputs, *all_params, *flat_saved)
+        ctx.meta = (mask, n_blocks, npar, nsaved, H, dp)
+        return cur
+
+    @staticmethod
+    def backward(ctx, dout):
+        from foldjet_engine.kernels.bias_only_dit.cuda.train import ext as bo_ext
+
+        mask, n_blocks, npar, nsaved, H, dp = ctx.meta
+        vals = ctx.saved_tensors
+        cond, pair, c2, cst = vals[:4]
+        off = 4
+        block_inputs = vals[off : off + n_blocks]
+        off += n_blocks
+        all_params = vals[off : off + n_blocks * npar]
+        off += n_blocks * npar
+        flat_saved = vals[off:]
+
+        BT = bo_ext()
+        _A, _, L, _ = block_inputs[0].shape
+        DC = cond.shape[-1]
+        R = L * L
+        dev = cond.device
+        shared_c = _shared_cond(block_inputs[0], cond)
+
+        # Saved indices in bias_only_dit_train._fwd_impl (pair_stats=False):
+        # 0:chat, 1:cst, 2:G, 3:Gg, 4:xst, 5:xa, 6:vg, 7:lgt(fp32), 8:Pt, 9:og, 10:y, 11:x1st, 12:xt, 13:ab, 14:h, 15:z
+        IDX_GG = 3
+        IDX_Z = 15
+        idx_bg2 = NAMES.index("transition.to_scale.bias")
+        idx_lnp = NAMES.index("attention.ln_pair.weight")
+        idx_tob = NAMES.index("attention.to_bias.weight")
+
+        dball = torch.empty(n_blocks, H, R, device=dev, dtype=F32)
+        all_param_grads: list[list[torch.Tensor | None]] = [[] for _ in range(n_blocks)]
+        cur_dout = dout.contiguous()
+        pre_res_c = None
+        dchat_acc = None
+        dcg_acc = None
+        dc_acc = None
+
+        for i in range(n_blocks - 1, -1, -1):
+            pi = list(all_params[i * npar : (i + 1) * npar])
+            si = list(flat_saved[i * nsaved : (i + 1) * nsaved])
+            prev_res_c = None
+            if i > 0:
+                s_prev = flat_saved[(i - 1) * nsaved : i * nsaved]
+                p_prev = all_params[(i - 1) * npar : i * npar]
+                bg2_prev = p_prev[idx_bg2]
+                if bg2_prev.dtype is not F32:
+                    bg2_prev = bg2_prev.detach().float().contiguous()
+                prev_res_c = {
+                    "z": s_prev[IDX_Z],
+                    "Gg": s_prev[IDX_GG],
+                    "bg2": bg2_prev,
+                }
+            out_bwd = _bwd_impl(
+                block_inputs[i],
+                cond,
+                None,
+                mask,
+                pi,
+                si,
+                cur_dout,
+                dball[i],
+                None,
+                pre_res_c=pre_res_c,
+                prev_res_c=prev_res_c,
+                defer_cond_bwd=shared_c,
+            )
+            if prev_res_c is not None:
+                res, pre_res_c = out_bwd
+            else:
+                res, pre_res_c = out_bwd, None
+            cur_dout, dc_i, bufs = res[0], res[1], res[2:]
+            if shared_c:
+                dch_i, dcg_i = dc_i
+                if dchat_acc is None:
+                    dchat_acc, dcg_acc = dch_i, dcg_i
+                else:
+                    dchat_acc.add_(dch_i)
+                    dcg_acc.add_(dcg_i)
+            else:
+                if dc_acc is None:
+                    dc_acc = dc_i
+                else:
+                    dc_acc.add_(dc_i)
+            all_param_grads[i] = _split_grads(bufs, pi, skip=PAIR_PARAMS)
+
+        if shared_c:
+            assert dchat_acc is not None and dcg_acc is not None
+            dc_acc = torch.empty(L, DC, device=dev, dtype=cond.dtype)
+            BT.cond_bwd_cuda(dchat_acc, dcg_acc, c2, cst, dc_acc)
+            dc_acc = dc_acc.view(1, 1, L, DC)
+
+        # One hoisted pair backward across all n_blocks (vectorized wf_all build & dwf unfold)
+        wb_all = torch.stack([all_params[i * npar + idx_tob].detach().float() for i in range(n_blocks)], 0)
+        wp_all = torch.stack([all_params[i * npar + idx_lnp].detach().float() for i in range(n_blocks)], 0)
+        wf_all = (wb_all * wp_all[:, None, :]).reshape(n_blocks * H, dp).contiguous()
+        p2 = pair.reshape(R, dp).contiguous()
+        dpair, dwf_all = hoist_bwd_exact(p2, wf_all, dball.view(n_blocks * H, R), EPS, _hsplit(R))
+        dwf_b = dwf_all.view(n_blocks, H, dp)
+        dlnp_all = (dwf_b * wb_all).sum(1)
+        dtob_all = dwf_b * wp_all[:, None, :]
+        lnp_dt = all_params[idx_lnp].dtype
+        tob_dt = all_params[idx_tob].dtype
+        if dlnp_all.dtype != lnp_dt:
+            dlnp_all = dlnp_all.to(lnp_dt)
+        if dtob_all.dtype != tob_dt:
+            dtob_all = dtob_all.to(tob_dt)
+        dlnp_list = dlnp_all.unbind(0)
+        dtob_list = dtob_all.unbind(0)
+        for i in range(n_blocks):
+            all_param_grads[i][idx_lnp] = dlnp_list[i]
+            all_param_grads[i][idx_tob] = dtob_list[i]
+
+        from foldjet_engine.kernels.integrations.token_dit_train import _activate_native_caller
+
+        _activate_native_caller(force=True)
+        flat_pg = [
+            g if ctx.needs_input_grad[5 + i * npar + j] else None
+            for i in range(n_blocks)
+            for j, g in enumerate(all_param_grads[i])
+        ]
+        return (
+            cur_dout,
+            dc_acc,
+            dpair.view(1, L, L, dp),
+            None,
+            None,
+            *flat_pg,
+        )
+
+
+def stack(blocks, single, cond, pair, mask=None):
+    """Run ``blocks`` through the fused multi-block H100 bf16 bias-only training stack."""
+    all_params = [b.get_parameter(n) for b in blocks for n in NAMES]
+    cond0 = cond
+    if single.shape[0] > 1 and cond.shape[0] == single.shape[0] and cond.stride(0) == 0:
+        cond = cond[:1]
+    out = _Stack.apply(single, cond, pair.contiguous(), mask, len(blocks), *all_params)
+    from foldjet_engine.kernels.integrations.token_dit_train import _native_caller_hooks
+
+    _native_caller_hooks(single, cond0, pair, *(p for b in blocks for p in b.parameters()), force=True)
+    return out
+
+
+__all__ = ["NAMES", "PAIR_PARAMS", "block", "serves", "serves_stack", "stack"]

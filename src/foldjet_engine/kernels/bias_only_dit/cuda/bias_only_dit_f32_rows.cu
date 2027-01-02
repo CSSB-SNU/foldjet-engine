@@ -936,9 +936,12 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
   }
   if (threadIdx.x < 16) { double sacc = 0.0; for (int c = 0; c < CP; ++c) sacc += (double)WF[threadIdx.x * CP + c]; wsum_[threadIdx.x] = (float)sacc; }
   __syncthreads();
-  float wsum[16];
+  float wsum4[NT][2];
 #pragma unroll
-  for (int h = 0; h < 16; ++h) wsum[h] = wsum_[h];
+  for (int t = 0; t < NT; ++t) {
+    wsum4[t][0] = wsum_[8 * t + 2 * q];
+    wsum4[t][1] = wsum_[8 * t + 2 * q + 1];
+  }
   for (long rb = wid * 16; rb < R; rb += nw * 16) {
     const XT* zr[2] = {Z + (rb + g) * CP + 8 * q, Z + (rb + g + 8) * CP + 8 * q};
     Chunk8<XT> u[2][HOLD ? NC : 1];
@@ -1024,9 +1027,8 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
         for (int t = 0; t < NT; ++t)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
-            const int h = 8 * t + 2 * q + e;
-            acc[t][e] = rs[0] * (acc[t][e] - mean[0] * wsum[h]);
-            acc[t][2 + e] = rs[1] * (acc[t][2 + e] - mean[1] * wsum[h]);
+            acc[t][e] = rs[0] * (acc[t][e] - mean[0] * wsum4[t][e]);
+            acc[t][2 + e] = rs[1] * (acc[t][2 + e] - mean[1] * wsum4[t][e]);
           }
       }
     }
@@ -1042,46 +1044,29 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
         c0.get(v0); c1.get(v1);
       }
 #pragma unroll
-      for (int sp = 0; sp < 2; ++sp) {
-        // two k-steps at once: 4 independent product chains (2 head tiles x 2 k-steps)
-        // in flight: the mma results are not waited for before the next chain issues
-        uint32_t ah[2][4], al[2][4];
+      for (int s = 0; s < 4; ++s) {
+        uint32_t ah[4], al[4];
+        const float v[4] = {(v0[2 * s] - mean[0]) * rs[0], (v1[2 * s] - mean[1]) * rs[1],
+                            (v0[2 * s + 1] - mean[0]) * rs[0], (v1[2 * s + 1] - mean[1]) * rs[1]};
+        split_a<3>(v, ah, al);
+        uint4 b[NT];
 #pragma unroll
-        for (int u2 = 0; u2 < 2; ++u2) {
-          const int s = 2 * sp + u2;
-          const float v[4] = {(v0[2 * s] - mean[0]) * rs[0], (v1[2 * s] - mean[1]) * rs[1],
-                              (v0[2 * s + 1] - mean[0]) * rs[0], (v1[2 * s + 1] - mean[1]) * rs[1]};
-          split_a<3>(v, ah[u2], al[u2]);
-        }
-        uint4 b[2][NT];
+        for (int t = 0; t < NT; ++t)
+          asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[t].x), "=r"(b[t].y), "=r"(b[t].z), "=r"(b[t].w)
+                       : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&bw[4 * j + s][t][lane]))));
+        float d[NT][4];
 #pragma unroll
-        for (int u2 = 0; u2 < 2; ++u2)
-#pragma unroll
-          for (int t = 0; t < NT; ++t)   // read where it is used (volatile): hoisted, the weight
-                                         // fragments of a row tile spilled at 256 channels
-            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(b[u2][t].x), "=r"(b[u2][t].y), "=r"(b[u2][t].z), "=r"(b[u2][t].w)
-                         : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&bw[4 * j + 2 * sp + u2][t][lane]))));
-        // the four split products of a k-step (smallest first) form a fresh partial d, added to the running sum in IEEE fp32 (round to
-        // nearest): the tensor core's own accumulation truncates, and over 32 k-steps that bias was 2-3x the FMA path's error
-        float d[2][NT][4];
-#pragma unroll
-        for (int u2 = 0; u2 < 2; ++u2)
-#pragma unroll
-          for (int t = 0; t < NT; ++t) d[u2][t][0] = d[u2][t][1] = d[u2][t][2] = d[u2][t][3] = 0.f;
+        for (int t = 0; t < NT; ++t) d[t][0] = d[t][1] = d[t][2] = d[t][3] = 0.f;
 #pragma unroll
         for (int pr = 0; pr < 4; ++pr)
 #pragma unroll
-          for (int u2 = 0; u2 < 2; ++u2)
+          for (int t = 0; t < NT; ++t) {
+            const uint32_t* a = (pr & 1) ? ah : al;
+            const uint32_t b0 = (pr >> 1) ? b[t].x : b[t].z, b1 = (pr >> 1) ? b[t].y : b[t].w;
+            mma_tf32(d[t], a[0], a[1], a[2], a[3], b0, b1);
+          }
 #pragma unroll
-            for (int t = 0; t < NT; ++t) {
-              const uint32_t* a = (pr & 1) ? ah[u2] : al[u2];
-              const uint32_t b0 = (pr >> 1) ? b[u2][t].x : b[u2][t].z, b1 = (pr >> 1) ? b[u2][t].y : b[u2][t].w;
-              mma_tf32(d[u2][t], a[0], a[1], a[2], a[3], b0, b1);
-            }
-#pragma unroll
-        for (int u2 = 0; u2 < 2; ++u2)
-#pragma unroll
-          for (int t = 0; t < NT; ++t) { acc[t][0] += d[u2][t][0]; acc[t][1] += d[u2][t][1]; acc[t][2] += d[u2][t][2]; acc[t][3] += d[u2][t][3]; }
+        for (int t = 0; t < NT; ++t) { acc[t][0] += d[t][0]; acc[t][1] += d[t][1]; acc[t][2] += d[t][2]; acc[t][3] += d[t][3]; }
       }
     }
     }
@@ -1107,10 +1092,10 @@ __global__ void __launch_bounds__(256, MB) logits_tc_k(const XT* __restrict__ Z,
 // a warp halve, so twice the warps fit an SM. Pairs deal themselves tiles round robin (fixed order, no atomics: bitwise repeatable). PART
 // [warps, 16, CP / 2]: per-warp dW' of its channel half (the caller sums the pairs' partials per
 // half, in a fixed order). The row statistics are recomputed (two exact passes over the row).
-template <int CP, typename XT, typename OT, int MB>
+template <int CP, typename XT, typename OT, int MB, bool HAS_PST = false>
 __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__ X, const float* __restrict__ DB, long dbs, const float* __restrict__ WF,
-    OT* __restrict__ DX, float* __restrict__ PART, long R, float eps) {
-  constexpr int CH = CP / 2, NT = CP / 8, NTH = CH / 8, PITCH = CH + 8, PITCHO = CH + 8, DBP = 24;
+    const float2* __restrict__ PST, OT* __restrict__ DX, float* __restrict__ PART, long R, float eps) {
+  constexpr int CH = CP / 2, NT = CP / 8, NTH = CH / 8, PITCH = CH + 8, PITCHO = CH + 8, DBP = 20;
   extern __shared__ __align__(16) uint8_t bsm_[];
   uint4 (*bw)[NT][32] = reinterpret_cast<uint4 (*)[NT][32]>(bsm_);
   __shared__ float red[4][2][4][2][16];   // [pair][half][quantity][tile parity][row of the tile]
@@ -1118,7 +1103,7 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
   float* ys = reinterpret_cast<float*>(bsm_ + 2 * NT * 32 * 16) + wb * 16 * PITCH;
   OT* dxs = reinterpret_cast<OT*>(bsm_ + 2 * NT * 32 * 16 + 8 * 16 * PITCH * 4) + wb * 16 * PITCHO;   // the d pair tile, staged for coalesced stores
   float* dbt = reinterpret_cast<float*>(bsm_ + 2 * NT * 32 * 16 + 8 * 16 * PITCH * 4 + 8 * 16 * PITCHO * (int)sizeof(OT)) + wb * 16 * DBP;   // dbias [16 heads][16 rows] of the tile
-  const long wid = (long)blockIdx.x * WPB + wb, pid = (long)blockIdx.x * 4 + pr, npairs = (long)gridDim.x * 4;
+  const long pid = (long)blockIdx.x * 4 + pr, npairs = (long)gridDim.x * 4;
   const int cb = half * CH;
   for (int i = threadIdx.x; i < 2 * NT * 32; i += blockDim.x) {
     const int l = i % 32, nt = (i / 32) % NT, ks = i / (32 * NT), h0 = 8 * ks + l % 4, col = 8 * nt + l / 4;
@@ -1156,20 +1141,18 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
       const float v[4] = {dbt[(8 * ks + q) * DBP + g], dbt[(8 * ks + q) * DBP + g + 8], dbt[(8 * ks + q + 4) * DBP + g], dbt[(8 * ks + q + 4) * DBP + g + 8]};
       split_a<3>(v, ah[ks], al[ks]);
     }
-    // this warp's channel half of the 16 rows, coalesced 16-byte loads,
-    // converted to fp32 into its shared tile (the same tile later holds Y)
+    // this warp's channel half of the 16 rows, coalesced loads into its shared tile (0 SMEM bank conflicts: 4-float stores across 8 lanes = 32 banks)
     {
-      constexpr int E = 16 / (int)sizeof(XT), VPR = CH / E;
+      constexpr int E = 4, VPR = CH / E;
 #pragma unroll
       for (int i = lane; i < 16 * VPR; i += 32) {
         const int row = i / VPR, vc = i % VPR;
         const XT* src = X + (rb + row) * CP + cb + vc * E;
         float* dst = ys + row * PITCH + vc * E;
         if constexpr (sizeof(XT) == 2) {
-          const uint4 u = *reinterpret_cast<const uint4*>(src);
-          const uint32_t w[4] = {u.x, u.y, u.z, u.w};
-          *reinterpret_cast<float4*>(dst) = make_float4(__uint_as_float(w[0] << 16), __uint_as_float(w[0] & 0xffff0000u), __uint_as_float(w[1] << 16), __uint_as_float(w[1] & 0xffff0000u));
-          *reinterpret_cast<float4*>(dst + 4) = make_float4(__uint_as_float(w[2] << 16), __uint_as_float(w[2] & 0xffff0000u), __uint_as_float(w[3] << 16), __uint_as_float(w[3] & 0xffff0000u));
+          const uint2 u = *reinterpret_cast<const uint2*>(src);
+          *reinterpret_cast<float4*>(dst) = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                                                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
         } else {
           *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
         }
@@ -1180,29 +1163,35 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
       const float2 f = *reinterpret_cast<const float2*>(ys + (g + 8 * hr) * PITCH + 8 * nt + 2 * q);
       a = f.x; b = f.y;
     };
-    float mean[2], rs[2], z[2] = {0.f, 0.f};
+    float mean[2], rs[2];
+    if constexpr (HAS_PST) {
+      const float2 st0 = PST[rb + g], st1 = PST[rb + g + 8];
+      mean[0] = st0.x; rs[0] = st0.y; mean[1] = st1.x; rs[1] = st1.y;
+    } else {
+      float z[2] = {0.f, 0.f};
 #pragma unroll
-    for (int hr = 0; hr < 2; ++hr) {
-      float s = 0.f;
+      for (int hr = 0; hr < 2; ++hr) {
+        float s = 0.f;
 #pragma unroll
-      for (int nt = 0; nt < NTH; ++nt) { float a, b; ld2(hr, nt, a, b); s += a + b; }
-      s += __shfl_xor_sync(0xffffffffu, s, 1); s += __shfl_xor_sync(0xffffffffu, s, 2);
-      mean[hr] = s;
+        for (int nt = 0; nt < NTH; ++nt) { float a, b; ld2(hr, nt, a, b); s += a + b; }
+        s += __shfl_xor_sync(0xffffffffu, s, 1); s += __shfl_xor_sync(0xffffffffu, s, 2);
+        mean[hr] = s;
+      }
+      xchg2(mean, z, 0, par, false);
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) mean[hr] *= 1.f / CP;
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) {
+        float s2 = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < NTH; ++nt) { float a, b; ld2(hr, nt, a, b); a -= mean[hr]; b -= mean[hr]; s2 += a * a + b * b; }
+        s2 += __shfl_xor_sync(0xffffffffu, s2, 1); s2 += __shfl_xor_sync(0xffffffffu, s2, 2);
+        rs[hr] = s2;
+      }
+      xchg2(rs, z, 1, par, false);
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) rs[hr] = rsqrtf(rs[hr] * (1.f / CP) + eps);
     }
-    xchg2(mean, z, 0, par, false);
-#pragma unroll
-    for (int hr = 0; hr < 2; ++hr) mean[hr] *= 1.f / CP;
-#pragma unroll
-    for (int hr = 0; hr < 2; ++hr) {
-      float s2 = 0.f;
-#pragma unroll
-      for (int nt = 0; nt < NTH; ++nt) { float a, b; ld2(hr, nt, a, b); a -= mean[hr]; b -= mean[hr]; s2 += a * a + b * b; }
-      s2 += __shfl_xor_sync(0xffffffffu, s2, 1); s2 += __shfl_xor_sync(0xffffffffu, s2, 2);
-      rs[hr] = s2;
-    }
-    xchg2(rs, z, 1, par, false);
-#pragma unroll
-    for (int hr = 0; hr < 2; ++hr) rs[hr] = rsqrtf(rs[hr] * (1.f / CP) + eps);
     // d LN0 of the n-tiles nt0, nt0 + 1 of this half (4 values each: rows g, g +
     // 8, channels 8 nt + 2 q + {0, 1}); 4 independent product chains in flight
     float cs[NTH][4];
@@ -1317,12 +1306,26 @@ __global__ void __launch_bounds__(256, MB) hoist_bwd_tc_k(const XT* __restrict__
     }
     __syncwarp();
   }
+  __syncthreads();
+  // Reduce the 4 warp-pairs of this CTA in SMEM (reusing ys) into one [16, CP] block partial
+  float* rbuf = reinterpret_cast<float*>(bsm_ + 2 * NT * 32 * 16);
 #pragma unroll
   for (int nt = 0; nt < NTH; ++nt) {
-    float* p0 = PART + ((wid * 16 + g) * CH + 8 * nt + 2 * q);
-    float* p1 = PART + ((wid * 16 + g + 8) * CH + 8 * nt + 2 * q);
-    *reinterpret_cast<float2*>(p0) = make_float2(acc[nt][0], acc[nt][1]);
-    *reinterpret_cast<float2*>(p1) = make_float2(acc[nt][2], acc[nt][3]);
+    *reinterpret_cast<float2*>(rbuf + (wb * 16 + g) * CH + 8 * nt + 2 * q) = make_float2(acc[nt][0], acc[nt][1]);
+    *reinterpret_cast<float2*>(rbuf + (wb * 16 + g + 8) * CH + 8 * nt + 2 * q) = make_float2(acc[nt][2], acc[nt][3]);
+  }
+  __syncthreads();
+  constexpr int V4S = 16 * (CP / 4);
+  for (int i = threadIdx.x; i < V4S; i += blockDim.x) {
+    const int h = i / (CP / 4), c = (i % (CP / 4)) * 4;
+    const int hf = c >= CH ? 1 : 0, cl = c - hf * CH;
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float4 v = *reinterpret_cast<const float4*>(rbuf + ((2 * p + hf) * 16 + h) * CH + cl);
+      s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+    }
+    *reinterpret_cast<float4*>(PART + ((long)blockIdx.x * 16 + h) * CP + c) = s;
   }
 }
 
@@ -1928,35 +1931,39 @@ void logits_tc(at::Tensor z, at::Tensor wf, at::Tensor lg, double eps, int64_t m
 }
 
 // the TF32-split hoist backward of one block (16 heads), see hoist_bwd_tc_k: x [R, CP] bf16 / fp32, dbias [16,
-// R] (row stride dbs), W' [16, CP] fp32 -> dx (x's dtype), PART [>= warps, 16, CP]; returns the warps used
-template <int CP, typename XT, int MB> int64_t hoist_bwd_tc_launch(const at::Tensor& x, const at::Tensor& db, const at::Tensor& wf, at::Tensor& dx, at::Tensor& part, double eps) {
+// R] (row stride dbs), W' [16, CP] fp32 -> dx (x's dtype), PART [>= blocks, 16, CP]; returns the blocks used
+template <int CP, typename XT, int MB, bool HAS_PST> int64_t hoist_bwd_tc_launch(const at::Tensor& x, const at::Tensor& db, const at::Tensor& wf, const float2* pst, at::Tensor& dx, at::Tensor& part, double eps) {
   const int64_t R = x.size(0);
-  constexpr size_t smem = (size_t)2 * (CP / 8) * 32 * 16 + (size_t)8 * 16 * (CP / 2 + 8) * 4 + (size_t)8 * 16 * (CP / 2 + 8) * sizeof(XT) + (size_t)8 * 16 * 24 * 4;
-  static bool attr = cudaFuncSetAttribute(hoist_bwd_tc_k<CP, XT, XT, MB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
+  constexpr size_t smem = (size_t)2 * (CP / 8) * 32 * 16 + (size_t)8 * 16 * (CP / 2 + 8) * 4 + (size_t)8 * 16 * (CP / 2 + 8) * sizeof(XT) + (size_t)8 * 16 * 20 * 4;
+  static bool attr = cudaFuncSetAttribute(hoist_bwd_tc_k<CP, XT, XT, MB, HAS_PST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess;
   TORCH_CHECK(attr, "hoist_bwd_tc: shared memory attribute");
   int per = 1;
-  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hoist_bwd_tc_k<CP, XT, XT, MB>, 256, smem);
+  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hoist_bwd_tc_k<CP, XT, XT, MB, HAS_PST>, 256, smem);
   const int64_t g = std::max<int64_t>(1, std::min<int64_t>((R / 16 + 3) / 4, (int64_t)std::max(per, 1) * nsm()));
-  TORCH_CHECK(part.numel() >= g * WPB * 16 * (CP / 2), "hoist_bwd_tc: partials [warps, 16, width / 2]");
-  hoist_bwd_tc_k<CP, XT, XT, MB><<<(unsigned)g, 256, smem, S()>>>(reinterpret_cast<const XT*>(x.data_ptr()), db.data_ptr<float>(), db.stride(0), wf.data_ptr<float>(),
-      reinterpret_cast<XT*>(dx.data_ptr()), part.data_ptr<float>(), R, (float)eps);
-  return g * WPB;
+  TORCH_CHECK(part.numel() >= g * 16 * CP, "hoist_bwd_tc: partials [blocks, 16, width]");
+  hoist_bwd_tc_k<CP, XT, XT, MB, HAS_PST><<<(unsigned)g, 256, smem, S()>>>(reinterpret_cast<const XT*>(x.data_ptr()), db.data_ptr<float>(), db.stride(0), wf.data_ptr<float>(),
+      pst, reinterpret_cast<XT*>(dx.data_ptr()), part.data_ptr<float>(), R, (float)eps);
+  return g;
 }
-int64_t hoist_bwd_tc(at::Tensor x, at::Tensor db, at::Tensor wf, at::Tensor dx, at::Tensor part, double eps, int64_t mb) {
+int64_t hoist_bwd_tc(at::Tensor x, at::Tensor db, at::Tensor wf, at::Tensor dx, at::Tensor part, double eps, int64_t mb, at::Tensor pst) {
   f32c(db, "dbias"); f32c(wf, "Wf"); f32c(part, "partials");
   const int64_t R = x.size(0), cp = x.size(1);
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 && (cp == 128 || cp == 256) && R % 16 == 0 && (x.scalar_type() == at::kFloat || x.scalar_type() == at::kBFloat16) &&
               dx.is_contiguous() && dx.scalar_type() == x.scalar_type() && dx.sizes() == x.sizes() && db.dim() == 2 && db.size(0) == 16 && db.size(1) == R && db.stride(1) == 1 &&
               wf.dim() == 2 && wf.size(0) == 16 && wf.size(1) == cp, "hoist_bwd_tc: x / dx [R, 128 | 256] bf16 / fp32, dbias [16, R] fp32, Wf [16, width] fp32");
+  TORCH_CHECK(pst.numel() == 0 || (pst.is_cuda() && pst.is_contiguous() && pst.scalar_type() == at::kFloat && pst.numel() == 2 * R), "hoist_bwd_tc: pst float [R, 2] or empty");
+  const float2* ps = pst.numel() == 0 ? nullptr : reinterpret_cast<const float2*>(pst.data_ptr());
+  const bool hp = ps != nullptr;
   const at::cuda::CUDAGuard gd(x.device());
   const bool b = x.scalar_type() == at::kBFloat16;
-  int64_t w;
-#define HBT(CPV, MBV) (b ? hoist_bwd_tc_launch<CPV, __nv_bfloat16, MBV>(x, db, wf, dx, part, eps) : hoist_bwd_tc_launch<CPV, float, MBV>(x, db, wf, dx, part, eps))
-  if (cp == 128) w = mb == 3 ? HBT(128, 3) : HBT(128, 2);
-  else w = mb == 1 ? HBT(256, 1) : HBT(256, 2);
+  int64_t g;
+#define HBT(CPV, MBV) (hp ? (b ? hoist_bwd_tc_launch<CPV, __nv_bfloat16, MBV, true>(x, db, wf, ps, dx, part, eps) : hoist_bwd_tc_launch<CPV, float, MBV, true>(x, db, wf, ps, dx, part, eps)) \
+                          : (b ? hoist_bwd_tc_launch<CPV, __nv_bfloat16, MBV, false>(x, db, wf, ps, dx, part, eps) : hoist_bwd_tc_launch<CPV, float, MBV, false>(x, db, wf, ps, dx, part, eps)))
+  if (cp == 128) g = mb == 3 ? HBT(128, 3) : HBT(128, 2);
+  else g = mb == 1 ? HBT(256, 1) : HBT(256, 2);
 #undef HBT
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return w;
+  return g;
 }
 
 // the token DiT's pair bias: out [nh, L L] with the key columns permuted (``perm``) and -inf on masked keys, one pass of the pair
@@ -2058,7 +2065,7 @@ std::vector<std::tuple<std::string, int64_t, int64_t>> func_attrs() {
   FA(pair_bias_tc_k<16, 3, 256>); FA(pair_bias_tc_k<24, 3, 256>); FA(pair_bias_bwd_tc_k<12, 1, 256>); FA(pair_bias_bwd_tc_k<16, 1, 256>);
   FA((logits_tc_k<128, float, 2>)); FA((logits_tc_k<128, __nv_bfloat16, 2>)); FA((logits_tc_k<256, float, 2>)); FA((logits_tc_k<256, __nv_bfloat16, 2>));
   FA((logits_tc_k<256, float, 1>)); FA((logits_tc_k<256, __nv_bfloat16, 1>));
-  FA((hoist_bwd_tc_k<128, float, float, 2>)); FA((hoist_bwd_tc_k<128, __nv_bfloat16, __nv_bfloat16, 2>)); FA((hoist_bwd_tc_k<256, float, float, 2>)); FA((hoist_bwd_tc_k<256, __nv_bfloat16, __nv_bfloat16, 2>));
+  FA((hoist_bwd_tc_k<128, float, float, 2, true>)); FA((hoist_bwd_tc_k<128, __nv_bfloat16, __nv_bfloat16, 2, true>)); FA((hoist_bwd_tc_k<128, __nv_bfloat16, __nv_bfloat16, 2, false>)); FA((hoist_bwd_tc_k<256, __nv_bfloat16, __nv_bfloat16, 2, true>));
   FA(pair_bias_bwd_tc_k<24, 1, 256>); FA(pair_bias_bwd_tc_k<12, 3, 256>); FA(pair_bias_bwd_tc_k<16, 3, 256>); FA(pair_bias_bwd_tc_k<24, 3, 256>);
 #undef FA
   return out;

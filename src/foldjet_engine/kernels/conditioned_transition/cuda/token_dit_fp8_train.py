@@ -100,6 +100,8 @@ DEFAULT_BYTES: frozenset[str] = (
 )
 #: round 4: ``res_adaln_b`` writes the e4m3 xt itself (``res_adaln_b_q8``) instead of a q8 pass over xt (the same 8-bit operands)
 FUSE_Q8: bool = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_FUSE_Q8", "1") != "0"
+#: H100 cuBLASLt FP8 fast accumulation (default ON: ~1.25x faster FP8 GEMMs on sm_90; set =0 for exact fp32-promoted accum)
+FAST_ACCUM: bool = _sw.ENV.get("FOLDJET_ENGINE_TOKEN_DIT_FP8_TRAIN_FAST_ACCUM", "1") != "0"
 
 
 @functools.lru_cache(maxsize=None)
@@ -183,10 +185,19 @@ def weights(W: dict, places: frozenset[str]) -> dict:
     return f8
 
 
-def mm(a8: torch.Tensor, sa: torch.Tensor, w: tuple[torch.Tensor, torch.Tensor], bias: torch.Tensor | None = None) -> torch.Tensor:
+def mm(
+    a8: torch.Tensor,
+    sa: torch.Tensor,
+    w: tuple[torch.Tensor, torch.Tensor],
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """bf16 [M, N] = (sa a8) (w8 sw) [+ bias] on the FP8 tensor cores (row-wise scales, fp32 accumulation)."""
     w8, sw = w
-    out = torch._scaled_mm(a8, w8, sa, sw, bias=bias, out_dtype=torch.bfloat16)
+    if out is not None:
+        torch._scaled_mm(a8, w8, sa, sw, bias=bias, out_dtype=torch.bfloat16, use_fast_accum=FAST_ACCUM, out=out)
+    else:
+        out = torch._scaled_mm(a8, w8, sa, sw, bias=bias, out_dtype=torch.bfloat16, use_fast_accum=FAST_ACCUM)
     if _DEBUG:  # eager only (no CUDA graph): the first non-finite product, with its scales
         _check(a8, sa, w8, sw, out)
     return out

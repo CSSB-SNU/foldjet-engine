@@ -79,4 +79,74 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
   __syncthreads();
   return t;
 }
+
+// Single-barrier block sum into a caller-managed ping-pong slot (red holds 2 * (NT / 32) floats).
+// Caller alternates slot = 0, 1 across consecutive reductions; the next reduction's barrier protects the previous slot.
+template <int NT>
+__device__ __forceinline__ float block_sum_s(float v, float* red_slot) {
+  v = warp_sum(v);
+  const int w = threadIdx.x / 32, l = threadIdx.x % 32;
+  if (l == 0) red_slot[w] = v;
+  __syncthreads();
+  float t = 0.f;
+#pragma unroll
+  for (int i = 0; i < NT / 32; ++i) t += red_slot[i];
+  return t;
+}
+
+// Single-barrier 2-way block sum (two independent sums in one barrier). Caller alternates ping-pong slots.
+template <int NT>
+__device__ __forceinline__ float2 block_sum2_s(float v0, float v1, float2* red_slot) {
+  v0 = warp_sum(v0);
+  v1 = warp_sum(v1);
+  const int w = threadIdx.x / 32, l = threadIdx.x % 32;
+  if (l == 0) red_slot[w] = make_float2(v0, v1);
+  __syncthreads();
+  float t0 = 0.f, t1 = 0.f;
+#pragma unroll
+  for (int i = 0; i < NT / 32; ++i) {
+    float2 r = red_slot[i];
+    t0 += r.x;
+    t1 += r.y;
+  }
+  return make_float2(t0, t1);
+}
+
+// 8-wide lane vector (two float4s): 128-bit uint4 load/store for bf16, two 128-bit float4s for fp32.
+struct f4x2 {
+  float4 a, b;
+};
+
+template <typename T> struct V8;
+template <> struct V8<float> {
+  static __device__ __forceinline__ f4x2 load(const float* p) {
+    return {*reinterpret_cast<const float4*>(p), *reinterpret_cast<const float4*>(p + 4)};
+  }
+  static __device__ __forceinline__ void store(float* p, f4x2 v) {
+    *reinterpret_cast<float4*>(p) = v.a;
+    *reinterpret_cast<float4*>(p + 4) = v.b;
+  }
+};
+template <> struct V8<__nv_bfloat16> {
+  static __device__ __forceinline__ f4x2 load(const __nv_bfloat16* p) {
+    uint4 u = *reinterpret_cast<const uint4*>(p);
+    float2 f0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x));
+    float2 f1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
+    float2 f2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.z));
+    float2 f3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.w));
+    return {make_float4(f0.x, f0.y, f1.x, f1.y), make_float4(f2.x, f2.y, f3.x, f3.y)};
+  }
+  static __device__ __forceinline__ void store(__nv_bfloat16* p, f4x2 v) {
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(v.a.x, v.a.y);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(v.a.z, v.a.w);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(v.b.x, v.b.y);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(v.b.z, v.b.w);
+    uint4 u;
+    u.x = *reinterpret_cast<unsigned*>(&b0);
+    u.y = *reinterpret_cast<unsigned*>(&b1);
+    u.z = *reinterpret_cast<unsigned*>(&b2);
+    u.w = *reinterpret_cast<unsigned*>(&b3);
+    *reinterpret_cast<uint4*>(p) = u;
+  }
+};
 }  // namespace tdr

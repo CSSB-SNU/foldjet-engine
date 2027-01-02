@@ -56,6 +56,22 @@ __global__ void __launch_bounds__(256) perm_dv_kernel(const uint4* __restrict__ 
     Y[((long)s * N + n) * ld8 + off8 + (long)h * C8 + c8] = X[v];
   }
 }
+// Pack wo16^T [HC, D] and [wg16; wv16]^T [D, 2*HC] in a single launch (replaces 3 ATen transpose/cat launches).
+__global__ void __launch_bounds__(256) pack_bwd_w_kernel(
+    const bf16* __restrict__ wg, const bf16* __restrict__ wv, const bf16* __restrict__ wo,
+    bf16* __restrict__ wot, bf16* __restrict__ wgvt, int D, int HC) {
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int n_wo = D * HC;
+  const int n_gv = D * 2 * HC;
+  for (int i = tid; i < n_wo; i += gridDim.x * blockDim.x) {
+    const int r = i / D, c = i - r * D;  // wot[r, c] = wo[c, r]
+    wot[i] = wo[c * HC + r];
+  }
+  for (int i = tid; i < n_gv; i += gridDim.x * blockDim.x) {
+    const int r = i / (2 * HC), c = i - r * (2 * HC);  // wgvt[r, c] = (c < HC ? wg[c, r] : wv[c - HC, r])
+    wgvt[i] = (c < HC) ? wg[c * D + r] : wv[(c - HC) * D + r];
+  }
+}
 }  // namespace
 
 torch::Tensor drop_bwd_w(torch::Tensor dres, torch::Tensor dmask, double scale) {
@@ -94,7 +110,24 @@ void perm_dv_w(torch::Tensor dvh, torch::Tensor dgv, int64_t col0) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+std::vector<torch::Tensor> pack_bwd_w(torch::Tensor wg, torch::Tensor wv, torch::Tensor wo) {
+  TORCH_CHECK(wg.is_cuda() && wg.scalar_type() == torch::kBFloat16 && wg.is_contiguous() && wg.dim() == 2, "wg: bf16 [HC, D]");
+  TORCH_CHECK(wv.is_cuda() && wv.scalar_type() == torch::kBFloat16 && wv.is_contiguous() && wv.sizes() == wg.sizes(), "wv: bf16 [HC, D]");
+  const int HC = (int)wg.size(0), D = (int)wg.size(1);
+  TORCH_CHECK(wo.is_cuda() && wo.scalar_type() == torch::kBFloat16 && wo.is_contiguous() && wo.sizes() == torch::IntArrayRef({D, HC}), "wo: bf16 [D, HC]");
+  auto wot = torch::empty({HC, D}, wg.options());
+  auto wgvt = torch::empty({D, 2 * HC}, wg.options());
+  const int blocks = std::min(64, (2 * D * HC + 255) / 256);
+  pack_bwd_w_kernel<<<blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const bf16*>(wg.data_ptr()), reinterpret_cast<const bf16*>(wv.data_ptr()),
+      reinterpret_cast<const bf16*>(wo.data_ptr()), reinterpret_cast<bf16*>(wot.data_ptr()),
+      reinterpret_cast<bf16*>(wgvt.data_ptr()), D, HC);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {wot, wgvt};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
   mod.def("drop_bwd_w", &drop_bwd_w, "dout = bf16(bf16(dres * keep) * scale) for dres [S, N, D], keep [N, D]");
   mod.def("perm_dv_w", &perm_dv_w, "head-major dv [H, N, S*C] into dgv[..., col0:col0 + H*C] ([S, N, ld])");
+  mod.def("pack_bwd_w", &pack_bwd_w, "pack (wo^T [HC, D], [wg; wv]^T [D, 2*HC]) in one launch");
 }

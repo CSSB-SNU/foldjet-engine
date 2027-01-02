@@ -86,8 +86,18 @@ TMN_DEVI bool mbar_test(uint64_t* bar, uint32_t phase) {              // non-blo
                : "=r"(ok) : "r"(smem_u32(bar)), "r"(phase) : "memory");
   return ok != 0;
 }
+TMN_DEVI void tma_load_2d_el(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
+  constexpr uint64_t policy = 0x14F0000000000000ull;  // L2::evict_last: keep bias and dbias partial sums resident in L2
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;"
+               :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "l"(policy) : "memory");
+}
 TMN_DEVI void bulk_store_2d(const CUtensorMap* map, uint32_t src, int c0, int c1) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];" :: "l"(map), "r"(src), "r"(c0), "r"(c1) : "memory");
+}
+TMN_DEVI void bulk_store_2d_el(const CUtensorMap* map, uint32_t src, int c0, int c1) {
+  constexpr uint64_t policy = 0x14F0000000000000ull;  // L2::evict_last: dbias partial sum is reloaded by the next group
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3}], [%1], %4;"
+               :: "l"(map), "r"(src), "r"(c0), "r"(c1), "l"(policy) : "memory");
 }
 TMN_DEVI void bulk_load(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
   asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
@@ -95,6 +105,7 @@ TMN_DEVI void bulk_load(void* dst, const void* src, uint32_t bytes, uint64_t* ba
 }
 TMN_DEVI void bulk_commit() { asm volatile("cp.async.bulk.commit_group;" ::: "memory"); }
 TMN_DEVI void bulk_wait_all_() { asm volatile("cp.async.bulk.wait_group 0;" ::: "memory"); }
+template <int N> TMN_DEVI void bulk_wait_group_() { asm volatile("cp.async.bulk.wait_group %0;" :: "n"(N) : "memory"); }
 
 // smem: per warpgroup a ring of STK slots [K | V] or, at the head of a group, [q | dO] (8 KB tiles, 64 rows x 128 B); STB bias tiles; NX fp32
 // dbias tiles [2 halves of 32 keys][64 rows x 128 B, 128-B swizzle]; per bias tile the three samples' mask words; the barriers.
@@ -103,13 +114,13 @@ constexpr int MKB = BN * 4;                                          // one samp
 constexpr int OFF_B = G * STK * SLOT, OFF_X = OFF_B + STB * TILE, OFF_M = OFF_X + NX * SX, OFF_BAR = OFF_M + STB * G * MKB;
 constexpr int NBAR = 2 * G * STK + 2 * STB + (G + 2) * NX;
 
-template <bool HASM>
+template <bool HASM, bool PAD_A>
 __global__ void __launch_bounds__(128 * G + PTHR, 1)
 attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ CUtensorMap mk,
                 const __grid_constant__ CUtensorMap mv, const __grid_constant__ CUtensorMap mdo,
                 const __grid_constant__ CUtensorMap mbias, const float* __restrict__ KM, const float* __restrict__ LSE,
                 const float* __restrict__ DD, float* __restrict__ DQ, const __grid_constant__ CUtensorMap mdb,
-                int L, int H, int mt, int ngi QKB_PARAM) {
+                int A, int L, int H, int mt, int ngi QKB_PARAM) {
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* sm = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + OFF_BAR);   // [warpgroup][slot]
@@ -145,16 +156,22 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 
   if (is_prod) {
     if (RSPLIT) setmaxnreg_dec<PRODREG>();
-    if (tid == 128 * G) {                                    // the loader: serves whichever ring has a free slot
+    const int ptid = tid - 128 * G;
+    if (ptid == 0) {                                         // K/V/q/dO loader: non-blocking poll across the G warpgroup rings
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mdo);
-      tma_prefetch_desc(&mbias);
-      int nit[G] = {0, 0, 0}, nb = 0;
-      const int btotal = ngi * nblocks;
-      for (int left = G * total + btotal; left > 0;) {
+      int nit[G] = {0, 0, 0};
+      for (int left = G * total; left > 0;) {
         for (int w = 0; w < G; ++w) {
           const int it = nit[w], s = w * STK + it % STK;
           if (it == total || !mbar_test(&empty[s], ((it / STK) & 1) ^ 1)) continue;
           const int gi = it / per, e = it - gi * per, a = (chunk * ngi + gi) * G + w;
+          if constexpr (PAD_A) {
+            if (a >= A) {
+              mbar_arrive(&full[s]);
+              nit[w] = it + 1; --left;
+              continue;
+            }
+          }
           uint8_t* slot = sm + s * SLOT;
           mbar_arrive_expect_tx(&full[s], 2 * BN * QW * 2);
           if (e == 0) {
@@ -167,36 +184,57 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
           }
           nit[w] = it + 1; --left;
         }
-        if (nb < btotal && mbar_test(&bempty[nb % STB], ((nb / STB) & 1) ^ 1)) {
-          const int s = nb % STB;
-          mbar_arrive_expect_tx(&bfull[s], TILE + (HASM ? G * MKB : 0));
-          tma_load_2d(sm + OFF_B + s * TILE, &mbias, &bfull[s], (nb % nblocks) * BN, head * L + m0);
-          if (HASM) {                                        // and the three samples' mask words of the key block
-            for (int w = 0; w < G; ++w)
-              bulk_load(sm + OFF_M + (s * G + w) * MKB, KM + (size_t)((chunk * ngi + nb / nblocks) * G + w) * L + (nb % nblocks) * BN, MKB, &bfull[s]);
-          }
-          ++nb; --left;
+      }
+    } else if (ptid == (RSPLIT ? 96 : 1)) {                  // dedicated bias + key-mask loader (warp 3 when RSPLIT=1)
+      tma_prefetch_desc(&mbias);
+      const int btotal = ngi * nblocks;
+      for (int nb = 0; nb < btotal; ++nb) {
+        const int s = nb % STB;
+        mbar_wait(&bempty[s], ((nb / STB) & 1) ^ 1);
+        const int gbase = (chunk * ngi + nb / nblocks) * G;
+        int km_bytes = HASM ? G * MKB : 0;
+        if constexpr (HASM && PAD_A) {
+          km_bytes = 0;
+          for (int w = 0; w < G; ++w)
+            if (gbase + w < A) km_bytes += MKB;
+        }
+        mbar_arrive_expect_tx(&bfull[s], TILE + km_bytes);
+        tma_load_2d_el(sm + OFF_B + s * TILE, &mbias, &bfull[s], (nb % nblocks) * BN, head * L + m0);
+        if constexpr (HASM) {                                // and the live samples' mask words of the key block
+          for (int w = 0; w < G; ++w)
+            if (!PAD_A || gbase + w < A)
+              bulk_load(sm + OFF_M + (s * G + w) * MKB, KM + (size_t)(gbase + w) * L + (nb % nblocks) * BN, MKB, &bfull[s]);
         }
       }
-    } else if (tid == 128 * G + 32) {                        // the storer: the summed dbias tiles -> the chunk buffer
+    } else if (ptid == 32) {                                 // the storer: the summed dbias tiles -> the chunk buffer
       tma_prefetch_desc(&mdb);
+      const int last_group_start = (ngi - 1) * nblocks;
       for (int bc = 0; bc < ngi * nblocks; ++bc) {
         const int t = bc % nx, n = bc % nblocks;
         mbar_wait(&xbar[G * NX + t], (bc / nx) & 1);
-        for (int half = 0; half < 2; ++half)
-          bulk_store_2d(&mdb, smem_u32(sm + OFF_X + t * SX + half * TILE), n * BN + 32 * half, dbrow0);
+        for (int half = 0; half < 2; ++half) {
+          const uint32_t src = smem_u32(sm + OFF_X + t * SX + half * TILE);
+          if (bc < last_group_start) bulk_store_2d_el(&mdb, src, n * BN + 32 * half, dbrow0);
+          else bulk_store_2d(&mdb, src, n * BN + 32 * half, dbrow0);
+        }
         bulk_commit();
-        bulk_wait_all_();                                    // landed: the next group may load it
+        tma_store_wait_read<0>();                            // SMEM slot t is safe for the dbias loader to refill
+        if (bc + nx < ngi * nblocks) {                       // ensure tile (bc - (nblocks - nx)) has landed in L2/global before reload
+          if (nblocks >= nx + 2) bulk_wait_group_<2>();
+          else if (nblocks == nx + 1) bulk_wait_group_<1>();
+          else bulk_wait_all_();
+        }
         mbar_arrive(&xbar[(G + 1) * NX + t]);
       }
-    } else if (tid == 128 * G + 64) {                        // the dbias loader: the partial sum of the previous groups
+      bulk_wait_all_();
+    } else if (ptid == 64) {                                 // the dbias loader: the partial sum of the previous groups
       for (int bc = 0; bc < ngi * nblocks; ++bc) {
         const int t = bc % nx, n = bc % nblocks;
         mbar_wait(&xbar[(G + 1) * NX + t], ((bc / nx) & 1) ^ 1);
         if (bc < nblocks) { mbar_arrive(&xbar[t]); continue; }   // the first group starts the sum
         mbar_arrive_expect_tx(&xbar[t], SX);
         for (int half = 0; half < 2; ++half)
-          tma_load_2d(sm + OFF_X + t * SX + half * TILE, &mdb, &xbar[t], n * BN + 32 * half, dbrow0);
+          tma_load_2d_el(sm + OFF_X + t * SX + half * TILE, &mdb, &xbar[t], n * BN + 32 * half, dbrow0);
       }
     }
     __syncwarp();
@@ -221,6 +259,33 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
   int it = 0, bc = 0, xt = 0, xph = 0;                              // slots, blocks; the dbias ring's tile and phase
   for (int gi = 0; gi < ngi; ++gi) {
   const int a = (chunk * ngi + gi) * G + wg;
+  if constexpr (PAD_A) {
+    if (a >= A) {                                                   // padded sample slot (A % 3 != 0): keep rings & xbar in lockstep
+      {
+        const int s = it % STK;
+        mbar_wait(&full[wg * STK + s], (it / STK) & 1);
+        release(it, 0u);
+        ++it;
+      }
+      for (int n = 0; n < nblocks; ++n, ++it, ++bc) {
+        const int sb = bc % STB;
+        mbar_wait(&bfull[sb], (bc / STB) & 1);
+        __syncwarp();
+        if (lane == 0 && bc + STB < ngi * nblocks) mbar_arrive(&bempty[sb]);
+        const int s = it % STK;
+        mbar_wait(&full[wg * STK + s], (it / STK) & 1);
+        release(it, 0u);
+        const int t = xt;
+        int nph = xph;
+        if (++xt == nx) { xt = 0; nph = xph ^ 1; }
+        mbar_wait(&xbar[wg * NX + t], xph);
+        xph = nph;
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&xbar[(wg + 1) * NX + t]);
+      }
+      continue;
+    }
+  }
   float acc[DH / 2];
 #pragma unroll
   for (int i = 0; i < DH / 2; ++i) acc[i] = 0.f;
@@ -421,15 +486,17 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   TORCH_CHECK(bias.is_contiguous() && bias.scalar_type() == torch::kBFloat16 && bias.size(2) == L && H * DH == DM, "bias layout");
   TORCH_CHECK(QKB || DQ.is_contiguous() && DQ.scalar_type() == (BWD_BF16 ? torch::kBFloat16 : torch::kFloat32), "dq layout");
   TORCH_CHECK(DB.is_contiguous() && DB.scalar_type() == torch::kFloat32, "dbias layout");
-  TORCH_CHECK(L % QB == 0 && L % BN == 0 && A % G == 0, "shape");
-  const int ngroups = A / G, C = DB.numel() / ((int64_t)H * L * L);
-  TORCH_CHECK(C >= 1 && (int64_t)C * H * L * L == DB.numel() && ngroups % C == 0, "dbias chunk buffers [C, H, L, L], C | A / 3");
+  TORCH_CHECK(L % QB == 0 && L % BN == 0 && A >= 1, "shape");
+  const int ngroups = (A + G - 1) / G, C = DB.numel() / ((int64_t)H * L * L);
+  TORCH_CHECK(C >= 1 && (int64_t)C * H * L * L == DB.numel() && ngroups % C == 0, "dbias chunk buffers [C, H, L, L], C | ceil(A / 3)");
   const int ngi = ngroups / C;
   const size_t smem = 1024 + OFF_BAR + NBAR * 8;
   static_assert(1024 + OFF_BAR + NBAR * 8 <= SMEM_LIMIT, "shared memory");
   const bool hasm = kmask.has_value() && kmask->defined();
+  const bool pad_a = (A % G) != 0;
   TORCH_CHECK(!hasm || reinterpret_cast<uintptr_t>(kmask->data_ptr()) % 16 == 0, "key mask alignment (bulk copies)");
-  auto kern = hasm ? attn_dqb_kernel<true> : attn_dqb_kernel<false>;
+  auto kern = hasm ? (pad_a ? attn_dqb_kernel<true, true> : attn_dqb_kernel<true, false>)
+                   : (pad_a ? attn_dqb_kernel<false, true> : attn_dqb_kernel<false, false>);
   cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
   const int mt = L / QB;
   auto mq = tile_map(q.data_ptr(), (uint64_t)A * L, DM, DM, QW, QB);
@@ -447,7 +514,7 @@ void attn_dqb(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor d
   }
   kern<<<C * H * mt, 128 * G + PTHR, smem, at::cuda::getCurrentCUDAStream()>>>(
       mq, mk, mv, mdo, mb, hasm ? kmask->data_ptr<float>() : nullptr, LSE.data_ptr<float>(), Dd.data_ptr<float>(),
-      static_cast<float*>(DQ.data_ptr()), mdb, L, H, mt, ngi QKB_ARG);
+      static_cast<float*>(DQ.data_ptr()), mdb, A, L, H, mt, ngi QKB_ARG);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "launch failed");
 }
 

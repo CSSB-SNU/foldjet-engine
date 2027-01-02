@@ -6,8 +6,18 @@
 //         bias operand, head-major.
 #include <torch/extension.h>
 #include <cuda_fp16.h>
+#include <cstdlib>
 #include "sm90.cuh"
+#include "../../../_pdl.cuh"
 using namespace sm90;
+
+namespace {
+inline bool mod_pdl_on(long L = 128) {
+  const char* v = std::getenv("FJE_TRIATTN_MOD_PDL");
+  if (v) return !(v[0] == '0' && v[1] == '\0');
+  return L <= 768;
+}
+}  // namespace
 
 namespace {
 constexpr int C = 128;                                    // d_pair
@@ -49,9 +59,11 @@ namespace fr {
 constexpr int BM = 128, NX = 2;
 constexpr int XT = BM * C;                                // x tile [2 halves][128][64], 128B swizzle (32 KiB)
 constexpr int WT = 4 * C * C;                             // [Wq; Wk; Wv; Wg] [2 halves][512][64] (128 KiB)
-constexpr int WBT = 16 * C;                               // Wb [2 halves][16][64] (4 KiB)
+constexpr int WBT = 8 * C;                                // Wb [2 halves][8][64] (2 KiB, rows 0..3 used by mma_rs_n8)
 constexpr int THREADS = 384;
-constexpr int SMEM = 1024 + (WT + WBT + NX * XT) * 2 + 2 * C * 4 + 256;
+// No 1 KiB alignment slack (dynamic smem base is 1 KiB aligned when no static smem); LNW/LNB via __ldg; dedicated 32 KiB sOut for
+// double-buffered TMA output staging (bulk_wait_read<1> throughout the tile loop).
+constexpr int SMEM = (WT + WBT + (NX + 1) * XT) * 2 + 256;
 static_assert(SMEM <= 232448, "smem");
 }  // namespace fr
 
@@ -64,7 +76,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
                                                           // the fp16 core, triattn_h16_sm90.cu); g stays bf16
     const __grid_constant__ CUtensorMap xmap,             // x [R][128] bf16, box (64, 128), 128B swizzle (tr: the 4-D transposed pair map)
     const __grid_constant__ CUtensorMap wmap,             // W4 [512][128] bf16, box (64, 256), 128B swizzle
-    const __grid_constant__ CUtensorMap wbmap,            // Wb16 [16][128] bf16, box (64, 16), 128B swizzle
+    const __grid_constant__ CUtensorMap wbmap,            // Wb16 [16][128] bf16, box (64, 8), 128B swizzle
     const float* __restrict__ LNW, const float* __restrict__ LNB,
     const bool* __restrict__ MASK,                        // [B][L] key mask or nullptr
     const __grid_constant__ CUtensorMap qmap,             // q / k / v / g [R][128] bf16, box (64, 64), 128B swizzle (TMA stores)
@@ -74,17 +86,16 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
     void* __restrict__ BIAS,                              // [B][4][L][L] bf16, or fp16 (h16)
     unsigned char* __restrict__ VT, const float* __restrict__ VINV, int* __restrict__ OVF,   // VTW: V^T planes, 1 / scale
                                                                                              // per head, overflow flag
-    const float* __restrict__ QKINV = nullptr) {
+    const float* __restrict__ QKINV = nullptr, int flip = 0) {
   using namespace fr;
   extern __shared__ __align__(1024) unsigned char raw[];
-  unsigned char* smb = raw + ((1024u - (sa(raw) & 1023u)) & 1023u);
-  const uint32_t sW = sa(smb), sWb = sW + WT * 2, sX = sWb + WBT * 2, sGB = sX + NX * XT * 2, bar0 = sGB + 2 * C * 4;
-  float* gb = reinterpret_cast<float*>(smb + (sGB - sW));                    // gamma [128] | beta [128]
+  if ((sa(raw) & 1023u) != 0u) __trap();
+  unsigned char* smb = raw;
+  const uint32_t sW = sa(smb), sWb = sW + WT * 2, sX = sWb + WBT * 2, sOut = sX + NX * XT * 2, bar0 = sOut + XT * 2;
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8: every consumer warp holds its fragments
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
-  if (tid < 2 * C) gb[tid] = tid < C ? LNW[tid] : LNB[tid - C];
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
     bar_init(bars, 1);
@@ -95,12 +106,14 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
+    if (tid == 0) { prefetch_map(&xmap); prefetch_map(&wmap); prefetch_map(&wbmap); }
+    fjepdl::wait();
     if (tid == 0) {
-      prefetch_map(&xmap); prefetch_map(&wmap); prefetch_map(&wbmap);
+      fjepdl::trigger();
       expect_tx(wf, (WT + WBT) * 2);
       for (int kh = 0; kh < 2; ++kh) {
         for (int nb = 0; nb < 2; ++nb) load_2d(&wmap, sW + (kh * 4 * C + nb * 256) * 64 * 2, wf, kh * 64, nb * 256);
-        load_2d(&wbmap, sWb + kh * 16 * 64 * 2, wf, kh * 64, 0);
+        load_2d(&wbmap, sWb + kh * 8 * 64 * 2, wf, kh * 64, 0);
       }
       int st = 0, ph = 0;
       for (int t = blockIdx.x; t < ntiles; t += gridDim.x) {
@@ -114,18 +127,19 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
   int st = 0, ph = 0;
+  bool sOut_dirty = false;
   for (int t = blockIdx.x; t < ntiles; t += gridDim.x) {
     wait(xf(st), ph);
-    const uint32_t xs = sX + st * XT * 2;                      // the x stage; its rows are this tile's output staging afterwards
-    // ldmatrix address of 16-byte chunk c16 (of the 256-byte row) for this lane's row: the x tile's [2 halves][128][64] 128B swizzle
-    auto chunk = [&](int c16) { return xs + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
+    const uint32_t xs = sX + st * XT * 2;
+    auto chunk_of = [&](uint32_t base, int c16) { return base + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
     uint32_t xa[8][4];
 #pragma unroll
-    for (int kb = 0; kb < 8; ++kb) ldsm_x4(chunk(2 * kb + lcol8), xa[kb]);
+    for (int kb = 0; kb < 8; ++kb) ldsm_x4(chunk_of(xs, 2 * kb + lcol8), xa[kb]);
     // LayerNorm of rows g (words 0, 2 of each block) and g + 8 (words 1, 3), fp32
     float s0 = 0.f, s1 = 0.f;
 #pragma unroll
@@ -148,7 +162,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {                        // channels 16 kb + 8 hf + 2 t4 + {0, 1}
         const int k = 16 * kb + 8 * hf + 2 * t4;
-        const float2 gm = *reinterpret_cast<const float2*>(gb + k), bt = *reinterpret_cast<const float2*>(gb + C + k);
+        const float2 gm = __ldg(reinterpret_cast<const float2*>(LNW + k)), bt = __ldg(reinterpret_cast<const float2*>(LNB + k));
         const float2 a = bf2f(xa[kb][2 * hf]), c = bf2f(xa[kb][2 * hf + 1]);
         ya[kb][2 * hf] = pack2(fmaf((a.x - mu0) * r0, gm.x, bt.x), fmaf((a.y - mu0) * r0, gm.y, bt.y));
         ya[kb][2 * hf + 1] = pack2(fmaf((c.x - mu1) * r1, gm.x, bt.x), fmaf((c.y - mu1) * r1, gm.y, bt.y));
@@ -170,16 +184,13 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
       float (&acc)[64] = accs[c & 1];
       if (c + 1 < NOUT) { issue(accs[(c + 1) & 1], c + 1); wg_wait<1>(); } else wg_wait<0>();
       fence_regs(acc);
-      // stage the warpgroup's 64 rows of chunk c over its rows of the x stage (stmatrix, the TMA store's 128B swizzle), then one
-      // thread stores them; the previous chunk's store must have finished reading the staging first
-      if (c > 0) {
-        if (T == 0) bulk_wait_read<0>();
+      const uint32_t buf = (c & 1) ? sOut : xs;
+      if (c >= 2 || (c == 1 && sOut_dirty)) {
+        if (T == 0) bulk_wait_read<1>();
         named_sync(3 + w, 128);
       }
       if (QK8 && c < 2) {
-        // EXPERIMENTAL (QK8): q (c 0) / k (c 1) as e4m3 rows of 128 bytes, staged over this warpgroup's rows of the x stage's first half
-        // (128B swizzle: chunk ^ row % 8), then one TMA store of [64 rows][128 bytes] (the host made omaps[c] a uint8 map)
-        unsigned char* st8 = smb + (xs - sW) + w * 8192;
+        unsigned char* st8 = smb + (buf - sW) + w * 8192;
         float inv[4];
 #pragma unroll
         for (int h = 0; h < 4; ++h) inv[h] = QKINV[4 * c + h];
@@ -199,22 +210,19 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
         fence_proxy_async();
         named_sync(3 + w, 128);
         if (T == 0) {
-          store_2d(omaps[c], xs + 64 * w * 128, 0, t * BM + 64 * w);
+          store_2d(omaps[c], buf + 64 * w * 128, 0, t * BM + 64 * w);
           bulk_commit();
         }
+        if (c == 1) sOut_dirty = true;
         continue;
       }
       if (VTW && c == 2) {
-        // V as e4m3 hi / lo planes of V^T: this warpgroup's 64 keys, staged transposed [plane][channel][64 keys] in the two 8 KiB pieces of
-        // the x stage it owns (plane p at p * 16 KiB + w * 8 KiB; the previous chunk's TMA store has finished reading them), 64-byte rows
-        // with the words XOR-swizzled by 4 (channel / 2 mod 4) (conflict-free byte stores), then stored as 16-byte chunks: 64 contiguous
-        // keys per (head, plane, channel)
         unsigned char* st8 = smb + (xs - sW) + w * 8192;
         float inv[4];
 #pragma unroll
         for (int h = 0; h < 4; ++h) inv[h] = VINV[h];
         bool ovf = false;
-        const int ja = 16 * wi + g8;                           // this lane's rows inside the warpgroup: ja, ja + 8
+        const int ja = 16 * wi + g8;
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
           const int j = ja + 8 * hf;
@@ -227,7 +235,7 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
             const float2 hq = dec_e4m3x2(hi);
             unsigned short lo = 0;
             if (VTW == 2) lo = cvt_e4m3x2((x1 - hq.y) * 16.f, (x0 - hq.x) * 16.f);
-            const int ch0 = 8 * i + 2 * t4;                    // channels ch0, ch0 + 1 (the same swizzle: (ch >> 1) & 3 = t4)
+            const int ch0 = 8 * i + 2 * t4;
             const int sw = 4 * t4;
             const int off = (((pos >> 2) ^ sw) << 2) | (pos & 3);
             st8[ch0 * 64 + off] = (unsigned char)(hi & 0xFF);
@@ -252,32 +260,44 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
         }
         fence_proxy_async();
         named_sync(3 + w, 128);
+        if constexpr (NOUT == 4 && VTW == 1 && !QK8) {
+#pragma unroll
+          for (int i2 = 0; i2 < 8; ++i2)
+            stsm_x4(chunk_of(xs, 2 * i2 + lcol8), pack2h(acc[8 * i2], acc[8 * i2 + 1]), pack2h(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+                    pack2h(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2h(acc[8 * i2 + 6], acc[8 * i2 + 7]));
+          fence_proxy_async();
+          named_sync(3 + w, 128);
+          if (T == 0) {
+            for (int kh = 0; kh < 2; ++kh) store_2d(omaps[2], xs + kh * BM * 128 + 64 * w * 128, kh * 64, t * BM + 64 * w);
+            bulk_commit();
+          }
+        }
         continue;
       }
-#pragma unroll
       if (h16 && c < 3) {
 #pragma unroll
         for (int i2 = 0; i2 < 8; ++i2)
-          stsm_x4(chunk(2 * i2 + lcol8), pack2h(acc[8 * i2], acc[8 * i2 + 1]), pack2h(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+          stsm_x4(chunk_of(buf, 2 * i2 + lcol8), pack2h(acc[8 * i2], acc[8 * i2 + 1]), pack2h(acc[8 * i2 + 2], acc[8 * i2 + 3]),
                   pack2h(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2h(acc[8 * i2 + 6], acc[8 * i2 + 7]));
       } else {
 #pragma unroll
         for (int i2 = 0; i2 < 8; ++i2)
-          stsm_x4(chunk(2 * i2 + lcol8), pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
+          stsm_x4(chunk_of(buf, 2 * i2 + lcol8), pack2(acc[8 * i2], acc[8 * i2 + 1]), pack2(acc[8 * i2 + 2], acc[8 * i2 + 3]),
                   pack2(acc[8 * i2 + 4], acc[8 * i2 + 5]), pack2(acc[8 * i2 + 6], acc[8 * i2 + 7]));
       }
       fence_proxy_async();
       named_sync(3 + w, 128);
       if (T == 0) {
-        for (int kh = 0; kh < 2; ++kh) store_2d(omaps[c], xs + kh * BM * 128 + 64 * w * 128, kh * 64, t * BM + 64 * w);
+        for (int kh = 0; kh < 2; ++kh) store_2d(omaps[c], buf + kh * BM * 128 + 64 * w * 128, kh * 64, t * BM + 64 * w);
         bulk_commit();
       }
+      if (c & 1) sOut_dirty = true;
     }
-    {                                                          // the bias: columns 0..3 of an m64n16 chain over Wb
-      float acc[8];
+    {                                                          // the bias: columns 0..3 of an m64n8 chain over Wb
+      float acc[4];
       wg_fence();
 #pragma unroll
-      for (int kb = 0; kb < 8; ++kb) mma_rs_n16<0>(acc, ya[kb], desc_k128(sWb + (kb >> 2) * 16 * 128 + (kb & 3) * 32), kb ? 1u : 0u);
+      for (int kb = 0; kb < 8; ++kb) mma_rs_n8(acc, ya[kb], desc_k128(sWb + (kb >> 2) * 8 * 128 + (kb & 3) * 32), kb ? 1u : 0u);
       wg_commit();
       wg_wait<0>();
       fence_regs(acc);
@@ -287,24 +307,30 @@ __global__ void __launch_bounds__(fr::THREADS, 1) tri_front_sm90(
           const long r = row + 8 * hf, bi = r / L;
           const int j = (int)(r - bi * L);
           const long b = bi / L, i = bi - b * L;
-          const bool keep = MASK == nullptr || MASK[b * L + j];
+          const bool keep = MASK == nullptr || MASK[b * L + (flip ? i : j)];
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             const int h = 2 * t4 + e;
             const float val = keep ? acc[2 * hf + e] * inv_scale : -INFINITY;
-            const long at = ((b * NH + h) * L + i) * L + j;
-            if (h16) reinterpret_cast<__half*>(BIAS)[at] = __float2half_rn(val > -INFINITY ? fmaxf(fminf(val, 6.0e4f), -6.0e4f) : val);   // finite values clamped to fp16's range
+            const long at = flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j);
+            if (h16) reinterpret_cast<__half*>(BIAS)[at] = __float2half_rn(val > -INFINITY ? fmaxf(fminf(val, 6.0e4f), -6.0e4f) : val);
             else reinterpret_cast<__nv_bfloat16*>(BIAS)[at] = __float2bfloat16_rn(val);
           }
         }
       }
     }
-    // release the stage once the last store has read it
-    if (T == 0) bulk_wait_read<0>();
+    // release xs once its store has read it; when NOUT==4, c==3's store from sOut stays in flight into the next tile
+    if constexpr (NOUT == 4) {
+      if (T == 0) bulk_wait_read<1>();
+    } else {
+      if (T == 0) bulk_wait_read<0>();
+      sOut_dirty = false;
+    }
     named_sync(3 + w, 128);
     if (lane == 0) arrive(xe(st));
     if (++st == NX) { st = 0; ph ^= 1; }
   }
+  if (T == 0) bulk_wait_read<0>();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -360,7 +386,7 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8: every consumer warp is done with the stage
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (GLN && tid < 2 * C) gbeta[tid] = tid < C ? LNW[tid] : LNB[tid - C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
@@ -380,6 +406,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
         load_2d(&wmap, sW + kh * C * 128, wf, kh * 64, 0);
         if (GLN) load_2d(&wgmap, sWg + kh * C * 128, wf, kh * 64, 0);
       }
+      fjepdl::wait();
+      fjepdl::trigger();
       int st = 0, ph = 0;
       for (int bi = blockIdx.x / (L / BM); bi < ntiles / (L / BM); bi += gridDim.x / (L / BM)) {   // fixed j block per CTA
         const int t = bi * (L / BM) + (int)blockIdx.x % (L / BM);
@@ -391,6 +419,8 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
             load_pair(maps[a], sX + ((st * NA + a) * XT + kh * BM * 64) * 2, xf(st), kh * 64, t * BM, L, a == NA - 1 ? tr == 1 : a == NA - 2 ? tr == 2 : 0);
         if (++st == NX) { st = 0; ph ^= 1; }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
@@ -399,6 +429,7 @@ __global__ void __launch_bounds__(tl::THREADS, 1) tri_tail_sm90(
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
+  fjepdl::wait();
   // the dropout scale of this lane's rows, cached: a CTA keeps one j block, and drop depends on (b, j) only
   uint32_t dfr[16][2];
   long dfb = -1;
@@ -566,6 +597,7 @@ constexpr int SMEM = 1024 + (C * C + NX * 3 * XT) * 2 + 256;
 static_assert(SMEM <= 232448, "smem");
 }  // namespace gb
 
+template <bool H16_DO = false>
 __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
     int L, int ntiles, const __nv_bfloat16* __restrict__ DROP, int tr,
     const __grid_constant__ CUtensorMap dymap,            // dy / g / o [R][128] bf16, box (64, 128), 128B swizzle
@@ -585,7 +617,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(smb + (bar0 - sW));
     bar_init(bars, 1);
@@ -596,8 +628,10 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
 
   if (wg == 0) {
     reg_dealloc<40>();
+    if (tid == 0) { prefetch_map(&dymap); prefetch_map(&gmap); prefetch_map(&omap); prefetch_map(&wmap); }
+    fjepdl::wait();
     if (tid == 0) {
-      prefetch_map(&dymap); prefetch_map(&gmap); prefetch_map(&omap); prefetch_map(&wmap);
+      fjepdl::trigger();
       expect_tx(wf, C * C * 2);
       for (int kh = 0; kh < 2; ++kh) load_2d(&wmap, sW + kh * C * 128, wf, kh * 64, 0);
       int st = 0, ph = 0;
@@ -621,6 +655,7 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
   float dwo[64];
 #pragma unroll
   for (int i = 0; i < 64; ++i) dwo[i] = 0.f;
+  fjepdl::wait();
   wait(wf, 0);
   uint32_t dfr[16][2];                                   // the cached dropout scale (see tri_tail_sm90)
   long dfb = -1;
@@ -686,10 +721,16 @@ __global__ void __launch_bounds__(gb::THREADS, 1) tri_gate_bwd_sm90(
         const float2 gv = bf2f(gg[e]), ov = bf2f(oo[e]);
         const float s0 = sigmoid_t(gv.x), s1 = sigmoid_t(gv.y);
         const float u0 = du[4 * i + 2 * hf], u1 = du[4 * i + 2 * hf + 1];
-        da[e] = pack2(u0 * s0, u1 * s1);
         dga[kb][e] = pack2(u0 * ov.x * s0 * (1.f - s0), u1 * ov.y * s1 * (1.f - s1));
         ua[e] = pack2(s0 * ov.x, s1 * ov.y);
-        const float2 dr_ = bf2f(da[e]);
+        float2 dr_;
+        if constexpr (H16_DO) {
+          da[e] = pack2h(u0 * s0, u1 * s1);
+          dr_ = __half22float2(*reinterpret_cast<const __half2*>(&da[e]));
+        } else {
+          da[e] = pack2(u0 * s0, u1 * s1);
+          dr_ = bf2f(da[e]);
+        }
         dl[hf][i >> 2] = fmaf(dr_.x, ov.x, fmaf(dr_.y, ov.y, dl[hf][i >> 2]));   // head = block / 4
       }
       stsm_x4(chunk(gs, 2 * kb + lcol8), da[0], da[1], da[2], da[3]);   // do over g (this warp's rows only)
@@ -755,7 +796,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace hb
 
 __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map,            // dq / dk / dv / dg [R][128] bf16, box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map,
@@ -775,7 +816,7 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
   auto rf = [&](int s) { return bar0 + 8 + 8 * (2 * NX + s); };
   auto re = [&](int s) { return bar0 + 8 + 8 * (2 * NX + NR + s); };        // count 2 (one per consumer warpgroup)
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   for (int i = tid; i < (NH + 1) * C; i += THREADS) prm[i] = i < NH * C ? WB[i] : LNW[i - NH * C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (bar0 - sW));
@@ -826,27 +867,32 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_head_bwd_sm90(
     for (int hf = 0; hf < 2; ++hf) {
       const long r = row + 8 * hf, bi = r / L, j = r - bi * L, b = bi / L, i = bi - b * L;
 #pragma unroll
-      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
+      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j)];
     }
-    // gy = sum over the eight (t, half) K blocks: A = d half-tile rows 64 w .. (K-major), B = W4 rows o = 128 t + 64 half .. (MN-major)
+    // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps
     float gy[64];
+    int prev_rs = -1;
 #pragma unroll
-    for (int a = 0; a < 4; ++a)
+    for (int step = 0; step < 8; ++step) {
+      const int a = step >> 1, kh = step & 1;
+      wait(rf(rs), rph);
+      const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
+      wg_fence();
 #pragma unroll
-      for (int kh = 0; kh < 2; ++kh) {
-        wait(rf(rs), rph);
-        const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
-        wg_fence();
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk)
-          mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
-                            (a | kh | kk) ? 1u : 0u);
-        wg_commit();
-        wg_wait<0>();
-        fence_regs(gy);
-        if (T == 0) arrive(re(rs));                        // the warpgroup's GEMM on this half-tile retired
-        if (++rs == NR) { rs = 0; rph ^= 1; }
+      for (int kk = 0; kk < 4; ++kk)
+        mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
+                          (step | kk) ? 1u : 0u);
+      wg_commit();
+      if (prev_rs >= 0) {
+        wg_wait<1>();
+        if (T == 0) arrive(re(prev_rs));
       }
+      prev_rs = rs;
+      if (++rs == NR) { rs = 0; rph ^= 1; }
+    }
+    wg_wait<0>();
+    fence_regs(gy);
+    if (T == 0) arrive(re(prev_rs));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int c = 8 * i + 2 * t4;
@@ -945,7 +991,7 @@ static_assert(SMEM <= 232448, "smem");
 }  // namespace wg
 
 __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map, const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map, const __grid_constant__ CUtensorMap d3map,
     const __grid_constant__ CUtensorMap xmap,             // [R][128] bf16, box (64, 128), 128B swizzle
@@ -958,7 +1004,7 @@ __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
   const uint32_t sX = sa(smb), sOnes = sX + NX * 3 * XT * 2, sDBT = sOnes + 8 * C * 2, bar0 = sDBT + 8 * C * 2;
   auto xf = [&](int s) { return bar0 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 * (NX + s); };                     // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const int pair = blockIdx.x & 1, splits = gridDim.x >> 1, split = blockIdx.x >> 1;
   for (int i = tid; i < 8 * C; i += THREADS) {             // ones | db^T (rows 0..3 hi, 4..7 lo, rewritten every tile)
     reinterpret_cast<uint16_t*>(smb + (sOnes - sX))[i] = 0x3F80u;
@@ -1004,7 +1050,9 @@ __global__ void __launch_bounds__(wg::THREADS, 1) tri_wgrad_sm90(
   for (int t = split; t < ntiles; t += splits) {
     if (pair == 0) {                                      // db of the tile's 128 rows, 4 heads -> bf16 db^T (and cdb in fp32)
       const long row0 = (long)t * BM, bi = row0 / L, j0 = row0 - bi * L, b = bi / L, i = bi - b * L;
-      const float2 v = *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
+      const float2 v = flip
+          ? make_float2(DB[((b * NH + dh) * L + j0 + dr) * L + i], DB[((b * NH + dh) * L + j0 + dr + 1) * L + i])
+          : *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
       cdb += v.x + v.y;
       const int half = dr >> 6, c = (dr & 63) >> 3;
       // hi in row dh, the bf16 residual in row dh + 4: B_h = hi + lo columns, near-fp32 (a bf16-rounded db would amplify the
@@ -1117,6 +1165,8 @@ __global__ void __launch_bounds__(256) tri_grad_reduce(const float* __restrict__
   const int x = threadIdx.x & 31, y = threadIdx.x >> 5;
   const long i = (long)blockIdx.x * 32 + x;
   const long NM = 4L * C * C, NV = 8L * C + NH;
+  fjepdl::wait();
+  if (threadIdx.x == 0) fjepdl::trigger();
   float s = 0.f;
   if (i < NM) {
     const int t = (int)(i / (C * C)); const long e = i - (long)t * C * C;
@@ -1150,13 +1200,15 @@ __global__ void __launch_bounds__(256) tri_grad_reduce(const float* __restrict__
 __device__ __forceinline__ void st_out(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 __device__ __forceinline__ void st_out(float* p, float v) { *p = v; }
 
-// the B200 path's parameter algebra (arch-neutral): OutT = the parameters' dtype (bf16, or fp32 master weights)
-template <typename OutT> struct Outs { OutT* dw[4]; OutT* gamma; OutT* beta; OutT* wb; OutT* wo; };
-template <typename OutT>
+// the B200 path's parameter algebra (arch-neutral): OutT = matrix weights' dtype, LnT = LayerNorm affine dtype
+template <typename OutT, typename LnT = OutT> struct Outs { OutT* dw[4]; LnT* gamma; LnT* beta; OutT* wb; OutT* wo; };
+template <typename OutT, typename LnT = OutT>
 __global__ void __launch_bounds__(256) tri_param_finish(const float* __restrict__ MT, const float* __restrict__ VEC,
     const __nv_bfloat16* __restrict__ W4, const float* __restrict__ LNW, const float* __restrict__ LNB, const float* __restrict__ WBF,
-    Outs<OutT> O, const float* __restrict__ DWO) {
+    Outs<OutT, LnT> O, const float* __restrict__ DWO) {
   const int tid = threadIdx.x;
+  fjepdl::wait();
+  if (tid == 0) fjepdl::trigger();
   if (blockIdx.x >= 64 + C) {                      // blocks 192..207: gate_bwd's dWo fp32 -> the parameters' dtype
     const int i0 = (blockIdx.x - 64 - C) * 1024;
     for (int i = tid; i < 1024; i += 256) st_out(O.wo + i0 + i, DWO[i0 + i]);
@@ -1298,7 +1350,7 @@ __global__ void __launch_bounds__(fw::THREADS, 1) tri_front_wide_sm90(
   const uint32_t wf = bar0;
   auto xf = [&](int s) { return bar0 + 8 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 24 + 8 * s; };                       // count 4: every warp of the consumer holds its fragments
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const int grp = blockIdx.x & 3, G = gridDim.x >> 2, idx = blockIdx.x >> 2;
   constexpr int NS = 4 * CW + HB;                          // FOLD: S1 [NS] | S0 [NS]; entries = the q |
                                                            // k | v | g output columns, then the heads
@@ -1556,7 +1608,7 @@ __device__ __forceinline__ void hw_lag(int* SYNC, int idx, int unit) {
 #endif
 }
 __device__ __forceinline__ void hw_head(
-    int L, int ntiles, float eps, int tr, int idx, int role, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
+    int L, int ntiles, float eps, int tr, int flip, int idx, int role, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
     const CUtensorMap& d2map, const CUtensorMap& d3map, const CUtensorMap& xmap, const CUtensorMap& wmap, const CUtensorMap& dymap,
     const CUtensorMap& pmap, const float* __restrict__ DB, const float* __restrict__ WB, const float* __restrict__ LNW, int* SYNC,
     unsigned char* raw) {
@@ -1571,12 +1623,12 @@ __device__ __forceinline__ void hw_head(
   auto xe = [&](int s) { return bar0 + 8 + 8 * (NX + s); };                 // count 8
   auto rf = [&](int s) { return bar0 + 8 + 8 * (2 * NX + s); };
   auto re = [&](int s) { return bar0 + 8 + 8 * (2 * NX + NR + s); };        // count 2 (one per consumer warpgroup)
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   for (int i = tid; i < (NH + 1) * C; i += THREADS) prm[i] = i < NH * C ? WB[i] : LNW[i - NH * C];
   if (tid == 0) {
     uint64_t* bars = reinterpret_cast<uint64_t*>(raw + (bar0 - sW));
     bar_init(bars, 1);
-    for (int k = 0; k < NX; ++k) { bar_init(bars + 1 + k, 1); bar_init(bars + 1 + NX + k, 8); }
+    for (int k = 0; k < NX; ++k) { bar_init(bars + 1 + k, 1); bar_init(bars + 1 + NX + k, 2); }
     for (int k = 0; k < NR; ++k) { bar_init(bars + 1 + 2 * NX + k, 1); bar_init(bars + 1 + 2 * NX + NR + k, 2); }
     bar_init_fence();
   }
@@ -1591,6 +1643,8 @@ __device__ __forceinline__ void hw_head(
       expect_tx(wf, 4 * C * C * 2);
       for (int kh = 0; kh < 2; ++kh)
         for (int nb = 0; nb < 2; ++nb) load_2d(&wmap, sW + (kh * 4 * C + nb * 256) * 128, wf, kh * 64, nb * 256);
+      fjepdl::wait();
+      fjepdl::trigger();
       int xs = 0, xph = 0, rs = 0, rph = 0;
       for (int t = 2 * idx + role, u = 0; t < ntiles; t += 2 * G, ++u) {
         hw_lag(SYNC, idx, u);
@@ -1615,6 +1669,8 @@ __device__ __forceinline__ void hw_head(
           if (++rs == NR) { rs = 0; rph ^= 1; }
         }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
@@ -1623,36 +1679,53 @@ __device__ __forceinline__ void hw_head(
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   wait(wf, 0);
+  fjepdl::wait();
   int xs = 0, xph = 0, rs = 0, rph = 0;
+  bool dpair_pending = false;
   for (int t = 2 * idx + role; t < ntiles; t += 2 * G) {
-    // + the bias projection's share, fp32: db of this lane's two rows (4 heads each)
-    const long row = (long)t * BM + 64 * w + 16 * wi + g8;
-    float dbv[2][NH];
-#pragma unroll
-    for (int hf = 0; hf < 2; ++hf) {
-      const long r = row + 8 * hf, bi = r / L, j = r - bi * L, b = bi / L, i = bi - b * L;
-#pragma unroll
-      for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[((b * NH + h) * L + i) * L + j];
-    }
-    // gy = sum over the eight (t, half) K blocks: A = d half-tile rows 64 w .. (K-major), B = W4 rows o = 128 t + 64 half .. (MN-major)
+    // gy = sum over the eight (t, half) K blocks: pipeline 2 half-tiles in flight (NR=4) so Tensor Core never drains between steps;
+    // overlap previous tile's dpair TMA store read-wait with step 0, and DB GMEM loads with step 7.
     float gy[64];
+    float dbv[2][NH];
+    int prev_rs = -1;
 #pragma unroll
-    for (int a = 0; a < 4; ++a)
+    for (int step = 0; step < 8; ++step) {
+      const int a = step >> 1, kh = step & 1;
+      wait(rf(rs), rph);
+      const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
+      wg_fence();
 #pragma unroll
-      for (int kh = 0; kh < 2; ++kh) {
-        wait(rf(rs), rph);
-        const uint32_t dt = sR + rs * HT * 2 + 64 * w * 128;
-        wg_fence();
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk)
-          mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
-                            (a | kh | kk) ? 1u : 0u);
-        wg_commit();
-        wg_wait<0>();
-        fence_regs(gy);
-        if (T == 0) arrive(re(rs));                        // the warpgroup's GEMM on this half-tile retired
-        if (++rs == NR) { rs = 0; rph ^= 1; }
+      for (int kk = 0; kk < 4; ++kk)
+        mma_ss_n128<0, 1>(gy, desc_k128(dt + kk * 32), desc_mn128(sW + (a * C + kh * 64 + 16 * kk) * 128, 4 * C * 128),
+                          (step | kk) ? 1u : 0u);
+      wg_commit();
+      if (step == 0 && dpair_pending) {
+        if (T == 0) {
+          bulk_wait_read<0>();
+          arrive(xe(xs));
+        }
+        if (++xs == NX) { xs = 0; xph ^= 1; }
+        dpair_pending = false;
       }
+      if (step == 7) {
+        const long row = (long)t * BM + 64 * w + 16 * wi + g8;
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          const long r = row + 8 * hf, bi = r / L, j = r - bi * L, b = bi / L, i = bi - b * L;
+#pragma unroll
+          for (int h = 0; h < NH; ++h) dbv[hf][h] = DB[flip ? (((b * NH + h) * L + j) * L + i) : (((b * NH + h) * L + i) * L + j)];
+        }
+      }
+      if (prev_rs >= 0) {
+        wg_wait<1>();
+        if (T == 0) arrive(re(prev_rs));
+      }
+      prev_rs = rs;
+      if (++rs == NR) { rs = 0; rph ^= 1; }
+    }
+    wg_wait<0>();
+    fence_regs(gy);
+    if (T == 0) arrive(re(prev_rs));
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       const int c = 8 * i + 2 * t4;
@@ -1724,25 +1797,22 @@ __device__ __forceinline__ void hw_head(
         }
         stsm_x4(chunk(2 * kb + lcol8), o4[0], o4[1], o4[2], o4[3]);
       }
-      named_sync(3 + w, 128);                               // every warp of the group has read its dy rows
+      if (kh == 1) fence_proxy_async();
+      named_sync(3 + w, 128);                               // every warp of the group has read its dy rows (and staged dpair when kh==1)
       if (T == 0) arrive(re(rs));
       if (++rs == NR) { rs = 0; rph ^= 1; }
     }
-    fence_proxy_async();
-    named_sync(3 + w, 128);
     if (T == 0) {
       for (int kh = 0; kh < 2; ++kh) store_pair(&pmap, xst + kh * BM * 128 + 64 * w * 128, kh * 64, t * BM + 64 * w, L, tr);
       bulk_commit();
-      bulk_wait_read<0>();
     }
-    named_sync(3 + w, 128);
-    if (lane == 0) arrive(xe(xs));
-    if (++xs == NX) { xs = 0; xph ^= 1; }
+    dpair_pending = true;
   }
+  if (dpair_pending && T == 0) bulk_wait_read<0>();
 }
 
 __device__ __forceinline__ void hw_wgrad(
-    int L, int ntiles, float eps, int tr, int idx, int pair, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
+    int L, int ntiles, float eps, int tr, int flip, int idx, int pair, int G, const CUtensorMap& d0map, const CUtensorMap& d1map,
     const CUtensorMap& d2map, const CUtensorMap& d3map, const CUtensorMap& xmap, const float* __restrict__ DB, float* __restrict__ MT,
     int* SYNC, unsigned char* raw) {
   using namespace wg;
@@ -1751,7 +1821,7 @@ __device__ __forceinline__ void hw_wgrad(
   const uint32_t sX = sa(smb), sOnes = sX + NX * 3 * XT * 2, sDBT = sOnes + 8 * C * 2, bar0 = sDBT + 8 * C * 2;
   auto xf = [&](int s) { return bar0 + 8 * s; };
   auto xe = [&](int s) { return bar0 + 8 * (NX + s); };                     // count 8
-  const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
+  const int tid = threadIdx.x, wg = __shfl_sync(0xffffffffu, tid >> 7, 0), lane = tid & 31;
   const long slot = 2 * idx + pair;
   for (int i = tid; i < 8 * C; i += THREADS) {             // ones | db^T (rows 0..3 hi, 4..7 lo, rewritten every tile)
     reinterpret_cast<uint16_t*>(smb + (sOnes - sX))[i] = 0x3F80u;
@@ -1771,6 +1841,8 @@ __device__ __forceinline__ void hw_wgrad(
       const CUtensorMap* dm[4] = {&d0map, &d1map, &d2map, &d3map};
       const CUtensorMap* maps[3] = {&xmap, dm[2 * pair], dm[2 * pair + 1]};
       for (int a = 0; a < 3; ++a) prefetch_map(maps[a]);
+      fjepdl::wait();
+      fjepdl::trigger();
       int st = 0, ph = 0;
       for (int k = 0, t = 2 * idx; t < ntiles; ++k, t = 2 * (idx + (k >> 1) * G) + (k & 1)) {
         if (!(k & 1)) hw_lag(SYNC, idx, k >> 1);
@@ -1781,11 +1853,14 @@ __device__ __forceinline__ void hw_wgrad(
             load_pair(maps[a], sX + ((st * 3 + a) * XT + kh * BM * 64) * 2, xf(st), kh * 64, t * BM, L, a == 0 ? tr : 0);
         if (++st == NX) { st = 0; ph ^= 1; }
       }
+    } else {
+      fjepdl::wait();
     }
     return;
   }
 
   reg_alloc<232>();
+  fjepdl::wait();
   const int w = wg - 1, T = tid - 128 * wg, wi = T >> 5, g8 = lane >> 2, t4 = lane & 3;
   const int lrow = 64 * w + 16 * wi + (lane & 7) + 8 * ((lane >> 3) & 1), lcol8 = lane >> 4;
   const int T2 = tid - 128, dh = T2 >> 6, dr = (T2 & 63) * 2;   // db^T writer: head, row pair of the tile
@@ -1798,11 +1873,11 @@ __device__ __forceinline__ void hw_wgrad(
   for (int k = 0, t = 2 * idx; t < ntiles; ++k, t = 2 * (idx + (k >> 1) * G) + (k & 1)) {
     if (pair == 0) {                                      // db of the tile's 128 rows, 4 heads -> bf16 db^T (and cdb in fp32)
       const long row0 = (long)t * BM, bi = row0 / L, j0 = row0 - bi * L, b = bi / L, i = bi - b * L;
-      const float2 v = *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
+      const float2 v = flip
+          ? make_float2(DB[((b * NH + dh) * L + j0 + dr) * L + i], DB[((b * NH + dh) * L + j0 + dr + 1) * L + i])
+          : *reinterpret_cast<const float2*>(DB + ((b * NH + dh) * L + i) * L + j0 + dr);
       cdb += v.x + v.y;
       const int half = dr >> 6, c = (dr & 63) >> 3;
-      // hi in row dh, the bf16 residual in row dh + 4: B_h = hi + lo columns, near-fp32 (a bf16-rounded db would amplify the
-      // order noise of its fp32 reduce-adds across rounding boundaries)
       const uint32_t hi = pack2(v.x, v.y);
       const float2 hf = bf2f(hi);
       const uint32_t lo = pack2(v.x - hf.x, v.y - hf.y);
@@ -1813,7 +1888,6 @@ __device__ __forceinline__ void hw_wgrad(
     wait(xf(st), ph);
     const uint32_t xs = sX + st * 3 * XT * 2, das = xs + XT * 2, dbs = das + XT * 2;
     auto chunk = [&](int c16) { return xs + (c16 >> 3) * BM * 128 + lrow * 128 + (((c16 & 7) ^ (lrow & 7)) << 4); };
-    // xhat of this warp's 16 rows (bf16) over x
     {
       uint32_t xa[8][4];
 #pragma unroll
@@ -1844,9 +1918,7 @@ __device__ __forceinline__ void hw_wgrad(
       }
     }
     fence_proxy_async();
-    named_sync(5, 256);                                   // every row's xhat (and db^T) is staged
-    // M_a, M_b [c 64 w ..][o] += xhat^T d  (A = xhat MN-major over the rows, B = d MN-major);
-    // cs_a, cs_b [o 64 w ..] += d^T 1  (A = d MN-major, B = ones);  pair 0: B_h [c 64 w ..] += xhat^T db  (B = db^T K-major)
+    named_sync(5, 256);
     wg_fence();
 #pragma unroll
     for (int kb = 0; kb < 8; ++kb) {
@@ -1861,7 +1933,7 @@ __device__ __forceinline__ void hw_wgrad(
     wg_commit();
     wg_wait<0>();
     fence_regs(acc[0]); fence_regs(acc[1]); fence_regs(cs[0]); fence_regs(cs[1]); fence_regs(bh);
-    named_sync(5, 256);                                   // both warpgroups' GEMMs retired: the stage and db^T may be refilled
+    named_sync(5, 256);
     if (lane == 0) arrive(xe(st));
     if (++st == NX) { st = 0; ph ^= 1; }
   }
@@ -1904,7 +1976,7 @@ __device__ __forceinline__ void hw_wgrad(
 constexpr int HW_SMEM = hb::SMEM > wg::SMEM ? hb::SMEM : wg::SMEM;
 static_assert(hb::THREADS == wg::THREADS, "threads");
 __global__ void __launch_bounds__(hb::THREADS, 1) tri_hw_bwd_sm90(
-    int L, int ntiles, float eps, int tr,
+    int L, int ntiles, float eps, int tr, int flip,
     const __grid_constant__ CUtensorMap d0map,            // dq / dk / dv / dg [R][128] bf16, box (64, 128), 128B swizzle
     const __grid_constant__ CUtensorMap d1map,
     const __grid_constant__ CUtensorMap d2map,
@@ -1919,8 +1991,8 @@ __global__ void __launch_bounds__(hb::THREADS, 1) tri_hw_bwd_sm90(
     int* __restrict__ SYNC) {                             // [G] zeroed unit counters (HW_LAG)
   extern __shared__ __align__(1024) unsigned char raw[];
   const int role = blockIdx.x & 3, idx = blockIdx.x >> 2, G = gridDim.x >> 2;
-  if (role < 2) hw_head(L, ntiles, eps, tr, idx, role, G, d0map, d1map, d2map, d3map, xmap, wmap, dymap, pmap, DB, WB, LNW, SYNC, raw);
-  else hw_wgrad(L, ntiles, eps, tr, idx, role - 2, G, d0map, d1map, d2map, d3map, xmap, DB, MT, SYNC, raw);
+  if (role < 2) hw_head(L, ntiles, eps, tr, flip, idx, role, G, d0map, d1map, d2map, d3map, xmap, wmap, dymap, pmap, DB, WB, LNW, SYNC, raw);
+  else hw_wgrad(L, ntiles, eps, tr, flip, idx, role - 2, G, d0map, d1map, d2map, d3map, xmap, DB, MT, SYNC, raw);
 }
 
 namespace {
@@ -1935,12 +2007,13 @@ namespace {
 std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
                                           torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate,
                                           c10::optional<torch::Tensor> vinv, c10::optional<torch::Tensor> ovf, int vtp = 2,
-                                          c10::optional<torch::Tensor> qkinv = c10::nullopt) {
+                                          c10::optional<torch::Tensor> qkinv = c10::nullopt, bool flip = false) {
   const bool vtw = vinv.has_value();
   const bool qk8 = qkinv.has_value();   // EXPERIMENTAL: q / k as e4m3 (qkinv fp32 [8] = 1 / sq | sq per head)
+  const bool f8_train = vtw && !qk8 && gate && vtp == 1;
   TORCH_CHECK(!qk8 || (vtw && qkinv->is_cuda() && qkinv->scalar_type() == torch::kFloat32 && qkinv->is_contiguous() && qkinv->numel() == 2 * NH), "qkinv: fp32 [8] with the V^T planes");
   TORCH_CHECK(!vtw || (ovf.has_value() && ovf->is_cuda() && ovf->scalar_type() == torch::kInt32 && ovf->numel() == 1), "ovf: int32 [1] on the device");
-  TORCH_CHECK(!vtw || (h16 && !gate && vinv->is_cuda() && vinv->scalar_type() == torch::kFloat32 && vinv->numel() == NH), "VT planes: h16, no gate, vinv fp32 [4]");
+  TORCH_CHECK(!vtw || (h16 && (!gate || f8_train) && vinv->is_cuda() && vinv->scalar_type() == torch::kFloat32 && vinv->numel() == NH), "VT planes: h16, vinv fp32 [4]");
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.size(-1) == C, "x: [R, 128] bf16");
   const long R = x.numel() / C;
   TORCH_CHECK(R == B * L * L && L % fr::BM == 0, "rows = B * L * L, L % 128 == 0");
@@ -1949,7 +2022,7 @@ std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, to
   auto opt = x.options();
   const auto hopt = h16 ? opt.dtype(torch::kHalf) : opt;
   const auto qkopt = qk8 ? opt.dtype(torch::kFloat8_e4m3fn) : hopt;
-  auto q = torch::empty({R, C}, qkopt), k = torch::empty({R, C}, qkopt), v = torch::empty({vtw ? 0 : R, C}, hopt), g = torch::empty({gate ? R : 0, C}, opt);
+  auto q = torch::empty({R, C}, qkopt), k = torch::empty({R, C}, qkopt), v = torch::empty({(vtw && !f8_train) ? 0 : R, C}, hopt), g = torch::empty({gate ? R : 0, C}, opt);
   auto vt = torch::empty({vtw ? B : 0, L, NH, vtp, 32, L}, opt.dtype(torch::kFloat8_e4m3fn));   // the V^T planes
   auto bias = torch::empty({B, NH, L, L}, hopt);
   auto lw = lnw.to(torch::kFloat32).contiguous(), lb = lnb.to(torch::kFloat32).contiguous();
@@ -1962,8 +2035,8 @@ std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, to
     if (!trans) return make_map<2>(t.data_ptr(), {(uint64_t)C, rows}, {(uint64_t)C}, {64, br}, CU_TENSOR_MAP_SWIZZLE_128B, what);
     return make_map<4>(t.data_ptr(), {(uint64_t)C, (uint64_t)L, (uint64_t)L, (uint64_t)(rows / ((uint64_t)L * L))},
                        {(uint64_t)L * C, (uint64_t)C, (uint64_t)L * L * C}, {64, br, 1, 1}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
-  CUtensorMap xm = pm(x, R, 128, "x"), wm = m2(w4, 4 * C, 256, "w4"), wbm = m2(wb16, 16, 16, "wb16");
-  CUtensorMap qm = m2(q, R, 64, "q"), km = m2(k, R, 64, "k"), vm = m2(vtw ? k : v, R, 64, "v"), gm = m2(gate ? g : q, R, 64, "g");
+  CUtensorMap xm = pm(x, R, 128, "x"), wm = m2(w4, 4 * C, 256, "w4"), wbm = m2(wb16, 16, 8, "wb16");
+  CUtensorMap qm = m2(q, R, 64, "q"), km = m2(k, R, 64, "k"), vm = m2((vtw && !f8_train) ? k : v, R, 64, "v"), gm = m2(gate ? g : q, R, 64, "g");
   if (qk8) {   // [R][128] e4m3, box (128 bytes, 64 rows), 128B swizzle
     qm = make_map<2>(q.data_ptr(), {(uint64_t)C, (uint64_t)R}, {(uint64_t)C}, {128, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "q8", CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
     km = make_map<2>(k.data_ptr(), {(uint64_t)C, (uint64_t)R}, {(uint64_t)C}, {128, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "k8", CU_TENSOR_MAP_DATA_TYPE_UINT8, 1);
@@ -1978,22 +2051,24 @@ std::vector<torch::Tensor> tri_front_impl(torch::Tensor x, torch::Tensor lnw, to
     C10_CUDA_CHECK(cudaFuncSetAttribute(tri_front_sm90<3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, fr::SMEM));
     C10_CUDA_CHECK(cudaFuncSetAttribute(tri_front_sm90<3, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, fr::SMEM));
     C10_CUDA_CHECK(cudaFuncSetAttribute(tri_front_sm90<3, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, fr::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_front_sm90<4, 1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, fr::SMEM));
     attr = true;
   }
   const int ntiles = (int)(R / fr::BM);
-  auto kern = qk8 ? (vtp == 2 ? tri_front_sm90<3, 2, true> : tri_front_sm90<3, 1, true>)
+  auto kern = f8_train ? tri_front_sm90<4, 1, false>
+             : qk8 ? (vtp == 2 ? tri_front_sm90<3, 2, true> : tri_front_sm90<3, 1, true>)
              : vtw ? (vtp == 2 ? tri_front_sm90<3, 2> : tri_front_sm90<3, 1>) : gate ? tri_front_sm90<4> : tri_front_sm90<3>;
-  kern<<<std::min(ntiles, num_sms(x.device().index())), fr::THREADS, fr::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), kern, dim3(std::min(ntiles, num_sms(x.device().index()))), dim3(fr::THREADS), fr::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, (float)eps, (float)(1.0 / scale), (int)trans, (int)h16, xm, wm, wbm, lw.data_ptr<float>(), lb.data_ptr<float>(), mp,
       qm, km, vm, gm, bias.data_ptr(), vtw ? reinterpret_cast<unsigned char*>(vt.data_ptr()) : nullptr, vtw ? vinv->data_ptr<float>() : nullptr,
-      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr);
+      vtw ? ovf->data_ptr<int>() : nullptr, qk8 ? qkinv->data_ptr<float>() : nullptr, (int)flip));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {q, k, v, g, bias, vt};
 }
 }  // namespace
 std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
-                                     torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate) {
-  auto r = tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, h16, gate, c10::nullopt, c10::nullopt);
+                                     torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, bool h16, bool gate, bool flip = false) {
+  auto r = tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, h16, gate, c10::nullopt, c10::nullopt, 2, c10::nullopt, flip);
   r.resize(5);
   return r;
 }
@@ -2002,9 +2077,9 @@ std::vector<torch::Tensor> tri_front(torch::Tensor x, torch::Tensor lnw, torch::
 // gate in the tail (h16, three projections).
 std::vector<torch::Tensor> tri_front_vt(torch::Tensor x, torch::Tensor lnw, torch::Tensor lnb, double eps, torch::Tensor w4, torch::Tensor wb16,
                                         torch::Tensor mask, int64_t B, int64_t L, double scale, bool trans, torch::Tensor vinv, torch::Tensor ovf, int64_t planes,
-                                        c10::optional<torch::Tensor> qkinv) {
+                                        c10::optional<torch::Tensor> qkinv, bool flip = false, bool gate = false) {
   TORCH_CHECK(planes == 1 || planes == 2, "planes: 1 (hi) or 2 (hi, lo)");
-  return tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, true, false, vinv, ovf, (int)planes, qkinv);
+  return tri_front_impl(x, lnw, lnb, eps, w4, wb16, mask, B, L, scale, trans, true, gate, vinv, ovf, (int)planes, qkinv, flip);
 }
 // out = x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo]); g, o, x [R, 128] bf16, wo [128, 128] bf16; drop [B, L, 128] bf16 or empty;
 // `out`: a contiguous bf16 [R, 128] to write into (a chunk's rows of a batch's output), else a new tensor; bo / gb: fp32 [128] or none
@@ -2052,10 +2127,10 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
   const int jb = (int)(L / tl::BM), grid = std::max(jb, std::min(ntiles, num_sms(x.device().index())) / jb * jb);   // a multiple of the j blocks
   // the update-only form is its own instantiation: the residual form (RES = true) is the kernel it always was
   auto tail = update ? (gln ? tri_tail_sm90<true, false> : tri_tail_sm90<false, false>) : (gln ? tri_tail_sm90<true, true> : tri_tail_sm90<false, true>);
-  tail<<<grid, tl::THREADS, gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tail, dim3(grid), dim3(tl::THREADS), gln ? tl::Cfg<true>::SMEM : tl::Cfg<false>::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, tr,
       bo.has_value() ? bo->data_ptr<float>() : nullptr, gb.has_value() ? gb->data_ptr<float>() : nullptr, gm, om, xm, wm, ym, wgm,
-      gln ? lnw->data_ptr<float>() : nullptr, gln ? lnb->data_ptr<float>() : nullptr, (float)eps);
+      gln ? lnw->data_ptr<float>() : nullptr, gln ? lnb->data_ptr<float>() : nullptr, (float)eps));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -2063,7 +2138,7 @@ torch::Tensor tri_tail(torch::Tensor g, torch::Tensor o, torch::Tensor x, torch:
 // dy, g, o [R, 128] bf16 (rows (b, i, j)), wo [128, 128] bf16, drop [B, L, 128] bf16 or empty
 // -> (do, dg [R, 128] bf16, delta fp32 [B, L, 4, L], seed [R, 128] bf16 = dy, dWo partials fp32 [grid, 128 * 128] for tri_wgrad)
 std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch::Tensor o, torch::Tensor wo, torch::Tensor drop,
-                                        int64_t B, int64_t L, bool trans, bool want_seed) {
+                                        int64_t B, int64_t L, bool trans, bool want_seed, bool h16_do = false) {
   for (const auto* t : {&dy, &g, &o}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == B * L * L * C, "dy / g / o: [R, 128] bf16");
   const long R = B * L * L;
   TORCH_CHECK(L % gb::BM == 0, "L % 128");
@@ -2071,7 +2146,7 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
   const bool dr = drop.defined() && drop.numel() > 0;
   if (dr) TORCH_CHECK(drop.scalar_type() == torch::kBFloat16 && drop.is_contiguous() && drop.numel() == B * L * C, "drop: [B, L, 128] bf16");
   auto opt = dy.options();
-  auto dO = torch::empty({R, C}, opt), dG = torch::empty({R, C}, opt), seed = want_seed ? torch::empty({R, C}, opt) : dy;
+  auto dO = torch::empty({R, C}, h16_do ? opt.dtype(torch::kHalf) : opt), dG = torch::empty({R, C}, opt), seed = want_seed ? torch::empty({R, C}, opt) : dy;
   auto delta = torch::empty({B, L, 4, L}, opt.dtype(torch::kFloat32));
   auto m2 = [&](const torch::Tensor& t, uint64_t rows, uint32_t br, const char* what) {
     return make_map<2>(t.data_ptr(), {(uint64_t)C, rows}, {(uint64_t)C}, {64, br}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
@@ -2080,15 +2155,22 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
     return make_map<4>(t.data_ptr(), {(uint64_t)C, (uint64_t)L, (uint64_t)L, (uint64_t)(rows / ((uint64_t)L * L))},
                        {(uint64_t)L * C, (uint64_t)C, (uint64_t)L * L * C}, {64, br, 1, 1}, CU_TENSOR_MAP_SWIZZLE_128B, what); };
   CUtensorMap ym = pm(dy, R, 128, "dy"), gm = m2(g, R, 128, "g"), om = m2(o, R, 128, "o"), wm = m2(wo, C, 128, "wo");
-  CUtensorMap dom = m2(dO, R, 64, "do"), dgm = m2(dG, R, 64, "dg"), sm_ = pm(seed, R, 64, "seed");
+  CUtensorMap dom = h16_do ? make_map<2>(dO.data_ptr(), {(uint64_t)C, (uint64_t)R}, {(uint64_t)C}, {64, 64}, CU_TENSOR_MAP_SWIZZLE_128B, "do", CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2)
+                           : m2(dO, R, 64, "do");
+  CUtensorMap dgm = m2(dG, R, 64, "dg"), sm_ = pm(seed, R, 64, "seed");
   static bool attr = false;
-  if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM)); attr = true; }
+  if (!attr) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(tri_gate_bwd_sm90<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, gb::SMEM));
+    attr = true;
+  }
   const int ntiles = (int)(R / gb::BM);
   const int jb = (int)(L / gb::BM), grid = std::max(jb, std::min(ntiles, num_sms(dy.device().index())) / jb * jb);
   auto dwo = torch::empty({grid, C * C}, opt.dtype(torch::kFloat32));
-  tri_gate_bwd_sm90<<<grid, gb::THREADS, gb::SMEM, at::cuda::getCurrentCUDAStream()>>>(
+  auto kern = h16_do ? tri_gate_bwd_sm90<true> : tri_gate_bwd_sm90<false>;
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), kern, dim3(grid), dim3(gb::THREADS), gb::SMEM, at::cuda::getCurrentCUDAStream(),
       (int)L, ntiles, dr ? reinterpret_cast<const __nv_bfloat16*>(drop.data_ptr<at::BFloat16>()) : nullptr, (int)trans, ym, gm, om, wm, dom, dgm, sm_,
-      delta.data_ptr<float>(), dwo.data_ptr<float>(), (int)want_seed);
+      delta.data_ptr<float>(), dwo.data_ptr<float>(), (int)want_seed));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dO, dG, delta, want_seed ? seed : torch::empty({0}, opt), dwo};
 }
@@ -2096,7 +2178,7 @@ std::vector<torch::Tensor> tri_gate_bwd(torch::Tensor dy, torch::Tensor g, torch
 // dq, dk, dv, dg [R, 128] bf16; db fp32 [B, 4, L, L]; x [R, 128] (the LN input); w4 [512, 128] bf16; wb [4, 128], lnw [128] fp32;
 // dpair [R, 128] bf16 (gate_bwd's seed; dx is added in place)
 void tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
-                  torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, double eps, torch::Tensor dpair, int64_t B, int64_t L, bool trans) {
+                  torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, double eps, torch::Tensor dpair, int64_t B, int64_t L, bool trans, bool flip = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x, &dpair}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(db.scalar_type() == torch::kFloat32 && db.is_contiguous() && db.numel() == B * NH * L * L, "db fp32 [B, 4, L, L]");
@@ -2115,35 +2197,45 @@ void tri_head_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::T
   if (!attr) { C10_CUDA_CHECK(cudaFuncSetAttribute(tri_head_bwd_sm90, cudaFuncAttributeMaxDynamicSharedMemorySize, hb::SMEM)); attr = true; }
   const int ntiles = (int)(R / hb::BM);
   tri_head_bwd_sm90<<<std::min(ntiles, num_sms(x.device().index())), hb::THREADS, hb::SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, wm, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>());
+      (int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, wm, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // the partial slots -> the parameter gradients (tri_grad_reduce, tri_param_finish): the tail of tri_wgrad / tri_hw_bwd
 std::vector<torch::Tensor> wgrad_finish(torch::Tensor slots, int splits, torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, torch::Tensor lnb,
-                                        torch::Tensor dwo_part, bool fp32_out) {
+                                        torch::Tensor dwo_part, bool fp32_out, bool ln_fp32_out = false) {
   auto stream = at::cuda::getCurrentCUDAStream();
   auto fopt = slots.options();
   auto mt = torch::empty({4L * C * C}, fopt), vec = torch::empty({8L * C + NH}, fopt), dwo32 = torch::empty({C * C}, fopt);
   const long nred = 4L * C * C + 8L * C + NH + C * C;
-  tri_grad_reduce<<<(int)((nred + 31) / 32), 256, 0, stream>>>(slots.data_ptr<float>(), splits, dwo_part.data_ptr<float>(),
-      (int)(dwo_part.numel() / (C * C)), mt.data_ptr<float>(), vec.data_ptr<float>(), dwo32.data_ptr<float>());
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_grad_reduce, dim3((int)((nred + 31) / 32)), dim3(256), 0, stream,
+      slots.data_ptr<float>(), splits, dwo_part.data_ptr<float>(),
+      (int)(dwo_part.numel() / (C * C)), mt.data_ptr<float>(), vec.data_ptr<float>(), dwo32.data_ptr<float>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   auto lw = lnw.to(torch::kFloat32).contiguous(), lb = lnb.to(torch::kFloat32).contiguous(), wbf = wb.to(torch::kFloat32).contiguous();
   auto oopt = fp32_out ? w4.options().dtype(torch::kFloat32) : w4.options();
+  auto lopt = (fp32_out || ln_fp32_out) ? w4.options().dtype(torch::kFloat32) : w4.options();
   torch::Tensor o8[8] = {torch::empty({C, C}, oopt), torch::empty({C, C}, oopt), torch::empty({C, C}, oopt), torch::empty({C, C}, oopt),
-                         torch::empty({C}, oopt), torch::empty({C}, oopt), torch::empty({NH, C}, oopt), torch::empty({C, C}, oopt)};
+                         torch::empty({C}, lopt), torch::empty({C}, lopt), torch::empty({NH, C}, oopt), torch::empty({C, C}, oopt)};
   const auto* w4p = reinterpret_cast<const __nv_bfloat16*>(w4.data_ptr<at::BFloat16>());
   if (fp32_out) {
-    Outs<float> O{{o8[0].data_ptr<float>(), o8[1].data_ptr<float>(), o8[2].data_ptr<float>(), o8[3].data_ptr<float>()}, o8[4].data_ptr<float>(),
-                  o8[5].data_ptr<float>(), o8[6].data_ptr<float>(), o8[7].data_ptr<float>()};
-    tri_param_finish<float><<<64 + C + 16, 256, 0, stream>>>(mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
-        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>());
+    Outs<float, float> O{{o8[0].data_ptr<float>(), o8[1].data_ptr<float>(), o8[2].data_ptr<float>(), o8[3].data_ptr<float>()}, o8[4].data_ptr<float>(),
+                         o8[5].data_ptr<float>(), o8[6].data_ptr<float>(), o8[7].data_ptr<float>()};
+    C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_param_finish<float, float>, dim3(64 + C + 16), dim3(256), 0, stream,
+        mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
+        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>()));
+  } else if (ln_fp32_out) {
+    Outs<__nv_bfloat16, float> O{{bf16ptr(o8[0]), bf16ptr(o8[1]), bf16ptr(o8[2]), bf16ptr(o8[3])}, o8[4].data_ptr<float>(),
+                                 o8[5].data_ptr<float>(), bf16ptr(o8[6]), bf16ptr(o8[7])};
+    C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_param_finish<__nv_bfloat16, float>, dim3(64 + C + 16), dim3(256), 0, stream,
+        mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
+        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>()));
   } else {
-    Outs<__nv_bfloat16> O{{bf16ptr(o8[0]), bf16ptr(o8[1]), bf16ptr(o8[2]), bf16ptr(o8[3])}, bf16ptr(o8[4]), bf16ptr(o8[5]), bf16ptr(o8[6]),
-                          bf16ptr(o8[7])};
-    tri_param_finish<__nv_bfloat16><<<64 + C + 16, 256, 0, stream>>>(mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
-        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>());
+    Outs<__nv_bfloat16, __nv_bfloat16> O{{bf16ptr(o8[0]), bf16ptr(o8[1]), bf16ptr(o8[2]), bf16ptr(o8[3])}, bf16ptr(o8[4]), bf16ptr(o8[5]), bf16ptr(o8[6]),
+                                         bf16ptr(o8[7])};
+    C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(), tri_param_finish<__nv_bfloat16, __nv_bfloat16>, dim3(64 + C + 16), dim3(256), 0, stream,
+        mt.data_ptr<float>(), vec.data_ptr<float>(), w4p, lw.data_ptr<float>(),
+        lb.data_ptr<float>(), wbf.data_ptr<float>(), O, dwo32.data_ptr<float>()));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {o8[0], o8[1], o8[2], o8[3], o8[4], o8[5], o8[6], o8[7]};
@@ -2153,7 +2245,7 @@ std::vector<torch::Tensor> wgrad_finish(torch::Tensor slots, int splits, torch::
 // fp32_out (master parameters) else bf16; dwo_part: gate_bwd's dWo partials [grid, 128 * 128]
 std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
                                      double eps, int64_t B, int64_t L, torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw, torch::Tensor lnb,
-                                     torch::Tensor dwo_part, bool fp32_out, bool trans) {
+                                     torch::Tensor dwo_part, bool fp32_out, bool trans, bool flip = false, bool ln_fp32_out = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(db.scalar_type() == torch::kFloat32 && db.is_contiguous() && db.numel() == B * NH * L * L, "db fp32 [B, 4, L, L]");
@@ -2171,17 +2263,17 @@ std::vector<torch::Tensor> tri_wgrad(torch::Tensor dq, torch::Tensor dk, torch::
   const int splits = std::max(1, std::min(ntiles, num_sms(x.device().index()) / 2));
   auto stream = at::cuda::getCurrentCUDAStream();
   auto slots = torch::empty({2L * splits * wg::SLOT}, fopt);
-  tri_wgrad_sm90<<<2 * splits, wg::THREADS, wg::SMEM, stream>>>((int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, db.data_ptr<float>(),
+  tri_wgrad_sm90<<<2 * splits, wg::THREADS, wg::SMEM, stream>>>((int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, db.data_ptr<float>(),
                                                                   slots.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return wgrad_finish(slots, splits, w4, wb, lnw, lnb, dwo_part, fp32_out);
+  return wgrad_finish(slots, splits, w4, wb, lnw, lnb, dwo_part, fp32_out, ln_fp32_out);
 }
 
 // tri_head_bwd + tri_wgrad in one launch (tri_hw_bwd_sm90): -> (dpair = dy + dx [R, 128] bf16, then tri_wgrad's eight).  dy [R, 128] bf16:
 // the residual's gradient (gate_bwd is called without its seed output)
 std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch::Tensor dv, torch::Tensor dg, torch::Tensor db, torch::Tensor x,
                                       torch::Tensor dy, double eps, int64_t B, int64_t L, torch::Tensor w4, torch::Tensor wb, torch::Tensor lnw,
-                                      torch::Tensor lnb, torch::Tensor dwo_part, bool fp32_out, bool trans) {
+                                      torch::Tensor lnb, torch::Tensor dwo_part, bool fp32_out, bool trans, bool flip = false, bool ln_fp32_out = false) {
   const long R = B * L * L;
   for (const auto* t : {&dq, &dk, &dv, &dg, &x, &dy}) TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kBFloat16 && t->is_contiguous() && t->numel() == R * C, "[R, 128] bf16 inputs");
   TORCH_CHECK(L % hb::BM == 0, "L % 128");
@@ -2203,11 +2295,11 @@ std::vector<torch::Tensor> tri_hw_bwd(torch::Tensor dq, torch::Tensor dk, torch:
   const int ntiles = (int)(R / hb::BM), G = std::max(1, std::min(ntiles / 2, num_sms(x.device().index()) / 4));   // ntiles is even (L % 128 == 0)
   auto slots = torch::empty({2L * G * wg::SLOT}, x.options().dtype(torch::kFloat32));
   auto sync = torch::zeros({G}, x.options().dtype(torch::kInt32));
-  tri_hw_bwd_sm90<<<4 * G, hb::THREADS, HW_SMEM, at::cuda::getCurrentCUDAStream()>>>(
-      (int)L, ntiles, (float)eps, (int)trans, m0, m1, m2_, m3, xm, wm, ym, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>(),
-      slots.data_ptr<float>(), sync.data_ptr<int>());
+  C10_CUDA_CHECK(fjepdl::launch(mod_pdl_on(L), tri_hw_bwd_sm90, dim3(4 * G), dim3(hb::THREADS), HW_SMEM, at::cuda::getCurrentCUDAStream(),
+      (int)L, ntiles, (float)eps, (int)trans, (int)flip, m0, m1, m2_, m3, xm, wm, ym, pm, db.data_ptr<float>(), wbf.data_ptr<float>(), lw.data_ptr<float>(),
+      slots.data_ptr<float>(), sync.data_ptr<int>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  auto g = wgrad_finish(slots, G, w4, wbf, lw, lnb, dwo_part, fp32_out);
+  auto g = wgrad_finish(slots, G, w4, wbf, lw, lnb, dwo_part, fp32_out, ln_fp32_out);
   return {dpair, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]};
 }
 
@@ -2424,24 +2516,63 @@ std::vector<torch::Tensor> tri_pack_wide(torch::Tensor wq, torch::Tensor wk, tor
   return {wpk, wb8, wo16, fold};
 }
 
+// Single-CTA kernel: per-head power-of-two V scale from Wv rows [256..383] of w4 [512, 128] bf16 (zero extra HBM pass over activations)
+__global__ void __launch_bounds__(128) tri_f8_vscale_k(const __nv_bfloat16* __restrict__ w4,
+                                                       float* __restrict__ vscale, float* __restrict__ vinv) {
+  const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const __nv_bfloat16* base = w4 + (2 * C + h * 32) * C;
+  float sum2 = 0.f;
+  for (int i = lane; i < 32 * C; i += 32) {
+    const float v = __bfloat162float(base[i]);
+    sum2 = fmaf(v, v, sum2);
+  }
+#pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) sum2 += __shfl_xor_sync(0xffffffffu, sum2, o);
+  if (lane == 0) {
+    const float rms = fmaxf(sqrtf(sum2 * (1.f / 32.f)), 1e-6f);
+    // 12-sigma headroom -> max(|V_8|) <= ~448/2, zero saturation
+    const float vs = exp2f(ceilf(log2f(fmaxf(rms * (12.f / 448.f), 9.31322575e-10f))));
+    vscale[h] = vs;
+    vinv[h] = 1.f / vs;
+  }
+}
+
+std::vector<torch::Tensor> tri_f8_vscale(torch::Tensor w4) {
+  TORCH_CHECK(w4.is_cuda() && w4.scalar_type() == torch::kBFloat16 && w4.is_contiguous() && w4.numel() == 4 * C * C, "w4 [512, 128] bf16");
+  auto opt = w4.options().dtype(torch::kFloat32);
+  auto vscale = torch::empty({NH}, opt), vinv = torch::empty({NH}, opt);
+  tri_f8_vscale_k<<<1, 128, 0, at::cuda::getCurrentCUDAStream()>>>(bf16c(w4), vscale.data_ptr<float>(), vinv.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {vscale, vinv};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("tri_f8_vscale", &tri_f8_vscale, "Compute per-head FP8 V scale from packed w4 in 1 launch");
   m.def("tri_front_wide", &tri_front_wide, "sm90 TriangleAttention front at d_pair 256 / 8 heads x 32 (inference): LN + q|k|v|g + head-major bias / scale",
         py::arg("x"), py::arg("fold"), py::arg("eps"), py::arg("wpk"), py::arg("wb8"), py::arg("mask"), py::arg("B"),
         py::arg("L"), py::arg("nh"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = true, py::arg("gb") = py::none(), py::arg("packed") = false, py::arg("vinv") = py::none(), py::arg("ovf") = py::none());
   m.def("tri_pack_wide", &tri_pack_wide, "sm90 TriangleAttention wide weight pack, LayerNorm folded: (wpk [4C, C], wb8 [8, C], wo16 [C, C] bf16, fold [2, 4C + 8] fp32)");
-  m.def("tri_hw_bwd", &tri_hw_bwd, "sm90 TriangleAttention head backward + parameter gradients in one launch: (dpair = dy + dx, then tri_wgrad's eight)");
-  m.def("tri_wgrad", &tri_wgrad, "sm90 TriangleAttention parameter gradients: (dWq, dWk, dWv, dWg [128,128], dgamma, dbeta [128], dWb [4,128], dWo [128,128])");
+  m.def("tri_hw_bwd", &tri_hw_bwd, "sm90 TriangleAttention head backward + parameter gradients in one launch: (dpair = dy + dx, then tri_wgrad's eight)",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("dy"), py::arg("eps"), py::arg("B"), py::arg("L"),
+        py::arg("w4"), py::arg("wb"), py::arg("lnw"), py::arg("lnb"), py::arg("dwo_part"), py::arg("fp32_out"), py::arg("trans") = false, py::arg("flip") = false, py::arg("ln_fp32_out") = false);
+  m.def("tri_wgrad", &tri_wgrad, "sm90 TriangleAttention parameter gradients: (dWq, dWk, dWv, dWg [128,128], dgamma, dbeta [128], dWb [4,128], dWo [128,128])",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("eps"), py::arg("B"), py::arg("L"),
+        py::arg("w4"), py::arg("wb"), py::arg("lnw"), py::arg("lnb"), py::arg("dwo_part"), py::arg("fp32_out"), py::arg("trans") = false, py::arg("flip") = false, py::arg("ln_fp32_out") = false);
   m.def("tri_pack", &tri_pack, "sm90 TriangleAttention weight pack: (w4 [512,128] bf16, wb16 [16,128] bf16, wo16 [128,128] bf16) in one launch");
-  m.def("tri_head_bwd", &tri_head_bwd, "sm90 TriangleAttention head backward: projection dgrad + LN backward, dx added into dpair");
-  m.def("tri_gate_bwd", &tri_gate_bwd, "sm90 TriangleAttention gate backward: (do, dg, delta, seed); dWo added into a fp32 accumulator");
+  m.def("tri_head_bwd", &tri_head_bwd, "sm90 TriangleAttention head backward: projection dgrad + LN backward, dx added into dpair",
+        py::arg("dq"), py::arg("dk"), py::arg("dv"), py::arg("dg"), py::arg("db"), py::arg("x"), py::arg("w4"), py::arg("wb"), py::arg("lnw"),
+        py::arg("eps"), py::arg("dpair"), py::arg("B"), py::arg("L"), py::arg("trans") = false, py::arg("flip") = false);
+  m.def("tri_gate_bwd", &tri_gate_bwd, "sm90 TriangleAttention gate backward: (do, dg, delta, seed); dWo added into a fp32 accumulator",
+        py::arg("dy"), py::arg("g"), py::arg("o"), py::arg("wo"), py::arg("drop"), py::arg("B"), py::arg("L"), py::arg("trans") = false,
+        py::arg("want_seed") = true, py::arg("h16_do") = false);
   m.def("tri_tail", &tri_tail, "sm90 TriangleAttention tail: x + drop o ((sigmoid(g [+ gb]) o o) . Wo^T [+ bo])", py::arg("g"),
         py::arg("o"), py::arg("x"), py::arg("wo"), py::arg("drop"), py::arg("L"), py::arg("trans") = false, py::arg("out") = py::none(),
         py::arg("bo") = py::none(), py::arg("gb") = py::none(), py::arg("wg") = py::none(), py::arg("lnw") = py::none(),
         py::arg("lnb") = py::none(), py::arg("eps") = 1e-5, py::arg("update") = false);
   m.def("tri_front_vt", &tri_front_vt, "sm90 TriangleAttention front with V as e4m3 hi / lo V^T planes (static per-head scale)",
         py::arg("x"), py::arg("lnw"), py::arg("lnb"), py::arg("eps"), py::arg("w4"), py::arg("wb16"), py::arg("mask"), py::arg("B"), py::arg("L"), py::arg("scale"),
-        py::arg("trans"), py::arg("vinv"), py::arg("ovf"), py::arg("planes") = 2, py::arg("qkinv") = py::none());
+        py::arg("trans"), py::arg("vinv"), py::arg("ovf"), py::arg("planes") = 2, py::arg("qkinv") = py::none(), py::arg("flip") = false, py::arg("gate") = false);
   m.def("tri_front", &tri_front, "sm90 TriangleAttention front: LN + q|k|v|g projections + head-major (masked) bias / scale",
         py::arg("x"), py::arg("lnw"), py::arg("lnb"), py::arg("eps"), py::arg("w4"), py::arg("wb16"), py::arg("mask"), py::arg("B"),
-        py::arg("L"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = false, py::arg("gate") = true);
+        py::arg("L"), py::arg("scale"), py::arg("trans") = false, py::arg("h16") = false, py::arg("gate") = true, py::arg("flip") = false);
 }

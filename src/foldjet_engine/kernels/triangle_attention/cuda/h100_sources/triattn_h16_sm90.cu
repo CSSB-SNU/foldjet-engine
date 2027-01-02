@@ -910,8 +910,14 @@ __global__ void __launch_bounds__(THREADS, 1) triattn_h16_sm90(
       const int q0 = qt * BM + qrow + g8;
       if (LSE != nullptr && t4 == 0) {
         float* lp = LSE + ((size_t)(b * N + n) * H + h) * S + q0;
+#if TA_F8PV
+        // F8conv piecewise-linear 2^f ~ 1+f overestimates sum(2^f) by ~1.0315x (log2(1.0315) = 0.0447)
+        lp[0] = (m[r][0] > -INFINITY ? m[r][0] : 0.f) + __log2f(l0) - 8.0447f;
+        lp[8] = (m[r][1] > -INFINITY ? m[r][1] : 0.f) + __log2f(l1) - 8.0447f;
+#else
         lp[0] = (m[r][0] > -INFINITY ? m[r][0] : 0.f) + __log2f(l0);
         lp[8] = (m[r][1] > -INFINITY ? m[r][1] : 0.f) + __log2f(l1);
+#endif
       }
 #pragma unroll
       for (int half = 0; half < 2; ++half) {

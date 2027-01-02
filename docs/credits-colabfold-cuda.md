@@ -256,3 +256,17 @@ New rows are added at the end by each port, with the colabfold-cuda commit hash 
   `layernorm/triton/transpose.py`, `layernorm_linear/triton/{stats,te_style}.py` (`tl.maximum(var, 0.0)`); test `tests/gpu/test_ln_onepass_variance.py`.
   The engine's CUDA LayerNorms (and the colabfold-cuda copies in `pair_block/cuda/*_cf.cu`) are two-pass or already clamped
 - `Co-authored-by` trailers of da15199c: Zhen Cao (zhencao2006), Kieran Didi (kierandidi), Carson Andorf (andorfc), David Hyunyoo Jang (daylight-00)
+
+## TriangleAttention training forward cores (BF16 + base-2 LSE) & training PDL / warp-uniform split (H100)
+
+- upstream: `af3/src/flash90.cuh` (`flash90K` / `shortBias200` and `streamRows16_4x3K`, exact `--approx 0` schedules) and `dev/opus/TECHNIQUES.md`
+  sections 2.1–2.2 (Hopper PDL `griddepcontrol.wait`/`launch_dependents`, warp-uniform `setmaxnreg` warpgroup split, disjoint `S`/`P` register
+  overlap) @ 147b299c2480468cd6f58784368d408c1cdc2853
+- engine: `src/foldjet_engine/kernels/triangle_attention/cuda/h100_sources/triattn_train_cf.cuh`, `triattn_train_cf_sm90.cu`, routing in
+  `h100_sm90.py` (`TRAIN_CF_CORE`, `TRAIN_CF_MAX_L = 256`), plus Hopper PDL and warp-uniform `wg` spill elimination in `triattn_bwd_sm90.cu`
+  and `triattn_mod_sm90.cu`
+- changed: native BF16 `Q`/`K`/`V`/`sbias` operands with exact FP32 score and `[O | l]` WGMMA accumulation (`m64n64k16.f32.bf16.bf16` and
+  `m64n40k16.f32.bf16.bf16`), base-2 FP32 LSE output `[B, N, H, S]` matching `triattn_bwd_sm90.cu`, Hopper PDL auto-gated to `L <= 128`
+  (with env overrides `FJE_TRIATTN_{TRAIN_CF,BWD,MOD}_PDL`), and `FRESH_DBIAS` overwrite fix in `triattn_bwd_qw_sm90`/`triattn_bwd_q8_sm90`.
+  No `--approx` or FP8 paths taken
+- contributors: as for the `flash90.cuh` and `TECHNIQUES.md` entries above

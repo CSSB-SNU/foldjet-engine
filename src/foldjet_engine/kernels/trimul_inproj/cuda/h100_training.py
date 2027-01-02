@@ -6,12 +6,47 @@ D256/384/512 use ``h100_wide_training`` (its own saved set). Every call owns its
 saved tensors; there is no global activation or weight cache.
 """
 
+import os
 import torch
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_bmm as _H100_BMM
+from foldjet_engine.kernels.trimul_inproj.cuda._h100_bmm_lt_bidir import LT_BIDIR
 from torch.autograd.function import once_differentiable
 from foldjet_engine.kernels._compile import opaque
 from foldjet_engine.kernels.trimul_inproj.cuda import _h100_runtime as T
 from foldjet_engine.kernels.trimul_inproj.cuda import h100_wide_training as WIDE
+
+BIDIR_K1_V2 = os.environ.get("FJE_BIDIR_K1_V2", "1") != "0"
+BIDIR_B1_V2 = os.environ.get("FJE_BIDIR_B1_V2", "1") != "0"
+BIDIR_B7_V2 = os.environ.get("FJE_BIDIR_B7_V2", "1") != "0"
+BIDIR_B1B7_V4 = os.environ.get("FJE_BIDIR_B1B7_V4", "1") != "0"
+
+_BIDIR_FP8_CACHE: dict = {}
+_ZT_FP8_STATES: dict = {}
+
+
+def _get_zt_fp8_state(key, device):
+    st = _ZT_FP8_STATES.get(key)
+    if st is None:
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+
+        if len(_ZT_FP8_STATES) >= 64:
+            _ZT_FP8_STATES.pop(next(iter(_ZT_FP8_STATES)))
+        st = F8.BidirFP8State.create(device, headroom=1.25, fast_accum=True)
+        _ZT_FP8_STATES[key] = st
+    return st
+
+
+def _use_zt_fp8(n: int, x: torch.Tensor, mask: torch.Tensor, direction: int = 0) -> bool:
+    """Zero-Transpose tc8_bidir_sm90 FP8 beats BF16 at both L=384 (-36 us) and L=768 (-163 us) with upd_rms <= 3.7%."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
+    return bool(_S.TRIMUL_FP8 and direction == 0 and x.shape[-1] == 128 and x.shape[0] == 1 and mask.ndim == 1 and n in (384, 768))
+
+
+def _cache_bidir_fp8(ab: torch.Tensor, entry) -> None:
+    if len(_BIDIR_FP8_CACHE) >= 32:
+        _BIDIR_FP8_CACHE.pop(next(iter(_BIDIR_FP8_CACHE)))
+    _BIDIR_FP8_CACHE[(ab.data_ptr(), tuple(ab.shape))] = entry
 
 
 def _backward_transposes(leaves):
@@ -65,47 +100,138 @@ def _fold(t, n):
     return t.view(-1, n, n)
 
 
-def _contract(ab, n, direction=0):
+def _contract(ab, n, direction=0, site_ptr: int = 0):
     """Planes [512, B n, n] -> tri [256, B n, n]: outgoing (left right^T) on the first 128 channels, incoming (left^T right) on the
     rest, every sample in the same two cuBLAS calls. direction 1 / 2 (a single-direction module with hidden 256 = 2 D: per token
     the bidirectional shapes, see ``bidirectional_trimul``): planes [left | right] (256 each), all 256 channels outgoing / incoming
     in one call."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
     tri = ab.new_empty((256, ab.shape[1], n))
     f = lambda t: _fold(t, n)
+    if _S.TRIMUL_FP8 and n >= 1280 and n % 64 == 0:
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+        site = (site_ptr, direction, n, ab.shape[1])
+        if direction in (1, 2):
+            l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(f(ab[:256]), (*site, "l"))
+            r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(f(ab[256:]), (*site, "r"))
+            _cache_bidir_fp8(ab, (site, (l8, l8t, sl, r8, r8t, sr)))
+            if direction == 1:
+                _FP8.contract_e4m3_scaled(l8, r8, f(tri), sl, sr)
+            else:
+                _FP8.contract_e4m3_scaled(l8t, r8t, f(tri), sl, sr)
+        else:
+            lo8, lo8t, slo = _FP8.quant_dual_e4m3_delayed(f(ab[:128]), (*site, "lo"))
+            ro8, ro8t, sro = _FP8.quant_dual_e4m3_delayed(f(ab[256:384]), (*site, "ro"))
+            li8, li8t, sli = _FP8.quant_dual_e4m3_delayed(f(ab[128:256]), (*site, "li"))
+            ri8, ri8t, sri = _FP8.quant_dual_e4m3_delayed(f(ab[384:]), (*site, "ri"))
+            _cache_bidir_fp8(ab, (site, (lo8, lo8t, slo, ro8, ro8t, sro, li8, li8t, sli, ri8, ri8t, sri)))
+            _FP8.contract_e4m3_scaled(lo8, ro8, f(tri[:128]), slo, sro)
+            _FP8.contract_e4m3_scaled(li8t, ri8t, f(tri[128:]), sli, sri)
+        return tri
     if direction == 1:
-        _H100_BMM.bmm(f(ab[:256]), f(ab[256:]).transpose(-1, -2), out=f(tri))
+        _H100_BMM.contract(f(ab[:256]), f(ab[256:]).transpose(-1, -2), f(tri), table=LT_BIDIR)
     elif direction == 2:
-        _H100_BMM.bmm(f(ab[:256]).transpose(-1, -2), f(ab[256:]), out=f(tri))
+        _H100_BMM.contract(f(ab[:256]).transpose(-1, -2), f(ab[256:]), f(tri), table=LT_BIDIR)
     else:
-        _H100_BMM.bmm(f(ab[:128]), f(ab[256:384]).transpose(-1, -2), out=f(tri[:128]))
-        _H100_BMM.bmm(f(ab[128:256]).transpose(-1, -2), f(ab[384:]), out=f(tri[128:]))
+        _H100_BMM.contract(f(ab[:128]), f(ab[256:384]).transpose(-1, -2), f(tri[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[128:256]).transpose(-1, -2), f(ab[384:]), f(tri[128:]), table=LT_BIDIR)
     return tri
 
 
-def _contract_grads(ab, dt, n, direction=0):
+def _contract_grads(ab, dt, n, direction=0, site_ptr: int = 0):
     """dl / dr (the gradients of the left / right planes) from dt, pairing the planes as ``_contract``."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
     dl = torch.empty_like(dt)
     dr = torch.empty_like(dt)
     f = lambda t: _fold(t, n)  # batched samples: every sample in the same cuBLAS calls
+    if _S.TRIMUL_FP8 and n >= 1280 and n % 64 == 0:
+        from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+        cached = _BIDIR_FP8_CACHE.get((ab.data_ptr(), tuple(ab.shape)))
+        site = (site_ptr, direction, n, ab.shape[1])
+        if direction in (1, 2):
+            if cached is not None and cached[0] == site:
+                l8, l8t, sl, r8, r8t, sr = cached[1]
+            else:
+                l8, l8t, sl = _FP8.quant_dual_e4m3_delayed(f(ab[:256]), (*site, "l"))
+                r8, r8t, sr = _FP8.quant_dual_e4m3_delayed(f(ab[256:]), (*site, "r"))
+            dt8, dt8t, sdt = _FP8.quant_dual_e4m3_delayed(f(dt), (*site, "dt"))
+            if direction == 1:
+                _FP8.contract_e4m3_scaled(dt8, r8t, f(dl), sdt, sr)
+                _FP8.contract_e4m3_scaled(dt8t, l8t, f(dr), sdt, sl)
+            else:
+                _FP8.contract_e4m3_scaled(r8, dt8, f(dl), sr, sdt)
+                _FP8.contract_e4m3_scaled(l8, dt8t, f(dr), sl, sdt)
+            for tag in ("l", "r", "dt"):
+                st = _FP8.get_delayed_scale_state((*site, tag))
+                if st is not None:
+                    _FP8.update_delayed_scale(st)
+        else:
+            if cached is not None and cached[0] == site:
+                lo8, lo8t, slo, ro8, ro8t, sro, li8, li8t, sli, ri8, ri8t, sri = cached[1]
+            else:
+                lo8, lo8t, slo = _FP8.quant_dual_e4m3_delayed(f(ab[:128]), (*site, "lo"))
+                ro8, ro8t, sro = _FP8.quant_dual_e4m3_delayed(f(ab[256:384]), (*site, "ro"))
+                li8, li8t, sli = _FP8.quant_dual_e4m3_delayed(f(ab[128:256]), (*site, "li"))
+                ri8, ri8t, sri = _FP8.quant_dual_e4m3_delayed(f(ab[384:]), (*site, "ri"))
+            dto8, dto8t, sdto = _FP8.quant_dual_e4m3_delayed(f(dt[:128]), (*site, "dto"))
+            dti8, dti8t, sdti = _FP8.quant_dual_e4m3_delayed(f(dt[128:]), (*site, "dti"))
+            _FP8.contract_e4m3_scaled(dto8, ro8t, f(dl[:128]), sdto, sro)
+            _FP8.contract_e4m3_scaled(dto8t, lo8t, f(dr[:128]), sdto, slo)
+            _FP8.contract_e4m3_scaled(ri8, dti8, f(dl[128:]), sri, sdti)
+            _FP8.contract_e4m3_scaled(li8, dti8t, f(dr[128:]), sli, sdti)
+            for tag in ("lo", "ro", "li", "ri", "dto", "dti"):
+                st = _FP8.get_delayed_scale_state((*site, tag))
+                if st is not None:
+                    _FP8.update_delayed_scale(st)
+        return dl, dr
     if direction == 1:
-        _H100_BMM.bmm(f(dt), f(ab[256:]), out=f(dl))
-        _H100_BMM.bmm(f(dt).transpose(-1, -2), f(ab[:256]), out=f(dr))
+        _H100_BMM.contract(f(dt), f(ab[256:]), f(dl), table=LT_BIDIR)
+        _H100_BMM.contract(f(dt).transpose(-1, -2), f(ab[:256]), f(dr), table=LT_BIDIR)
     elif direction == 2:
-        _H100_BMM.bmm(f(ab[256:]), f(dt).transpose(-1, -2), out=f(dl))
-        _H100_BMM.bmm(f(ab[:256]), f(dt), out=f(dr))
+        _H100_BMM.contract(f(ab[256:]), f(dt).transpose(-1, -2), f(dl), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[:256]), f(dt), f(dr), table=LT_BIDIR)
     else:
-        _H100_BMM.bmm(f(dt[:128]), f(ab[256:384]), out=f(dl[:128]))
-        _H100_BMM.bmm(f(dt[:128]).transpose(-1, -2), f(ab[:128]), out=f(dr[:128]))
-        _H100_BMM.bmm(f(ab[384:]), f(dt[128:]).transpose(-1, -2), out=f(dl[128:]))
-        _H100_BMM.bmm(f(ab[128:256]), f(dt[128:]), out=f(dr[128:]))
+        _H100_BMM.contract(f(dt[:128]), f(ab[256:384]), f(dl[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(dt[:128]).transpose(-1, -2), f(ab[:128]), f(dr[:128]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[384:]), f(dt[128:]).transpose(-1, -2), f(dl[128:]), table=LT_BIDIR)
+        _H100_BMM.contract(f(ab[128:256]), f(dt[128:]), f(dr[128:]), table=LT_BIDIR)
     return dl, dr
 
 
-def _front(d):
-    """D128 front: input LayerNorm + gated projections -> planes [512, n, n] on the tuned inference K1 build (D256 / D384 / D512 take the
-    wide port, ``h100_wide_training``: ``WIDE.supports`` is true on every cell ``trimul_h100`` routes here)."""
+def _can_k1_v2(d) -> bool:
+    n = d["n"]
+    wq = d["leaves"][1:5]
+    return (
+        BIDIR_K1_V2
+        and n >= 256
+        and n % 64 == 0
+        and d["x"].dtype == torch.bfloat16
+        and all(w.shape == (256, 128) and w.dtype == torch.bfloat16 and w.is_contiguous() for w in wq)
+    )
+
+
+def _front(d, *, save_xn: bool = False):
+    """D128 front: input LayerNorm + gated projections -> planes [512, n, n] (uses self-paced wave-balanced
+    ``k1self_bidir`` when supported, else falls back to tuned inference K1)."""
     if d["x"].shape[-1] != 128:
         raise NotImplementedError("h100_training._front: D128 only")
+    if _can_k1_v2(d):
+        from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_front_v2 as K1V2
+
+        return K1V2.front_bidir(
+            d["x"],
+            d["mask"],
+            d["gi"],
+            d["bi"],
+            wq=d["leaves"][1:5],
+            save_xn=save_xn,
+        )
+    if save_xn:
+        raise RuntimeError("_front(save_xn=True) requires k1self_bidir")
     from foldjet_engine.kernels.trimul_inproj.cuda import _h100_infer_kernel as K
     from foldjet_engine.kernels.trimul_inproj.cuda import h100_inference as INF
 
@@ -145,6 +271,97 @@ def _front(d):
     return ab
 
 
+def _use_direct_fp8(n: int, x: torch.Tensor, mask: torch.Tensor) -> bool:
+    """Direct FP8 K1 (TMN_K1_F8) beats BF16 and separate-pass quant_dual at L >= 1024 (at L=384/768 BF16 is faster)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_single as _S
+
+    return bool(_S.TRIMUL_FP8 and x.shape[-1] == 128 and x.shape[0] == 1 and mask.ndim == 1 and n >= 1024 and n % 64 == 0)
+
+
+def _front_fp8(d, site):
+    """D128 direct-FP8 front: emits e4m3 planes [512, n, n] directly from TMN_K1_F8 (half the write BW, zero BF16 ab)."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+    from foldjet_engine.kernels.trimul_inproj.cuda import h100_b200style_direct as DIRECT
+
+    n = d["n"]
+    x = d["x"]
+    leaves = d["leaves"]
+    weights = [w.contiguous() for w in leaves[1:5]]
+    mask = d["mask"].to(torch.bool).contiguous()
+    xs = x.new_empty((n * n, 2), dtype=torch.float32)
+    abq = torch.empty((512, n, n), dtype=torch.float8_e4m3fn, device=x.device)
+
+    k1_key = (*site, "k1")
+    state = _FP8.get_k1_fp8_state(k1_key)
+    if state is None:
+        state = _FP8.init_k1_fp8_state(k1_key, x.device, channels=512)
+        scale, qinv, amax = state
+        # Probe once with qinv=1 to calibrate pow2 scale with 2x headroom, then emit calibrated e4m3 planes.
+        DIRECT.front(x, weights, mask, d["gi"], d["bi"], abq, xs, qinv=qinv, transposed=False, wcache=None, amax=amax)
+        _FP8.update_k1_fp8_scale(state)
+        DIRECT.front(x, weights, mask, d["gi"], d["bi"], abq, xs, qinv=qinv, transposed=False, wcache=None, amax=amax)
+        return abq, scale
+    scale, qinv, amax = state
+    DIRECT.front(x, weights, mask, d["gi"], d["bi"], abq, xs, qinv=qinv, transposed=False, wcache=None, amax=amax)
+    return abq, scale
+
+
+def _contract_fp8(abq, n, direction, scale):
+    """Contract direct-FP8 e4m3 planes [512, n, n] -> tri [256, n, n] BF16."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+    tri = torch.empty((256, abq.shape[1], n), dtype=torch.bfloat16, device=abq.device)
+    if direction == 1:
+        _FP8.contract_e4m3_scaled(abq[:256], abq[256:], tri, scale, scale)
+    elif direction == 2:
+        _FP8.contract_e4m3_scaled(_FP8.transpose_e4m3(abq[:256]), _FP8.transpose_e4m3(abq[256:]), tri, scale, scale)
+    else:
+        _FP8.contract_e4m3_scaled(abq[:128], abq[256:384], tri[:128], scale, scale)
+        li8t = _FP8.transpose_e4m3(abq[128:256])
+        ri8t = _FP8.transpose_e4m3(abq[384:])
+        _FP8.contract_e4m3_scaled(li8t, ri8t, tri[128:], scale, scale)
+    return tri
+
+
+def _contract_grads_fp8(abq, dt, n, direction, site_ptr: int):
+    """Backward contractions from saved direct-FP8 e4m3 planes abq [512, n, n] and BF16 dt [256, n, n]."""
+    from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+    dl = torch.empty_like(dt)
+    dr = torch.empty_like(dt)
+    site = (site_ptr, direction, n, abq.shape[1])
+    k1_state = _FP8.get_k1_fp8_state((*site, "k1"))
+    if k1_state is None:
+        raise RuntimeError("Direct FP8 backward missing calibrated K1 scale state")
+    scale = k1_state[0]
+    if direction in (1, 2):
+        dt8, dt8t, sdt = _FP8.quant_dual_e4m3_delayed(dt, (*site, "dt"))
+        if direction == 1:
+            _FP8.contract_e4m3_scaled(dt8, _FP8.transpose_e4m3(abq[256:]), dl, sdt, scale)
+            _FP8.contract_e4m3_scaled(dt8t, _FP8.transpose_e4m3(abq[:256]), dr, sdt, scale)
+        else:
+            _FP8.contract_e4m3_scaled(abq[256:], dt8, dl, scale, sdt)
+            _FP8.contract_e4m3_scaled(abq[:256], dt8t, dr, scale, sdt)
+        st = _FP8.get_delayed_scale_state((*site, "dt"))
+        if st is not None:
+            _FP8.update_delayed_scale(st)
+    else:
+        dto8, dto8t, sdto = _FP8.quant_dual_e4m3_delayed(dt[:128], (*site, "dto"))
+        dti8, dti8t, sdti = _FP8.quant_dual_e4m3_delayed(dt[128:], (*site, "dti"))
+        ro8t = _FP8.transpose_e4m3(abq[256:384])
+        lo8t = _FP8.transpose_e4m3(abq[:128])
+        _FP8.contract_e4m3_scaled(dto8, ro8t, dl[:128], sdto, scale)
+        _FP8.contract_e4m3_scaled(dto8t, lo8t, dr[:128], sdto, scale)
+        _FP8.contract_e4m3_scaled(abq[384:], dti8, dl[128:], scale, sdti)
+        _FP8.contract_e4m3_scaled(abq[128:256], dti8t, dr[128:], scale, sdti)
+        for tag in ("dto", "dti"):
+            st = _FP8.get_delayed_scale_state((*site, tag))
+            if st is not None:
+                _FP8.update_delayed_scale(st)
+    _FP8.update_k1_fp8_scale(k1_state)
+    return dl, dr
+
+
 def _forward_fake(leaves, mask, ds, direction=0):
     """Return output, activations, FP32 LN statistics and per-forward weight pack."""
     x = leaves[0]
@@ -153,9 +370,10 @@ def _forward_fake(leaves, mask, ds, direction=0):
     if WIDE.supports(d, n):
         return [torch.empty_like(x), *WIDE.saved_like(x, selected=T.bidi_training(x))]
     rows = x.shape[0] * n  # batched samples: planes [c, B n, n], statistics [2 B n n]
+    ab_dtype = torch.float8_e4m3fn if (_use_direct_fp8(n, x, mask) or _use_zt_fp8(n, x, mask, direction)) else x.dtype
     return [
         torch.empty_like(x),
-        x.new_empty((4 * d, rows, n)),
+        x.new_empty((4 * d, rows, n), dtype=ab_dtype),
         x.new_empty((2 * d, rows, n)),
         torch.empty_like(x),
         x.new_empty((2 * rows * n,), dtype=torch.float32),
@@ -178,11 +396,30 @@ def forward(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Tensor, di
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_output as O
 
         d = _data(leaves, mask, ds)
-        # Same K1 body/schedule as the selected training reference.
-        ab = _front(d)
-        tri = _contract(ab, n, direction)
-        y, s = O.output(d, tri, ln=3, stats=2, method=-1)
-        return [y, ab, tri, s["xn"].reshape_as(x), s["ro"], d["w1"], x.new_empty((0,), dtype=torch.float32)]
+        if _use_zt_fp8(n, x, mask, direction):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+            st = _get_zt_fp8_state((d["wp"].data_ptr(), n, x.device.index), x.device)
+            y, ab, tri, xn, ro, w1 = TC8._zt_bidir_fp8_fwd(leaves, mask, ds, st)
+            return [y, ab, tri, xn, ro, w1, x.new_empty((0,), dtype=torch.float32)]
+        if _use_direct_fp8(n, x, mask):
+            site = (d["wp"].data_ptr(), direction, n, n)
+            ab, scale = _front_fp8(d, site)
+            tri = _contract_fp8(ab, n, direction, scale)
+            y, s = O.output(d, tri, ln=3, stats=2, method=-1)
+            xn = s["xn"].reshape_as(x)
+        elif _can_k1_v2(d):
+            ab, xn = _front(d, save_xn=True)
+            tri = _contract(ab, n, direction, site_ptr=d["wp"].data_ptr())
+            y, s = O.output(d, tri, ln=2, stats=2, method=-1)
+            xn = xn.reshape_as(x)
+        else:
+            # Same K1 body/schedule as the selected training reference.
+            ab = _front(d)
+            tri = _contract(ab, n, direction, site_ptr=d["wp"].data_ptr())
+            y, s = O.output(d, tri, ln=3, stats=2, method=-1)
+            xn = s["xn"].reshape_as(x)
+        return [y, ab, tri, xn, s["ro"], d["w1"], x.new_empty((0,), dtype=torch.float32)]
 
 
 def _forward_nograd_fake(leaves, mask, ds, direction=0):
@@ -200,9 +437,26 @@ def forward_nograd(leaves: list[torch.Tensor], mask: torch.Tensor, ds: torch.Ten
             return WIDE.forward(leaves, mask, ds)[0]
         from foldjet_engine.kernels.trimul_inproj.cuda import h100_output as O
 
-        d = _data(leaves, mask, ds)
-        ab = _front(d)
-        tri = _contract(ab, n, direction)
+        skip_pack = (
+            BIDIR_K1_V2
+            and n >= 256
+            and n % 64 == 0
+            and x.dtype == torch.bfloat16
+            and all(w.shape == (256, 128) and w.dtype == torch.bfloat16 and w.is_contiguous() for w in leaves[1:5])
+        )
+        d = _data(leaves, mask, ds, packed=x.new_empty((0, 0)) if skip_pack else None)
+        if _use_direct_fp8(n, x, mask):
+            from foldjet_engine.kernels.trimul_inproj.cuda import _h100_fp8 as _FP8
+
+            site = (d["wp"].data_ptr(), direction, n, n)
+            ab, scale = _front_fp8(d, site)
+            tri = _contract_fp8(ab, n, direction, scale)
+            k1_state = _FP8.get_k1_fp8_state((*site, "k1"))
+            if k1_state is not None:
+                _FP8.update_k1_fp8_scale(k1_state)
+        else:
+            ab = _front(d)
+            tri = _contract(ab, n, direction, site_ptr=d["wp"].data_ptr())
         return O.output(d, tri, ln=0, stats=0, method=-1)[0]
 
 
@@ -241,19 +495,88 @@ def backward(
     with T.native_context(x.device), T.preserved_d128_context(native and D == 128):
         from foldjet_engine.kernels.trimul_inproj.cuda import (
             h100_b1 as B1,
+            h100_b1_v2 as B1V2,
             h100_b7 as B7,
+            h100_b7_v2 as B7V2,
         )
 
         d = _data(leaves, mask, ds, packed=packed, for_backward=True)
         d["master_weights"] = fp32_dw
-        configs = T.read_config("b1/configs.json")
-        cfg = configs[str(n) if str(n) in configs else "384" if n <= 384 else "768"]
-        cfg = dict(cfg)
-        cfg["defines"] = dict(cfg.get("defines") or {}, MASTER_FP32=int(fp32_dw))
-        b1 = B1.Plan(dict(d, x=xn), dy, tri, stats, **cfg)
+        if (
+            BIDIR_B1B7_V4
+            and ab.dtype != torch.float8_e4m3fn
+            and n >= 384
+            and n % 64 == 0
+            and x.shape[0] == 1
+            and all(w.shape == (256, 128) and w.dtype == torch.bfloat16 and w.is_contiguous() for w in leaves[1:5])
+        ):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_b1_b7_v4 as V4
+
+            b1 = V4.B1DxnGatePlan(dict(d, x=xn), dy, tri, stats, defines={"MASTER_FP32": int(fp32_dw)})
+            dxn_buf, dwg, dt, dgo, dbo, dwp = b1()
+            dl, dr = _contract_grads(ab, dt, n, direction, site_ptr=d["wp"].data_ptr())
+            b7 = V4.B7V4Plan(d, dy, dl, dr, dxn_buf, xn=xn)
+            dx, _dwl, _dwlg, _dwr, _dwrg, dgi, dbi = b7()
+            from ._h100_pack import dense_native
+
+            return [
+                dx.reshape_as(x),
+                b7.dw,
+                dense_native(dwg.t()) if T.preserve_d128_training() else dwg.t().contiguous(),
+                dwp,
+                dgi,
+                dbi,
+                dgo,
+                dbo,
+            ]
+        if ab.dtype == torch.float8_e4m3fn and direction == 0 and x.shape[0] == 1 and mask.ndim == 1 and n in (384, 768):
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_bidir_fp8_fused as F8
+            from foldjet_engine.kernels.trimul_inproj.cuda import h100_tc8_bidir as TC8
+
+            st = _get_zt_fp8_state((d["wp"].data_ptr(), n, x.device.index), x.device)
+            b1 = F8.B1FP8Plan(dict(d, x=xn), dy, tri, stats, st.inv_scale[4:6], st.amax[4:6], master=fp32_dw)
+            dg, dwg, dt8, dgo, dbo, dwp = b1()
+            dl = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+            dr = torch.empty((256, n, n), dtype=torch.bfloat16, device=x.device)
+            s_lo, s_li, s_ro, s_ri = st.scale[0, 0:1], st.scale[1, 0:1], st.scale[2, 0:1], st.scale[3, 0:1]
+            s_dto, s_dti = st.scale[4, 0:1], st.scale[5, 0:1]
+            fa = st.fast_accum
+            TC8.contract_tc8_bidir(ab[384:], dt8[128:], dl[128:], s_ri, s_dti, "nt", fast_accum=fa)
+            TC8.contract_tc8_bidir(ab[128:256], dt8[128:], dr[128:], s_li, s_dti, "nn", fast_accum=fa)
+            TC8.contract_tc8_bidir(dt8[:128], ab[256:384], dl[:128], s_dto, s_ro, "nn", fast_accum=fa)
+            TC8.contract_tc8_bidir(dt8[:128], ab[:128], dr[:128], s_dto, s_lo, "tn", fast_accum=fa)
+            b7 = B7V2.Plan(d, dy, dl, dr, dg, xn=xn)
+            dx, dwl, dwlg, dwr, dwrg, dgi, dbi = b7()
+            F8.update_scales_inplace(st.amax, st.scale, st.inv_scale, st.sat, headroom=st.headroom, length=n)
+            from ._h100_pack import dense_native
+
+            return [
+                dx.reshape_as(x),
+                b7.dw,
+                dense_native(dwg.t()) if T.preserve_d128_training() else dwg.t().contiguous(),
+                dwp,
+                dgi,
+                dbi,
+                dgo,
+                dbo,
+            ]
+        if BIDIR_B1_V2 and n >= 128 and n % 64 == 0:
+            b1 = B1V2.Plan(dict(d, x=xn), dy, tri, stats, defines={"MASTER_FP32": int(fp32_dw)})
+        else:
+            configs = T.read_config("b1/configs.json")
+            cfg = configs[str(n) if str(n) in configs else "384" if n <= 384 else "768"]
+            cfg = dict(cfg)
+            cfg["defines"] = dict(cfg.get("defines") or {}, MASTER_FP32=int(fp32_dw))
+            b1 = B1.Plan(dict(d, x=xn), dy, tri, stats, **cfg)
         dg, dwg, dt, dgo, dbo, dwp = b1()
-        dl, dr = _contract_grads(ab, dt, n, direction)
-        b7 = B7.Plan(d, dy, dl, dr, dg, xn=xn)
+        if ab.dtype == torch.float8_e4m3fn:
+            dl, dr = _contract_grads_fp8(ab, dt, n, direction, site_ptr=d["wp"].data_ptr())
+        else:
+            dl, dr = _contract_grads(ab, dt, n, direction, site_ptr=d["wp"].data_ptr())
+        if BIDIR_B7_V2 and n >= 128 and n % 64 == 0:
+            b7 = B7V2.Plan(d, dy, dl, dr, dg, xn=xn)
+        else:
+            b7 = B7.Plan(d, dy, dl, dr, dg, xn=xn)
         dx, dwl, dwlg, dwr, dwrg, dgi, dbi = b7()
         from ._h100_pack import dense_native
 

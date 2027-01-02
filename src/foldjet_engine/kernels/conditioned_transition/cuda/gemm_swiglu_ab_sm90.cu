@@ -25,9 +25,19 @@ static_assert(SMEM <= 232448, "shared memory budget");
 
 TMN_DEVI float sigm_(float a) { return rcpf(1.f + ex2f(-1.4426950408889634f * a)); }
 TMN_DEVI uint64_t dsw(uint32_t addr) { return smem_desc(addr, 16, 1024, 1); }
+TMN_DEVI void tma_load_2d_el(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
+  constexpr uint64_t policy = 0x14F0000000000000ull;  // L2::evict_last: keep Wab (4.7 MB) resident in L2 across M-tiles
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4}], [%2], %5;"
+               :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "l"(policy) : "memory");
+}
 TMN_DEVI void tma_store_2d(const CUtensorMap* map, const void* src, int c0, int c1) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%2, %3}], [%1];"
                :: "l"(map), "r"(smem_u32(src)), "r"(c0), "r"(c1) : "memory");
+}
+TMN_DEVI void tma_store_2d_ef(const CUtensorMap* map, const void* src, int c0, int c1) {
+  constexpr uint64_t policy = 0x12F0000000000000ull;  // L2::evict_first: saved [a | b] is not read until backward; don't pollute L2
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3}], [%1], %4;"
+               :: "l"(map), "r"(smem_u32(src)), "r"(c0), "r"(c1), "l"(policy) : "memory");
 }
 
 // one slab (4 k-steps of 16) of the 64-row half at a0 into d
@@ -65,8 +75,8 @@ gemm_swiglu_ab(const __grid_constant__ CUtensorMap mA, const __grid_constant__ C
         if (it >= NST) mbar_wait(empty + s, ((it / NST) - 1) & 1u);
         mbar_arrive_expect_tx(full + s, F_ST);
         tma_load_2d(sm + s * F_ST, &mA, full + s, kb * TBK, m0);
-        tma_load_2d(sm + s * F_ST + SA, &mB, full + s, kb * TBK, h0);
-        tma_load_2d(sm + s * F_ST + SA + HT * 128, &mB, full + s, kb * TBK, H + h0);
+        tma_load_2d_el(sm + s * F_ST + SA, &mB, full + s, kb * TBK, h0);
+        tma_load_2d_el(sm + s * F_ST + SA + HT * 128, &mB, full + s, kb * TBK, H + h0);
       }
     }
     return;
@@ -113,8 +123,8 @@ gemm_swiglu_ab(const __grid_constant__ CUtensorMap mA, const __grid_constant__ C
     fence_proxy_async();
     named_bar_sync(1 + cw, 128);
     if (wtid == 0) {
-      tma_store_2d(&mAB, stg, h0, m0);
-      tma_store_2d(&mAB, stg + BOX, H + h0, m0);
+      tma_store_2d_ef(&mAB, stg, h0, m0);
+      tma_store_2d_ef(&mAB, stg + BOX, H + h0, m0);
       tma_store_2d(&mH, stg + 2 * BOX, h0, m0);
       tma_store_commit();
     }

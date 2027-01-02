@@ -435,11 +435,11 @@ def tf32_dqb_chunks(A: int) -> int:
 
 
 def dqb_chunks(A: int, nh: int, L: int) -> int:
-    """Partial dbias buffers of ``attn_dqb``: a CTA walks its A / 3 / C sample groups in order and adds them to its own rows of ONE buffer
+    """Partial dbias buffers of ``attn_dqb``: a CTA walks its ceil(A / 3) / C sample groups in order and adds them to its own rows of ONE buffer
     (bitwise repeatable); the C buffers are summed in order afterwards. C x nh x (L / 64) CTAs run one per SM, so C is the divisor of
-    A / 3 up to 4 with the fewest waves x groups on the H100's 132 SMs; on a tie one wave if there is one, else the most buffers: at 48
+    ceil(A / 3) up to 4 with the fewest waves x groups on the H100's 132 SMs; on a tie one wave if there is one, else the most buffers: at 48
     samples and 16 heads 2 / 4 / 1 / 4 at L 256 / 384 / 512 / 768. A constant SM count: the split, and so the bits, do not depend on the card."""
-    groups = A // 3
+    groups = (A + 2) // 3
 
     def cost(c):
         waves = -(-c * nh * (L // 64) // 132)
