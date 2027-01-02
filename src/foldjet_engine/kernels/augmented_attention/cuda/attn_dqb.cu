@@ -152,12 +152,11 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
 
   if (is_prod) {
     if (RSPLIT) setmaxnreg_dec<PRODREG>();
-    if (tid == 128 * G) {                                    // the loader: serves whichever ring has a free slot
+    const int ptid = tid - 128 * G;
+    if (ptid == 0) {                                         // K/V/q/dO loader: non-blocking poll across the G warpgroup rings
       tma_prefetch_desc(&mq); tma_prefetch_desc(&mk); tma_prefetch_desc(&mv); tma_prefetch_desc(&mdo);
-      tma_prefetch_desc(&mbias);
-      int nit[G] = {0, 0, 0}, nb = 0;
-      const int btotal = ngi * nblocks;
-      for (int left = G * total + btotal; left > 0;) {
+      int nit[G] = {0, 0, 0};
+      for (int left = G * total; left > 0;) {
         for (int w = 0; w < G; ++w) {
           const int it = nit[w], s = w * STK + it % STK;
           if (it == total || !mbar_test(&empty[s], ((it / STK) & 1) ^ 1)) continue;
@@ -181,26 +180,29 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
           }
           nit[w] = it + 1; --left;
         }
-        if (nb < btotal && mbar_test(&bempty[nb % STB], ((nb / STB) & 1) ^ 1)) {
-          const int s = nb % STB;
-          const int gbase = (chunk * ngi + nb / nblocks) * G;
-          int km_bytes = HASM ? G * MKB : 0;
-          if constexpr (HASM && PAD_A) {
-            km_bytes = 0;
-            for (int w = 0; w < G; ++w)
-              if (gbase + w < A) km_bytes += MKB;
-          }
-          mbar_arrive_expect_tx(&bfull[s], TILE + km_bytes);
-          tma_load_2d_el(sm + OFF_B + s * TILE, &mbias, &bfull[s], (nb % nblocks) * BN, head * L + m0);
-          if constexpr (HASM) {                                      // and the live samples' mask words of the key block
-            for (int w = 0; w < G; ++w)
-              if (!PAD_A || gbase + w < A)
-                bulk_load(sm + OFF_M + (s * G + w) * MKB, KM + (size_t)(gbase + w) * L + (nb % nblocks) * BN, MKB, &bfull[s]);
-          }
-          ++nb; --left;
+      }
+    } else if (ptid == (RSPLIT ? 96 : 1)) {                  // dedicated bias + key-mask loader (warp 3 when RSPLIT=1)
+      tma_prefetch_desc(&mbias);
+      const int btotal = ngi * nblocks;
+      for (int nb = 0; nb < btotal; ++nb) {
+        const int s = nb % STB;
+        mbar_wait(&bempty[s], ((nb / STB) & 1) ^ 1);
+        const int gbase = (chunk * ngi + nb / nblocks) * G;
+        int km_bytes = HASM ? G * MKB : 0;
+        if constexpr (HASM && PAD_A) {
+          km_bytes = 0;
+          for (int w = 0; w < G; ++w)
+            if (gbase + w < A) km_bytes += MKB;
+        }
+        mbar_arrive_expect_tx(&bfull[s], TILE + km_bytes);
+        tma_load_2d_el(sm + OFF_B + s * TILE, &mbias, &bfull[s], (nb % nblocks) * BN, head * L + m0);
+        if constexpr (HASM) {                                // and the live samples' mask words of the key block
+          for (int w = 0; w < G; ++w)
+            if (!PAD_A || gbase + w < A)
+              bulk_load(sm + OFF_M + (s * G + w) * MKB, KM + (size_t)(gbase + w) * L + (nb % nblocks) * BN, MKB, &bfull[s]);
         }
       }
-    } else if (tid == 128 * G + 32) {                        // the storer: the summed dbias tiles -> the chunk buffer
+    } else if (ptid == 32) {                                 // the storer: the summed dbias tiles -> the chunk buffer
       tma_prefetch_desc(&mdb);
       const int last_group_start = (ngi - 1) * nblocks;
       for (int bc = 0; bc < ngi * nblocks; ++bc) {
@@ -221,7 +223,7 @@ attn_dqb_kernel(const __grid_constant__ CUtensorMap mq, const __grid_constant__ 
         mbar_arrive(&xbar[(G + 1) * NX + t]);
       }
       bulk_wait_all_();
-    } else if (tid == 128 * G + 64) {                        // the dbias loader: the partial sum of the previous groups
+    } else if (ptid == 64) {                                 // the dbias loader: the partial sum of the previous groups
       for (int bc = 0; bc < ngi * nblocks; ++bc) {
         const int t = bc % nx, n = bc % nblocks;
         mbar_wait(&xbar[(G + 1) * NX + t], ((bc / nx) & 1) ^ 1);

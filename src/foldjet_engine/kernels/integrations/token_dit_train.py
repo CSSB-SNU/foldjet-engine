@@ -1865,17 +1865,20 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
     if fuse != 3:
         T.qknorm_bwd(DQ, DK, DV, qkvg, rqk, nq, nk, dqkvg, part[4], pwqk, qkm, fuse)
     if "dqkvg" in f8p:
+        # Hoist dWqkvg before q8(dqkvg) so the wgrad GEMM overlaps the memory-bound row quantizer without contending with BF16 dxa.
+        dWqkvg = sd.run(0, lambda: mm32(dqkvg.t(), xa)) if lf is None else None
         dxa = f8.mm(*f8.q8(dqkvg, e5), f8w["dqkvg"], out=dG[:, D : 2 * D] if direct else None)
-    elif direct:
-        dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D])
+        if lf is not None:
+            qkvgn = ["attention.to_query.weight", "attention.to_key.weight", "attention.to_value.weight", "attention.to_gate.weight"]
+            sd.run(2, lambda: [_mm32(dqkvg[:, i * D : (i + 1) * D].t(), xa, out=lf[n]) for i, n in enumerate(qkvgn)])
     else:
-        dxa = mm(dqkvg, Wqkvg)
-    if lf is not None:
-        qkvgn = ["attention.to_query.weight", "attention.to_key.weight", "attention.to_value.weight", "attention.to_gate.weight"]
-        sd.run(2, lambda: [_mm32(dqkvg[:, i * D : (i + 1) * D].t(), xa, out=lf[n]) for i, n in enumerate(qkvgn)])
-        dWqkvg = None
-    else:
-        dWqkvg = sd.run(0, lambda: mm32(dqkvg.t(), xa))
+        dxa = mm(dqkvg, Wqkvg, out=dG[:, D : 2 * D]) if direct else mm(dqkvg, Wqkvg)
+        if lf is not None:
+            qkvgn = ["attention.to_query.weight", "attention.to_key.weight", "attention.to_value.weight", "attention.to_gate.weight"]
+            sd.run(2, lambda: [_mm32(dqkvg[:, i * D : (i + 1) * D].t(), xa, out=lf[n]) for i, n in enumerate(qkvgn)])
+            dWqkvg = None
+        else:
+            dWqkvg = sd.run(0, lambda: mm32(dqkvg.t(), xa))
     dx = torch.empty(M, D, device=dev, dtype=sdt)
     if par:  # both AdaLNs of the block input: dxa and dxt into one LN backward (bs2's partials into part[1])
         T.adaln_a_bwd(dxa, xin, xst, G, bs1, dx1, dx, dG, part[3], opt, dxt, bs2, part[1])
@@ -1903,10 +1906,16 @@ def _bwd_body(single, cond, pair, mask, params, saved, dout, qk, eq, ek, fp32, H
         def halves(y):  # fp32: cond_bwd reads them as they are (no operand rounding between the GEMM and the LayerNorm backward)
             return y[:L] + y[L:]
 
+        if sd.streams[2] is not None:
+            dWn = sd.run(2, lambda: mm32(dGs.t(), torch.cat((chat, chat))))
+            dWg = sd.chain(2, lambda: mm32(dGgs.t(), torch.cat((cbf, cbf))))
+            if nfinal:
+                final_prep = sd.chain(2, lambda: T.train_final_prep90(dWn, W["Wraw"], allp, qk, True))
+        else:
+            dWn = mm32(dGs.t(), torch.cat((chat, chat)))
+            dWg = mm32(dGgs.t(), torch.cat((cbf, cbf)))
         dchat = halves(mm32(dGs, Wn))
         dcg = halves(mm32(dGgs, Wg))
-        dWn = mm32(dGs.t(), torch.cat((chat, chat)))
-        dWg = mm32(dGgs.t(), torch.cat((cbf, cbf)))
         fin = None
     else:
         if lf is not None and not nfinal and opt & 1:  # the identity AdaLN: dWn is its four weight leaves as they are
